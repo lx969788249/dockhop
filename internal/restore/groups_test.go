@@ -160,7 +160,7 @@ func TestPartialRollbackKeepsOtherGroup(t *testing.T) {
 	r.j = j
 	for _, p := range projects {
 		r.in("p:" + p.Name)
-		if err := r.installTree(stage, p.WorkingDir, nil); err != nil {
+		if _, err := r.installTree(stage, p.WorkingDir, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

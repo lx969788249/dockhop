@@ -124,16 +124,19 @@ type Entry struct {
 	Images   map[string]string `json:"images,omitempty"` // 容器 ID → 回滚镜像
 	Names    []string          `json:"names,omitempty"`  // 按记录类型各有含义，见上面每种记录的说明
 	Group    string            `json:"group,omitempty"`  // 属于哪一组服务（见 groups.go）；为空表示整次迁入共用
-	Meta     *FileMeta         `json:"meta,omitempty"`   // 原地换内容时，目录本身原来的属主、权限、修改时间
+	Meta     *FileMeta         `json:"meta,omitempty"`   // 原地换内容时，目录本身原来的属主、权限、修改时间、扩展属性
 }
 
-// FileMeta 是一个文件或目录本身的属主、权限和修改时间（纳秒）；Link 表示它是软链接（没有自己的权限）。
+// FileMeta 是一个文件或目录本身的属主、权限、修改时间（纳秒）和要迁移的扩展属性（见 host.Xattrs，值是二进制的，
+// 日志里按 base64 记）；Link 表示它是软链接（没有自己的权限）。没有扩展属性时 Xattrs 是空的，不是 nil：
+// v1.3.0 及以前的日志里没有这一项，读出来是 nil，只在 upgrade 里处理。
 type FileMeta struct {
-	Mode  os.FileMode `json:"mode"`
-	UID   int         `json:"uid"`
-	GID   int         `json:"gid"`
-	MTime int64       `json:"mtime"`
-	Link  bool        `json:"link,omitempty"`
+	Mode   os.FileMode       `json:"mode"`
+	UID    int               `json:"uid"`
+	GID    int               `json:"gid"`
+	MTime  int64             `json:"mtime"`
+	Link   bool              `json:"link,omitempty"`
+	Xattrs map[string][]byte `json:"xattrs"`
 }
 
 // OldContainer 是新服务器上原有的 Compose 容器，回滚时据此原样重建。
@@ -275,21 +278,29 @@ func readJournal(dir string) ([]Entry, error) {
 }
 
 // upgrade 把以前的版本写的记录换成现在的写法。读旧日志只在这里处理：v1.2.7 及以前把原地换内容
-// 也记成 bind（备份目录在 Path 里面），把只提交了一部分也记成 commit（Names 不为空）。现在写的记录
-// 不会是这两种样子（见 bindOK 和 opRules），对它们什么都不做。
+// 也记成 bind（备份目录在 Path 里面），把只提交了一部分也记成 commit（Names 不为空）；v1.3.0 及以前
+// 原地换内容时没记目录本身的扩展属性。现在写的记录不会是这几种样子（见 bindOK、opRules 和 FileMeta），
+// 对它们什么都不做。
 func upgrade(e Entry) Entry {
 	switch {
 	case e.Op == opBind && e.Existed && filepath.Dir(e.Backup) == e.Path:
 		e.Op, e.Existed = opContents, false
-		// v1.2.5 没记目录本身原来的属性，而是把备份目录建成和它一样的属主和权限：从那里取回。备份目录
-		// 不在时还没开始挪原来的东西，目录本身也还是原来的。
+		// v1.2.5 没记目录本身原来的属性，而是把备份目录建成和它一样的属主和权限：从那里取回（扩展属性
+		// 见下面）。备份目录不在时还没开始挪原来的东西，目录本身也还是原来的。
 		if e.Meta == nil {
 			if m, err := readMeta(e.Backup); err == nil {
+				m.Xattrs = nil
 				e.Meta = &m
 			}
 		}
 	case e.Op == opCommit && len(e.Names) > 0:
 		e.Op = opPartialCommit
+	}
+	// 那时不迁移扩展属性，也就没动过目录本身的：现在它上面的就是原来的。
+	if e.Op == opContents && e.Meta != nil && e.Meta.Xattrs == nil {
+		if attrs, err := host.Xattrs(e.Path); err == nil {
+			e.Meta.Xattrs = attrs
+		}
 	}
 	return e
 }

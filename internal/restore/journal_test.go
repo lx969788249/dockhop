@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/lx969788249/dockhop/internal/docker/dockertest"
 	"github.com/lx969788249/dockhop/internal/ui"
 )
@@ -242,6 +244,34 @@ func TestReadJournalUpgradeTakesMetaFromBackup(t *testing.T) {
 	}
 	if m := entries[2].Meta; m != nil {
 		t.Errorf("备份目录不在时没有可取的：%+v", m)
+	}
+}
+
+// v1.3.0 及以前原地换内容时不迁移扩展属性，日志里没记目录本身的（没有 xattrs 这一项）：那时也没动过它们，
+// 读日志时取目录现在的，回滚时才不会删掉。现在写的记录里有这一项（没有扩展属性时是空的），原样不动。
+func TestReadJournalUpgradeKeepsDirXattrs(t *testing.T) {
+	dst := filepath.Join(t.TempDir(), "data")
+	os.MkdirAll(dst, 0o755)
+	if err := unix.Lsetxattr(dst, "user.orig", []byte("o"), 0); err != nil {
+		t.Skipf("文件系统不支持扩展属性：%v", err)
+	}
+	dir := filepath.Join(t.TempDir(), "rb")
+	os.MkdirAll(dir, 0o700)
+	line := func(meta string) string {
+		return `{"op":"contents","path":` + strconv.Quote(dst) + `,"backup":` + strconv.Quote(filepath.Join(dst, ".dockhop-old-1")) +
+			`,"names":["a"],"meta":` + meta + `}`
+	}
+	lines := []string{`{"op":"start","pid":1}`, line(`{"mode":493,"uid":0,"gid":0,"mtime":1}`), line(`{"mode":493,"uid":0,"gid":0,"mtime":1,"xattrs":{}}`)}
+	os.WriteFile(journalPath(dir), []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+	entries, err := readJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := entries[1].Meta.Xattrs; len(got) != 1 || string(got["user.orig"]) != "o" {
+		t.Errorf("旧日志应取目录现在的扩展属性：%q", got)
+	}
+	if got := entries[2].Meta.Xattrs; got == nil || len(got) != 0 {
+		t.Errorf("现在写的记录原样不动：%q", got)
 	}
 }
 

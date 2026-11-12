@@ -4,10 +4,12 @@ import (
 	"archive/tar"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -18,6 +20,44 @@ import (
 // 迁移包里卷、目录、Compose 项目的数据都是 tar。迁入时先完整检查一遍（ScanArchive），
 // 没问题才开始改动新服务器；解开时只解到一个全新的临时目录（ExtractTree），
 // 再整体换到目标位置。
+
+// 宿主机上的文件在 tar 里怎么记（打包用 FileHeader，解开见 ExtractTree）：除了 tar 本来就记的属主、权限、
+// 修改时间、软链接、硬链接，要迁移的扩展属性（见 host.Xattrs）按 tar 的惯例写成 PAX 记录 SCHILY.xattr.名字；
+// 有空洞的文件（见 host.Sparse）多记一条 DOCKHOP.sparse，内容照常是完整的（空洞读出来是 0），解开时全零的
+// 块不写，留成空洞。tar 会跳过不认识的 PAX 记录，新旧版本打的包互相都解得开。
+const (
+	paxXattr  = "SCHILY.xattr."
+	paxSparse = "DOCKHOP.sparse"
+)
+
+// FileHeader 是宿主机上的文件 path 在 tar 里的头，名字由调用的地方填。info 是它自己的信息（是软链接时不跟
+// 过去），link 是软链接指向哪里。只记数字属主：两台服务器上同一个用户名的编号可能不一样，容器认的是编号。
+func FileHeader(path string, info fs.FileInfo, link string) (*tar.Header, error) {
+	hdr, err := tar.FileInfoHeader(info, link)
+	if err != nil {
+		return nil, err
+	}
+	hdr.Format = tar.FormatPAX
+	hdr.Uname, hdr.Gname = "", ""
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		hdr.Uid, hdr.Gid = int(st.Uid), int(st.Gid)
+	}
+	attrs, err := host.Xattrs(path)
+	if err != nil {
+		return nil, err
+	}
+	records := map[string]string{}
+	for name, v := range attrs {
+		records[paxXattr+name] = string(v)
+	}
+	if host.Sparse(info) {
+		records[paxSparse] = "1"
+	}
+	if len(records) > 0 {
+		hdr.PAXRecords = records
+	}
+	return hdr, nil
+}
 
 // ScanArchive 检查一个 tar 里的每个成员，在改动任何数据之前发现不安全的内容：
 //   - 路径必须是相对路径，不能有 ..，必须在某个 roots 下面（没有给 roots 时不限制）；
@@ -136,10 +176,12 @@ func memberPath(raw string) (string, error) {
 	return strings.TrimPrefix(p, "/"), nil
 }
 
-// ExtractTree 把检查过的 tar 解到 dst（必须是新建的空目录）下，保留属主、权限、修改
-// 时间、软链接、硬链接和特殊文件。不是 root 时没法改属主，按当前用户保存。
-func ExtractTree(r io.Reader, dst string) error {
+// ExtractTree 把检查过的 tar 解到 dst（必须是新建的空目录）下，保留属主、权限、修改时间、软链接、硬链接、
+// 特殊文件、扩展属性和空洞（见 FileHeader）。不是 root 时没法改属主，按当前用户保存。dst 所在的文件系统
+// 不支持的扩展属性跳过，返回跳过了哪些。
+func ExtractTree(r io.Reader, dst string) (host.LostXattrs, error) {
 	root := os.Geteuid() == 0
+	lost := host.LostXattrs{}
 	type dirMeta struct {
 		path  string
 		h     *tar.Header
@@ -153,51 +195,43 @@ func ExtractTree(r io.Reader, dst string) error {
 			break
 		}
 		if err != nil {
-			return wrapCorrupt(err)
+			return nil, wrapCorrupt(err)
 		}
 		name, err := memberPath(h.Name)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		p := filepath.Join(dst, filepath.FromSlash(name))
 		if name != "" {
 			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		mode := os.FileMode(h.Mode & 0o777)
 		switch h.Typeflag {
 		case tar.TypeDir:
 			if err := os.MkdirAll(p, 0o700); err != nil {
-				return err
+				return nil, err
 			}
 			dirs = append(dirs, dirMeta{p, h, h.ModTime})
 			continue
 		case tar.TypeReg:
-			f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-			if err != nil {
-				return err
-			}
-			_, err = io.Copy(f, tr)
-			if cerr := f.Close(); err == nil {
-				err = cerr
-			}
-			if err != nil {
-				return wrapCorrupt(err)
+			if err := writeFile(p, h, tr); err != nil {
+				return nil, err
 			}
 		case tar.TypeSymlink:
 			if err := os.Symlink(h.Linkname, p); err != nil {
-				return err
+				return nil, err
 			}
 		case tar.TypeLink:
 			target, _ := memberPath(h.Linkname)
 			if err := os.Link(filepath.Join(dst, filepath.FromSlash(target)), p); err != nil {
-				return err
+				return nil, err
 			}
 			continue
 		case tar.TypeFifo:
 			if err := unix.Mkfifo(p, uint32(mode)); err != nil {
-				return err
+				return nil, err
 			}
 		case tar.TypeChar, tar.TypeBlock:
 			if !root {
@@ -208,24 +242,47 @@ func ExtractTree(r io.Reader, dst string) error {
 				typ = unix.S_IFBLK
 			}
 			if err := unix.Mknod(p, typ|uint32(mode), int(unix.Mkdev(uint32(h.Devmajor), uint32(h.Devminor)))); err != nil {
-				return err
+				return nil, err
 			}
 		default:
-			return fmt.Errorf("%w：不支持的成员类型（%s）", ErrUnsafe, h.Name)
+			return nil, fmt.Errorf("%w：不支持的成员类型（%s）", ErrUnsafe, h.Name)
 		}
-		if err := applyMeta(p, h, root); err != nil {
-			return err
+		if err := lost.Note(applyMeta(p, h, root)); err != nil {
+			return nil, err
 		}
 	}
 	// 目录最后处理：往目录里放文件会改变它的修改时间，权限也可能不允许再写入。
 	for i := len(dirs) - 1; i >= 0; i-- {
-		if err := applyMeta(dirs[i].path, dirs[i].h, root); err != nil {
-			return err
+		if err := lost.Note(applyMeta(dirs[i].path, dirs[i].h, root)); err != nil {
+			return nil, err
 		}
+	}
+	return lost, nil
+}
+
+// writeFile 写出普通文件 p 的内容：有空洞的（见 FileHeader）全零的块不写。
+func writeFile(p string, h *tar.Header, r io.Reader) error {
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if h.PAXRecords[paxSparse] != "" {
+		err = host.WriteSparse(f, r)
+	} else {
+		_, err = io.Copy(f, r)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return wrapCorrupt(err)
 	}
 	return nil
 }
 
+// applyMeta 把 h 记的属主、权限、扩展属性和修改时间设到 p 上。改属主会清掉 setuid 位和文件能力，所以权限、
+// 扩展属性放在属主之后；修改时间最后设，设不上不算失败。扩展属性设不上时返回 *host.XattrsUnsupported，
+// 别的都已经设好。
 func applyMeta(p string, h *tar.Header, root bool) error {
 	if root {
 		if err := os.Lchown(p, h.Uid, h.Gid); err != nil {
@@ -248,6 +305,18 @@ func applyMeta(p string, h *tar.Header, root bool) error {
 			return err
 		}
 	}
+	err := host.SetXattrs(p, xattrsOf(h))
 	host.SetModTime(p, h.ModTime)
-	return nil
+	return err
+}
+
+// xattrsOf 是 h 里记的扩展属性（见 FileHeader）。
+func xattrsOf(h *tar.Header) map[string][]byte {
+	attrs := map[string][]byte{}
+	for k, v := range h.PAXRecords {
+		if name, ok := strings.CutPrefix(k, paxXattr); ok {
+			attrs[name] = []byte(v)
+		}
+	}
+	return attrs
 }

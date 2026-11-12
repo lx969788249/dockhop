@@ -17,27 +17,31 @@ import (
 
 // 宿主机文件操作：目录整体替换、Compose 项目文件逐个安装，以及它们的回滚。
 
-// readMeta 读出 path 本身（是软链接时不跟过去）的属主、权限和修改时间。
+// readMeta 读出 path 本身（是软链接时不跟过去）的属主、权限、修改时间和扩展属性。
 func readMeta(path string) (FileMeta, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return FileMeta{}, err
 	}
-	return metaOf(info), nil
+	return fileMeta(path, info)
 }
 
-func metaOf(info fs.FileInfo) FileMeta {
+// fileMeta 和 readMeta 一样，info 是已经读到的 path 本身的信息。
+func fileMeta(path string, info fs.FileInfo) (FileMeta, error) {
 	m := FileMeta{Mode: info.Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky), MTime: info.ModTime().UnixNano(),
 		Link: info.Mode()&fs.ModeSymlink != 0}
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		m.UID, m.GID = int(st.Uid), int(st.Gid)
 	}
-	return m
+	var err error
+	m.Xattrs, err = host.Xattrs(path)
+	return m, err
 }
 
-// applyMeta 把属主、权限和修改时间设到 path 本身上（是软链接时不跟过去）：属主只有 root 能改成别人；
-// 改属主会清掉 setuid 位，所以权限放在属主之后设置，软链接没有自己的权限；修改时间最后设置，设不上
-// 不算失败（见 host.SetModTime）。
+// applyMeta 把 path 本身（是软链接时不跟过去）的属主、权限、扩展属性和修改时间改成 m：属主只有 root 能改成
+// 别人；改属主会清掉 setuid 位和文件能力，所以权限、扩展属性放在属主之后设置，软链接没有自己的权限；修改
+// 时间最后设置，设不上不算失败（见 host.SetModTime）。扩展属性设不上时返回 *host.XattrsUnsupported，别的
+// 都已经设好。
 func applyMeta(path string, m FileMeta) error {
 	if os.Geteuid() == 0 {
 		if err := os.Lchown(path, m.UID, m.GID); err != nil {
@@ -49,8 +53,9 @@ func applyMeta(path string, m FileMeta) error {
 			return err
 		}
 	}
+	err := host.SetXattrs(path, m.Xattrs)
 	host.SetModTime(path, time.Unix(0, m.MTime))
-	return nil
+	return err
 }
 
 // siblingName 是 path 旁边的一个临时名字，例如 /srv/.data.dockhop-old-ab12cd。
@@ -88,10 +93,12 @@ func (r *migrate) mkdirAll(dir string, mode os.FileMode) error {
 	return nil
 }
 
-// installTree 把 staging 里的文件逐个放到 dest 下（合并，不删除 dest 里原有的其他文件）。
-// 覆盖的文件先备份到回滚资料目录；skip 返回 true 的路径不动。
-func (r *migrate) installTree(staging, dest string, skip func(string) bool) error {
-	return filepath.WalkDir(staging, func(p string, d fs.DirEntry, err error) error {
+// installTree 把 staging 里的文件逐个放到 dest 下（合并，不删除 dest 里原有的其他文件），硬链接、扩展属性、
+// 空洞都保持原样（见 links.copy）。覆盖的文件先备份到回滚资料目录；skip 返回 true 的路径不动。dest 所在的
+// 文件系统不支持的扩展属性跳过，返回跳过了哪些。
+func (r *migrate) installTree(staging, dest string, skip func(string) bool) (host.LostXattrs, error) {
+	lost, copied := host.LostXattrs{}, links{}
+	err := filepath.WalkDir(staging, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -126,7 +133,11 @@ func (r *migrate) installTree(staging, dest string, skip func(string) bool) erro
 			if err := r.mkdirAll(target, info.Mode().Perm()); err != nil {
 				return err
 			}
-			return applyMeta(target, metaOf(info))
+			m, err := fileMeta(p, info)
+			if err != nil {
+				return err
+			}
+			return lost.Note(applyMeta(target, m))
 		}
 		if cerr == nil {
 			if cur.IsDir() {
@@ -141,8 +152,9 @@ func (r *migrate) installTree(staging, dest string, skip func(string) bool) erro
 		if err := r.mkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
 		}
-		return copyEntry(p, target, info)
+		return lost.Note(copied.copy(p, target, info))
 	})
+	return lost, err
 }
 
 // preserve 把将被覆盖的文件挪到回滚资料目录，并记进日志。
@@ -204,9 +216,11 @@ func copyAcross(src, dst string) error {
 	return os.RemoveAll(src)
 }
 
-// copyTree 复制文件或目录，保留属主、权限、修改时间和软链接。
+// copyTree 复制文件或目录，保留属主、权限、修改时间、软链接、硬链接、扩展属性和空洞。用来跨磁盘挪动回滚资料：
+// 不能缺东西，扩展属性设不上（文件系统不支持）也算失败。
 func copyTree(src, dst string) error {
 	var dirs []string
+	copied := links{}
 	err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -222,9 +236,13 @@ func copyTree(src, dst string) error {
 				return err
 			}
 			dirs = append(dirs, target)
-			return applyMeta(target, metaOf(info))
+			m, err := fileMeta(p, info)
+			if err != nil {
+				return err
+			}
+			return applyMeta(target, m)
 		}
-		return copyEntry(p, target, info)
+		return copied.copy(p, target, info)
 	})
 	if err != nil {
 		return err
@@ -238,7 +256,26 @@ func copyTree(src, dst string) error {
 	return nil
 }
 
-// copyEntry 复制一个非目录的文件（普通文件、软链接、FIFO）。
+// links 记着复制时碰到过的、有几个名字的文件（硬链接）复制到了哪里：同一个文件再碰到时在目标里建硬链接，
+// 不再复制一份。
+type links map[host.FileID]string
+
+// copy 把 src（不是目录）复制到 dst（见 copyEntry），同一个文件的另一个名字建成指向第一次复制出来的那个的硬链接。
+func (l links) copy(src, dst string, info fs.FileInfo) error {
+	id, linked := host.HardLinked(info)
+	if first, ok := l[id]; linked && ok {
+		_ = os.Remove(dst)
+		return os.Link(first, dst)
+	}
+	err := copyEntry(src, dst, info)
+	if linked {
+		l[id] = dst
+	}
+	return err
+}
+
+// copyEntry 复制一个非目录的文件（普通文件、软链接、FIFO）和它本身的属主、权限、扩展属性、修改时间。扩展属性
+// 设不上时返回 *host.XattrsUnsupported，别的都已经复制好。
 func copyEntry(src, dst string, info fs.FileInfo) error {
 	_ = os.Remove(dst)
 	switch {
@@ -255,29 +292,42 @@ func copyEntry(src, dst string, info fs.FileInfo) error {
 			return err
 		}
 	case info.Mode().IsRegular():
-		in, err := os.Open(src)
-		if err != nil {
-			return err
-		}
-		defer in.Close()
-		out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err != nil {
-			return err
-		}
-		_, err = io.Copy(out, in)
-		if err == nil {
-			err = out.Sync()
-		}
-		if cerr := out.Close(); err == nil {
-			err = cerr
-		}
-		if err != nil {
+		if err := copyData(src, dst, info); err != nil {
 			return err
 		}
 	default:
 		return nil // 设备文件、socket 不复制
 	}
-	return applyMeta(dst, metaOf(info))
+	m, err := fileMeta(src, info)
+	if err != nil {
+		return err
+	}
+	return applyMeta(dst, m)
+}
+
+// copyData 把普通文件 src 的内容复制到新建的 dst 并写到磁盘；有空洞的（见 host.Sparse）全零的块不写。
+func copyData(src, dst string, info fs.FileInfo) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if host.Sparse(info) {
+		err = host.WriteSparse(out, in)
+	} else {
+		_, err = io.Copy(out, in)
+	}
+	if err == nil {
+		err = out.Sync()
+	}
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 // clearDir 删除目录里的全部内容（保留目录本身）。在临时容器里运行，用来清空数据卷。

@@ -17,6 +17,7 @@ import (
 	"github.com/lx969788249/dockhop/internal/bundle"
 	"github.com/lx969788249/dockhop/internal/compose"
 	"github.com/lx969788249/dockhop/internal/docker/dockertest"
+	"github.com/lx969788249/dockhop/internal/host/hosttest"
 )
 
 // slowWriter 每写一段停一下，模拟往压缩、加密的迁移包里写一个很大的文件。
@@ -125,8 +126,44 @@ func TestHostTarFollowsLinkedRoots(t *testing.T) {
 	if got, want := names(hostTar{ctx: context.Background(), roots: []string{env}, base: "/", logf: t.Logf}), strings.TrimPrefix(env, "/")+" 0"; got != want {
 		t.Errorf("项目外的文件打包了：%s，应为 %s", got, want)
 	}
-	if size, _ := treeSize(context.Background(), project, []string{db}, 0); size != int64(len("services: {}\n")+len("x=1\n")) {
+	if size, _ := treeSize(context.Background(), []string{project}, []string{db}, 0); size != int64(len("services: {}\n")+len("x=1\n")) {
 		t.Errorf("项目目录的大小：%d", size)
+	}
+}
+
+// 挂载目录、Compose 项目目录里的硬链接、扩展属性和稀疏文件，打包再解开之后要还是原样（见 hosttest）：
+// 同一个文件的几个名字只打包一份；估算的大小也按实际要占的磁盘算，不然迁入前检查会以为空间不够。
+func TestHostTarKeepsLinksXattrsHoles(t *testing.T) {
+	src := t.TempDir()
+	files := hosttest.Make(t, src)
+	var buf bytes.Buffer
+	if err := (hostTar{ctx: context.Background(), roots: []string{src}, base: src, logf: t.Logf}).write(&buf); err != nil {
+		t.Fatal(err)
+	}
+	var links []string
+	tr := tar.NewReader(bytes.NewReader(buf.Bytes()))
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Typeflag == tar.TypeLink {
+			links = append(links, h.Name+" → "+h.Linkname)
+		}
+	}
+	if len(links) != 1 {
+		t.Errorf("同一个文件的第二个名字应记成硬链接，不再打包一份内容：%v", links)
+	}
+	dst := t.TempDir()
+	if lost, err := bundle.ExtractTree(bytes.NewReader(buf.Bytes()), dst); err != nil || len(lost) > 0 {
+		t.Fatal(lost, err)
+	}
+	files.Check(t, dst)
+	if size, _ := treeSize(context.Background(), []string{src}, nil, 0); files.Holes() && size > hosttest.MaxData {
+		t.Errorf("估算的大小应只算一份硬链接、只算稀疏文件里有数据的部分：%d", size)
 	}
 }
 

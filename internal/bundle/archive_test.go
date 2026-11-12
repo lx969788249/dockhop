@@ -6,8 +6,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/lx969788249/dockhop/internal/host/hosttest"
 )
 
 type member struct {
@@ -84,7 +89,7 @@ func TestScanArchive(t *testing.T) {
 
 func TestExtractTree(t *testing.T) {
 	dst := t.TempDir()
-	err := ExtractTree(archive(t,
+	_, err := ExtractTree(archive(t,
 		member{name: "data/", typ: tar.TypeDir, mode: 0o750},
 		member{name: "data/a.txt", typ: tar.TypeReg, body: "hello", mode: 0o640},
 		member{name: "data/link", typ: tar.TypeSymlink, link: "/nonexistent/target"},
@@ -113,11 +118,67 @@ func TestExtractTree(t *testing.T) {
 	}
 }
 
+// 解开时按 PAX 记录设扩展属性（tar 的惯例 SCHILY.xattr.名字），只设要迁移的那几种（见 host.Xattrs）；记着
+// DOCKHOP.sparse 的文件全零的块不写，留成空洞，没记的照原样写（可能是特意预先占好的空间）。这两种记录的
+// 名字是迁移包格式的一部分，改了以后旧版本打的包就解不对了。
+func TestExtractTreeXattrsAndHoles(t *testing.T) {
+	zeros := make([]byte, 1<<20)
+	disk := make([]byte, 4<<20)
+	copy(disk[2<<20:], "data")
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, m := range []struct {
+		name    string
+		body    []byte
+		records map[string]string
+	}{
+		{"note.txt", []byte("note"), map[string]string{"SCHILY.xattr.user.keep": "1", "SCHILY.xattr.trusted.drop": "x"}},
+		{"disk.img", disk, map[string]string{"DOCKHOP.sparse": "1"}},
+		{"zeros.bin", zeros, nil},
+	} {
+		h := &tar.Header{Name: m.name, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(m.body)), Format: tar.FormatPAX, PAXRecords: m.records}
+		if err := tw.WriteHeader(h); err != nil {
+			t.Fatal(err)
+		}
+		tw.Write(m.body)
+	}
+	tw.Close()
+	dst := t.TempDir()
+	lost, err := ExtractTree(&buf, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	note, v := filepath.Join(dst, "note.txt"), make([]byte, 16)
+	if lost["user.keep"] > 0 {
+		t.Logf("文件系统不支持扩展属性，不核对：%s", lost)
+	} else if n, err := unix.Lgetxattr(note, "user.keep", v); err != nil || string(v[:n]) != "1" {
+		t.Errorf("扩展属性 user.keep 没有设上：%v", err)
+	}
+	if _, err := unix.Lgetxattr(note, "trusted.drop", v); err == nil {
+		t.Error("不迁移的扩展属性 trusted.drop 不该设")
+	}
+	holes := hosttest.Make(t, t.TempDir()).Holes()
+	for name, body := range map[string][]byte{"disk.img": disk, "zeros.bin": zeros} {
+		p := filepath.Join(dst, name)
+		got, err := os.ReadFile(p)
+		st, _ := os.Stat(p)
+		used := st.Sys().(*syscall.Stat_t).Blocks * 512
+		switch {
+		case err != nil || !bytes.Equal(got, body):
+			t.Errorf("%s 的内容不对：%v", name, err)
+		case name == "disk.img" && holes && used > 64<<10:
+			t.Errorf("记着有空洞的文件，全零的块应留成空洞：占了 %d 字节", used)
+		case name == "zeros.bin" && used < int64(len(body)):
+			t.Errorf("没记有空洞的文件照原样写：占了 %d 字节", used)
+		}
+	}
+}
+
 // 解开迁移包时修改时间设不上也不算失败，和迁入时复制文件一样（见 host.SetModTime）。这里让设修改时间
-// 这一步失败：不改属主，软链接不改权限，只剩它会去碰这个不存在的路径。
+// 这一步失败：不改属主，软链接不改权限，系统的软链接上没有要迁移的扩展属性，只剩修改时间改不了。
 func TestApplyMetaModTimeBestEffort(t *testing.T) {
-	missing := filepath.Join(t.TempDir(), "missing")
-	if err := applyMeta(missing, &tar.Header{Typeflag: tar.TypeSymlink, ModTime: time.Now()}, false); err != nil {
+	link := hosttest.SystemLink(t)
+	if err := applyMeta(link, &tar.Header{Typeflag: tar.TypeSymlink, ModTime: time.Now()}, false); err != nil {
 		t.Fatalf("修改时间设不上不应算失败：%v", err)
 	}
 }

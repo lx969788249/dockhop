@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/lx969788249/dockhop/internal/host/hosttest"
 )
 
 // 跨磁盘移动（复制过去再删除原来的）时复制到一半失败：不能留下一个看起来完整的备份，原件也不能动。
@@ -45,14 +47,35 @@ func TestCopyAcrossPartialFailure(t *testing.T) {
 	}
 }
 
+// Compose 项目的文件逐个放到新服务器上（installTree）、跨磁盘挪动备份（copyTree）时，硬链接、扩展属性、
+// 稀疏文件都要保持原样（见 hosttest）。
+func TestCopyKeepsLinksXattrsHoles(t *testing.T) {
+	src := t.TempDir()
+	files := hosttest.Make(t, src)
+	t.Run("installTree", func(t *testing.T) {
+		r := testMigrate(t, Deps{}, Options{})
+		r.j = testJournal(t)
+		dst := filepath.Join(t.TempDir(), "app")
+		if lost, err := r.installTree(src, dst, nil); err != nil || len(lost) > 0 {
+			t.Fatal(lost, err)
+		}
+		files.Check(t, dst)
+	})
+	t.Run("copyTree", func(t *testing.T) {
+		dst := filepath.Join(t.TempDir(), "copy")
+		if err := copyTree(src, dst); err != nil {
+			t.Fatal(err)
+		}
+		files.Check(t, dst)
+	})
+}
+
 // 修改时间设不上不算失败（有的网络盘、FUSE 不让改）：它不影响数据，也不影响程序能不能用。这里让设修改
-// 时间这一步失败：不是 root 时不改属主，软链接不改权限，只剩它会去碰这个不存在的路径。
+// 时间这一步失败：不是 root 时不改属主，软链接不改权限，系统的软链接上没有要迁移的扩展属性，只剩修改时间
+// 改不了。
 func TestApplyMetaModTimeBestEffort(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root 会先改属主")
-	}
-	missing := filepath.Join(t.TempDir(), "missing")
-	if err := applyMeta(missing, FileMeta{Link: true, MTime: time.Now().UnixNano()}); err != nil {
+	link := hosttest.SystemLink(t)
+	if err := applyMeta(link, FileMeta{Link: true, MTime: time.Now().UnixNano()}); err != nil {
 		t.Fatalf("修改时间设不上不应算失败：%v", err)
 	}
 }

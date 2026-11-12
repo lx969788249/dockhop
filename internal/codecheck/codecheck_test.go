@@ -385,7 +385,7 @@ func TestFunctions(t *testing.T) {
 // layers 是每个包在第几层：只能用比自己低的层里的包（Go 本来就不许循环引用，这里再管住方向）。第 0 层不用
 // 项目里的别的包；restore 和 backup 在同一层，互相不用；cli 是唯一把它们接起来的地方。新加的包先在这里定好层。
 var layers = map[string]int{
-	"host": 0, "logging": 0, "crypto": 0, "docker": 0, "compose": 0, "testpoint": 0, "ui": 0,
+	"host": 0, "logging": 0, "crypto": 0, "docker": 0, "compose": 0, "testpoint": 0, "ui": 0, "host/hosttest": 0,
 	"spec": 1, "bundle": 1, "transfer": 1, "helper": 1, "docker/dockertest": 1,
 	"preflight": 2,
 	"restore":   3, "backup": 3,
@@ -394,7 +394,7 @@ var layers = map[string]int{
 }
 
 // testOnly 是只给测试用的包，正式代码不能用：不编进发布的程序。
-var testOnly = map[string]bool{"docker/dockertest": true}
+var testOnly = map[string]bool{"docker/dockertest": true, "host/hosttest": true}
 
 const module = "github.com/lx969788249/dockhop/"
 

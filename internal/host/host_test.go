@@ -1,15 +1,23 @@
 package host
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/iotest"
 	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/lx969788249/dockhop/internal/host/hosttest"
 )
 
 func TestParseHexAddr(t *testing.T) {
@@ -216,4 +224,148 @@ func TestSetModTime(t *testing.T) {
 		t.Errorf("软链接自己的修改时间：%v %v", st.ModTime(), err)
 	}
 	SetModTime(filepath.Join(dir, "missing"), want)
+}
+
+// 有几个名字的文件（硬链接）身份相同；只有一个名字的文件、目录不算。
+func TestHardLinked(t *testing.T) {
+	dir := t.TempDir()
+	hosttest.Make(t, dir)
+	id := func(rel string) (FileID, bool) {
+		t.Helper()
+		info, err := os.Lstat(filepath.Join(dir, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return HardLinked(info)
+	}
+	a, okA := id("downloads/movie.mkv")
+	b, okB := id("library/movie.mkv")
+	if !okA || !okB || a != b {
+		t.Errorf("同一个文件的两个名字身份应相同：%v %v %v %v", a, okA, b, okB)
+	}
+	if _, ok := id("note.txt"); ok {
+		t.Error("只有一个名字的文件不算硬链接")
+	}
+	if _, ok := id("library"); ok {
+		t.Error("目录不算硬链接")
+	}
+}
+
+// 稀疏文件迁过去要占的磁盘只算有数据的部分，不是稀疏的按大小算。
+func TestDataSize(t *testing.T) {
+	dir := t.TempDir()
+	files := hosttest.Make(t, dir)
+	size := func(rel string) int64 {
+		t.Helper()
+		p := filepath.Join(dir, rel)
+		info, err := os.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return DataSize(p, info)
+	}
+	if n := size("note.txt"); n != 4 {
+		t.Errorf("普通文件按大小算：%d", n)
+	}
+	if n := size("disk.img"); n > 32<<20 || files.Holes() && n > hosttest.MaxData {
+		t.Errorf("稀疏文件只算有数据的部分：%d", n)
+	}
+}
+
+// 写的时候全零的块不写，留成空洞：开头、中间、结尾都是空洞的文件（见 hosttest），和最后一块不满、
+// 每次只读到一半的。内容和大小都要和原来一样。
+func TestWriteSparse(t *testing.T) {
+	dir := t.TempDir()
+	files := hosttest.Make(t, dir)
+	disk, err := os.ReadFile(filepath.Join(dir, "disk.img"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	odd := make([]byte, 1<<20+100)
+	copy(odd[300<<10:], "data")
+	for name, body := range map[string][]byte{"disk.img": disk, "odd": odd} {
+		p := filepath.Join(t.TempDir(), name)
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = WriteSparse(f, iotest.HalfReader(bytes.NewReader(body)))
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(p)
+		if err != nil || !bytes.Equal(got, body) {
+			t.Errorf("%s 的内容不对：%d 字节（应为 %d）%v", name, len(got), len(body), err)
+		}
+		st, _ := os.Stat(p)
+		if used := st.Sys().(*syscall.Stat_t).Blocks * 512; name == "disk.img" && files.Holes() && used > hosttest.MaxData {
+			t.Errorf("全零的块应留成空洞：占了 %d 字节", used)
+		}
+	}
+}
+
+// 只迁移程序自己记的（user.*）、文件能力和 ACL；SELinux 标签、trusted.* 这些跟着本机走，不迁移。
+func TestMigratedXattr(t *testing.T) {
+	for name, want := range map[string]bool{
+		"user.dockhop": true, "security.capability": true, "system.posix_acl_access": true, "system.posix_acl_default": true,
+		"security.selinux": false, "security.ima": false, "trusted.overlay.opaque": false, "system.nfs4_acl": false,
+		"com.apple.provenance": false,
+	} {
+		if got := migratedXattr(name); got != want {
+			t.Errorf("%s 迁不迁移：%v，应为 %v", name, got, want)
+		}
+	}
+}
+
+// 读出来的扩展属性原样设到另一个文件上：设成正好是这些，多的删掉（例如从上级目录继承来的），不迁移的
+// 名字不设也不删（例如 trusted.*：Linux 上不是 root 设不了，设了会报错）。
+func TestXattrsRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	hosttest.Make(t, dir)
+	attrs, err := Xattrs(filepath.Join(dir, "note.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(attrs["user.dockhop"]) != "note" {
+		t.Skipf("文件系统不支持扩展属性：%v", attrs)
+	}
+	dst := filepath.Join(dir, "copy.txt")
+	if err := os.WriteFile(dst, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetXattrs(dst, map[string][]byte{"trusted.dockhop": []byte("x"), "user.extra": []byte("1"), "user.dockhop": []byte("old")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetXattrs(dst, attrs); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := Xattrs(dst); err != nil || !maps.EqualFunc(got, attrs, bytes.Equal) {
+		t.Errorf("设上的扩展属性：%v（应为 %v）%v", got, attrs, err)
+	}
+	if _, err := unix.Lgetxattr(dst, "trusted.dockhop", nil); err == nil {
+		t.Error("不迁移的扩展属性不该设")
+	}
+}
+
+// 设不上的扩展属性按名字数文件个数，给人看；别的错误照常返回。
+func TestLostXattrs(t *testing.T) {
+	lost := LostXattrs{}
+	for _, err := range []error{
+		&XattrsUnsupported{Path: "/a", Names: []string{"user.a", "system.posix_acl_access"}},
+		fmt.Errorf("复制 /b：%w", &XattrsUnsupported{Path: "/b", Names: []string{"user.a"}}),
+		nil,
+	} {
+		if err := lost.Note(err); err != nil {
+			t.Errorf("设不上的扩展属性不算失败：%v", err)
+		}
+	}
+	if err := lost.Note(os.ErrPermission); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("别的错误照常返回：%v", err)
+	}
+	if got := lost.String(); got != "system.posix_acl_access（1 个文件）、user.a（2 个文件）" {
+		t.Errorf("说明：%s", got)
+	}
 }

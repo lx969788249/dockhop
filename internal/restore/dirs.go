@@ -126,7 +126,7 @@ func cleanupBind(e Entry) error {
 // ---------- 原地换内容（contents） ----------
 
 // recordContents 在原地换 dst 的内容之前（dst 是单独挂载的目录，不能改名，见 restoreBind），把 dst
-// 原来有哪些东西和 dst 本身原来的属主、权限、修改时间记进日志，返回这一条。要在动 dst 之前记：
+// 原来有哪些东西和 dst 本身原来的属主、权限、修改时间、扩展属性记进日志，返回这一条。要在动 dst 之前记：
 // 解压目录也建在 dst 里，建了它，dst 的修改时间就变了。回滚见 undoContents。
 func (r *migrate) recordContents(dst string) (Entry, error) {
 	orig, err := readMeta(dst)
@@ -147,7 +147,7 @@ func (r *migrate) recordContents(dst string) (Entry, error) {
 
 // replaceContents 把解好的 staged 里的东西换进 e.Path（e 是 recordContents 记下的那一条）：先把原来的
 // 东西挪进 e.Path 里的备份目录 e.Backup，再把 staged 里的东西挪进来，最后 e.Path 本身改成迁移过来的
-// 属主、权限、修改时间（挪动之前就读好：挪走里面的东西会改掉目录的修改时间）。都在同一块盘上，
+// 属主、权限、修改时间、扩展属性（挪动之前就读好：挪走里面的东西会改掉目录的修改时间）。都在同一块盘上，
 // 每一步都只是改名。
 func (r *migrate) replaceContents(e Entry, stage, staged string) error {
 	migratedMeta, err := readMeta(staged)
@@ -179,7 +179,7 @@ func (r *migrate) replaceContents(e Entry, stage, staged string) error {
 }
 
 // undoContents 撤销原地换内容（见 replaceContents）：Path 里迁移过来的东西删掉，备份目录里原来的
-// 挪回去，Path 本身改回日志里记的属主、权限、修改时间，最后删掉空了的备份目录。日志里记着 Path
+// 挪回去，Path 本身改回日志里记的属主、权限、修改时间、扩展属性，最后删掉空了的备份目录。日志里记着 Path
 // 原来有哪些东西（Names）：名字不在里面的，或者原来的那个已经挪进了备份目录的，才是迁移过来的；
 // 原来的那个还没挪走（或者已经挪回来了）的留着。所以换到一半、回滚到一半被打断，从头再来一遍都
 // 是安全的。
@@ -196,7 +196,7 @@ func (u *undo) undoContents(e Entry, note func(string, ...any)) {
 				e.Path, filepath.Base(e.Backup))
 		case e.Meta != nil:
 			if err := applyMeta(e.Path, *e.Meta); err != nil {
-				note("目录 %s 没能改回原来的属主、权限和修改时间：%v", e.Path, err)
+				note("目录 %s 没能改回原来的属主、权限、扩展属性和修改时间：%v", e.Path, err)
 			}
 		}
 		return
@@ -241,7 +241,7 @@ func (u *undo) undoContents(e Entry, note func(string, ...any)) {
 	}
 	if e.Meta != nil {
 		if err := applyMeta(e.Path, *e.Meta); err != nil {
-			note("目录 %s 没能改回原来的属主、权限和修改时间：%v", e.Path, err)
+			note("目录 %s 没能改回原来的属主、权限、扩展属性和修改时间：%v", e.Path, err)
 		}
 	}
 }

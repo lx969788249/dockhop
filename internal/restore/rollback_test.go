@@ -20,9 +20,12 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/lx969788249/dockhop/internal/bundle"
 	"github.com/lx969788249/dockhop/internal/docker"
 	"github.com/lx969788249/dockhop/internal/docker/dockertest"
+	"github.com/lx969788249/dockhop/internal/host"
 	"github.com/lx969788249/dockhop/internal/ui"
 )
 
@@ -90,7 +93,7 @@ func TestFileChangesRollBack(t *testing.T) {
 	os.WriteFile(filepath.Join(stage, "compose.yml"), []byte("new compose"), 0o644)
 	os.WriteFile(filepath.Join(stage, ".env"), []byte("A=1"), 0o600)
 	os.WriteFile(filepath.Join(stage, "web", "index.html"), []byte("hi"), 0o644)
-	if err := r.installTree(stage, filepath.Join(world, "proj"), nil); err != nil {
+	if _, err := r.installTree(stage, filepath.Join(world, "proj"), nil); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(filepath.Join(world, "proj", "compose.yml")); string(b) != "new compose" {
@@ -426,6 +429,57 @@ func TestUndoContentsDiskNotMounted(t *testing.T) {
 		if !mounted && (len(problems) == 0 || !strings.Contains(strings.Join(problems, "；"), "没挂上")) {
 			t.Errorf("数据盘没挂上时应停下说明：%v", problems)
 		}
+	}
+}
+
+// 单独挂载的目录原地换内容时（见 replaceContents），目录本身的扩展属性和属主、权限一样换成迁移过来的（例如给
+// 容器用户开权限的 ACL）；回滚时改回原来的：迁移过来的删掉，原来的放回去。扩展属性是二进制的，经过日志要
+// 原样读回。
+func TestContentsSwapDirXattrs(t *testing.T) {
+	root := t.TempDir()
+	dst, staged := filepath.Join(root, "data"), filepath.Join(root, "staged")
+	os.MkdirAll(dst, 0o755)
+	os.MkdirAll(staged, 0o750)
+	os.WriteFile(filepath.Join(staged, "a"), []byte("new"), 0o644)
+	orig := []byte{0xff, 0, 1}
+	if err := unix.Lsetxattr(dst, "user.orig", orig, 0); err != nil {
+		t.Skipf("文件系统不支持扩展属性：%v", err)
+	}
+	if err := unix.Lsetxattr(staged, "user.migrated", []byte("m"), 0); err != nil {
+		t.Fatal(err)
+	}
+	attrs := func() map[string][]byte {
+		t.Helper()
+		got, err := host.Xattrs(dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	r := testMigrate(t, Deps{}, Options{})
+	r.j = testJournal(t)
+	e, err := r.recordContents(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.replaceContents(e, filepath.Join(root, "stage"), staged); err != nil {
+		t.Fatal(err)
+	}
+	if got := attrs(); !maps.EqualFunc(got, map[string][]byte{"user.migrated": []byte("m")}, bytes.Equal) {
+		t.Errorf("目录本身的扩展属性应换成迁移过来的：%q", got)
+	}
+	entries, err := readJournal(r.j.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := testUndo(t, nil, nil)
+	u.mountPoint = func(p string) (bool, error) { return p == dst, nil }
+	if problems := u.rollback(context.Background(), entries); len(problems) > 0 {
+		t.Fatal(problems)
+	}
+	if got := attrs(); !maps.EqualFunc(got, map[string][]byte{"user.orig": orig}, bytes.Equal) {
+		t.Errorf("回滚后目录本身的扩展属性应改回原来的：%q", got)
 	}
 }
 

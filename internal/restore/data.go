@@ -189,7 +189,7 @@ func (r *migrate) restoreBind(ctx context.Context, b bundle.Bind) error {
 	defer os.RemoveAll(swap.stage)
 	rc := bundle.OpenStream(r.pkg.dataDir, "binds/"+b.ID, b.Parts)
 	p := r.Screen.StartProgress("目录 "+ui.ShortPath(b.Path), b.Bytes, "")
-	err = bundle.ExtractTree(io.TeeReader(rc, p), swap.stage)
+	lost, err := bundle.ExtractTree(io.TeeReader(rc, p), swap.stage)
 	rc.Close()
 	p.Done(err)
 	if err == nil && r.Test.Fails("bind:"+b.Path) {
@@ -214,6 +214,9 @@ func (r *migrate) restoreBind(ctx context.Context, b bundle.Bind) error {
 		if err := r.restoreLink(l.Link, l.Target); err != nil {
 			return err
 		}
+	}
+	if len(lost) > 0 {
+		r.Screen.Warn("目录 %s 所在的磁盘不支持这些扩展属性，没能保留：%s", b.Path, lost)
 	}
 	return nil
 }
@@ -260,33 +263,45 @@ func (r *migrate) installProject(p bundle.Project) error {
 		}
 	}
 	skip := func(path string) bool { return spec.Within(path, r.Home) || spec.Within(path, r.pkg.workdir) }
+	lost := host.LostXattrs{}
 	if p.DirParts > 0 {
-		if err := r.extractAndInstall("compose/"+p.Name+"/dir", p.DirParts, p.WorkingDir, skip); err != nil {
+		dirLost, err := r.extractAndInstall("compose/"+p.Name+"/dir", p.DirParts, p.WorkingDir, skip)
+		if err != nil {
 			return err
 		}
+		lost.Add(dirLost)
 	} else if err := r.mkdirAll(p.WorkingDir, 0o755); err != nil {
 		return err
 	}
 	if p.OutParts > 0 {
-		if err := r.extractAndInstall("compose/"+p.Name+"/outside", p.OutParts, "/", skip); err != nil {
+		outLost, err := r.extractAndInstall("compose/"+p.Name+"/outside", p.OutParts, "/", skip)
+		if err != nil {
 			return err
 		}
+		lost.Add(outLost)
+	}
+	if len(lost) > 0 {
+		r.Screen.Warn("Compose 项目 %s 的文件所在的磁盘不支持这些扩展属性，没能保留：%s", p.Name, lost)
 	}
 	return nil
 }
 
-func (r *migrate) extractAndInstall(prefix string, parts int, dest string, skip func(string) bool) error {
+// extractAndInstall 把迁移包里的 prefix 解到临时目录，再逐个放到 dest 下（见 installTree）。返回因为磁盘不支持
+// 没能保留的扩展属性（临时目录、dest 所在的磁盘）。
+func (r *migrate) extractAndInstall(prefix string, parts int, dest string, skip func(string) bool) (host.LostXattrs, error) {
 	stage := filepath.Join(r.pkg.workdir, "stage-"+strings.ReplaceAll(prefix, "/", "-"))
 	_ = os.RemoveAll(stage)
 	if err := os.Mkdir(stage, 0o700); err != nil {
-		return err
+		return nil, err
 	}
 	defer os.RemoveAll(stage)
 	rc := bundle.OpenStream(r.pkg.dataDir, prefix, parts)
-	err := bundle.ExtractTree(rc, stage)
+	lost, err := bundle.ExtractTree(rc, stage)
 	rc.Close()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return r.installTree(stage, dest, skip)
+	installed, err := r.installTree(stage, dest, skip)
+	lost.Add(installed)
+	return lost, err
 }

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/lx969788249/dockhop/internal/host/hosttest"
 )
 
 // 保真测试：用一组常见和不常见的写法创建容器，迁出 → 删除一切 → 迁入，然后把新容器的
@@ -47,6 +49,8 @@ func TestInFidelity(t *testing.T) {
 	os.WriteFile(filepath.Join(ro, "config.txt"), []byte("ro-data"), 0o644)
 	os.WriteFile(filepath.Join(rw, "deep", "er", "state.txt"), []byte("rw-data"), 0o600)
 	os.Symlink("deep/er/state.txt", filepath.Join(rw, "rel-link"))
+	// 挂载目录里的硬链接、扩展属性、稀疏文件
+	kept := hosttest.Make(t, filepath.Join(rw, "kept"))
 	single := filepath.Join(dir, "app.conf") // 单个文件挂载
 	os.WriteFile(single, []byte("single-file"), 0o640)
 	real := filepath.Join(dir, "real")
@@ -125,6 +129,7 @@ volumes:
     env_file: [web.env]
 `), 0o644)
 	os.WriteFile(filepath.Join(solo, "web.env"), []byte("SOLO=1\n"), 0o644)
+	soloKept := hosttest.Make(t, filepath.Join(solo, "kept")) // Compose 项目目录里的文件是逐个放回去的
 	upSolo := exec.Command(c[0], append(c[1:], "up", "-d")...)
 	upSolo.Dir = solo
 	if b, err := upSolo.CombinedOutput(); err != nil {
@@ -216,6 +221,8 @@ volumes:
 	if fi, err := os.Stat(filepath.Join(rw, "deep", "er")); err != nil || fi.Mode().Perm() != 0o750 {
 		t.Errorf("目录权限没有保留：%v %v", fi, err)
 	}
+	kept.Check(t, filepath.Join(rw, "kept"))
+	soloKept.Check(t, filepath.Join(solo, "kept"))
 	if now, _ := os.ReadFile("/etc/localtime"); string(now) != string(localtime) {
 		t.Error("宿主机的 /etc/localtime 不应被改动")
 	}

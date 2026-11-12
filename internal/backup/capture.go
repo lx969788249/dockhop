@@ -13,8 +13,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 
+	"github.com/lx969788249/dockhop/internal/bundle"
 	"github.com/lx969788249/dockhop/internal/docker"
 	"github.com/lx969788249/dockhop/internal/helper"
 	"github.com/lx969788249/dockhop/internal/host"
@@ -244,7 +244,8 @@ func walkRoot(root string, fn func(p, real string, d fs.DirEntry, err error) err
 
 // hostTar 把宿主机上的 roots（目录或文件）写成一个 tar 流。base 为 "/" 时，名字是完整
 // 路径去掉开头的 /（挂载目录）；否则是相对于 base 的路径（Compose 项目目录）。
-// 保留属主、权限、修改时间、软链接和设备文件；socket 没法放进 tar，跳过并记日志。
+// 保留属主、权限、修改时间、软链接、设备文件、扩展属性和空洞（见 bundle.FileHeader）；同一个文件的
+// 几个名字（硬链接）只打包一份内容，其余记成指向它的硬链接。socket 没法放进 tar，跳过并记日志。
 // root 本身是软链接时打包它指向的内容（见 walkRoot）。excludes 里的路径不打包，按原来的写法
 // 或者真实路径（挂载目录记的是真实路径）都行。
 type hostTar struct {
@@ -265,9 +266,10 @@ func (h hostTar) stream() io.ReadCloser {
 
 func (h hostTar) write(w io.Writer) error {
 	tw := tar.NewWriter(w)
+	links := map[host.FileID]string{} // 有几个名字的文件第一次打包时用的名字
 	for _, root := range h.roots {
 		if err := walkRoot(root, func(p, real string, d fs.DirEntry, err error) error {
-			return h.entry(tw, p, real, d, err)
+			return h.entry(tw, links, p, real, d, err)
 		}); err != nil {
 			return err
 		}
@@ -276,7 +278,7 @@ func (h hostTar) write(w io.Writer) error {
 }
 
 // entry 打包一项：p 是按 root 写的路径（决定名字），real 是真实路径（读文件用），见 walkRoot。
-func (h hostTar) entry(tw *tar.Writer, p, real string, d fs.DirEntry, err error) error {
+func (h hostTar) entry(tw *tar.Writer, links map[host.FileID]string, p, real string, d fs.DirEntry, err error) error {
 	if err != nil {
 		return fmt.Errorf("读取 %s 失败：%v", p, err)
 	}
@@ -313,18 +315,20 @@ func (h hostTar) entry(tw *tar.Writer, p, real string, d fs.DirEntry, err error)
 			return err
 		}
 	}
-	hdr, err := tar.FileInfoHeader(info, link)
+	hdr, err := bundle.FileHeader(real, info, link)
 	if err != nil {
-		return err
+		return fmt.Errorf("读取 %s 失败：%v", p, err)
 	}
 	hdr.Name = name
 	if d.IsDir() {
 		hdr.Name += "/"
 	}
-	hdr.Format = tar.FormatPAX
-	hdr.Uname, hdr.Gname = "", "" // 只用数字属主，两台服务器的用户名可能不一样
-	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		hdr.Uid, hdr.Gid = int(st.Uid), int(st.Gid)
+	if id, ok := host.HardLinked(info); ok {
+		if first, seen := links[id]; seen {
+			hdr.Typeflag, hdr.Linkname, hdr.Size, hdr.PAXRecords = tar.TypeLink, first, 0, nil
+			return tw.WriteHeader(hdr)
+		}
+		links[id] = name
 	}
 	if err := tw.WriteHeader(hdr); err != nil {
 		return err

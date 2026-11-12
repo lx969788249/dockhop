@@ -372,7 +372,7 @@ func mergeBinds(ctx context.Context, paths []*bindInfo, screen *ui.Screen) ([]*b
 		b.dir = st.IsDir()
 		b.id = fmt.Sprintf("b%03d", len(binds)+1)
 		screen.Note("统计目录大小 · " + ui.ShortPath(b.path))
-		b.bytes, _ = treeSize(ctx, b.path, nil, 0)
+		b.bytes, _ = treeSize(ctx, []string{b.path}, nil, 0)
 		binds = append(binds, b)
 	}
 	return binds, nil
@@ -400,7 +400,7 @@ func collectProject(ctx context.Context, tool *compose.Tool, u *unit, binds []*b
 	}
 	if !p.inBind {
 		screen.Note("统计项目目录 · " + ui.ShortPath(u.workingDir))
-		p.dirBytes, p.skipped = treeSize(ctx, u.workingDir, p.excludes, bigFileLimit)
+		p.dirBytes, p.skipped = treeSize(ctx, []string{u.workingDir}, p.excludes, bigFileLimit)
 	}
 	cp := compose.Project{Name: u.project, WorkingDir: u.workingDir, Files: u.files}
 	if p.inBind {
@@ -424,9 +424,8 @@ func collectProject(ctx context.Context, tool *compose.Tool, u *unit, binds []*b
 			continue
 		}
 		p.outside = append(p.outside, r)
-		size, _ := treeSize(ctx, r, nil, 0)
-		p.outBytes += size
 	}
+	p.outBytes, _ = treeSize(ctx, p.outside, nil, 0) // 和打包时一样是一份（见 hostRoots）
 	if len(unknown) > 0 {
 		screen.Warn("Compose 项目 %s 的配置里有带变量的路径（%s），没法确定是哪个文件，不会一起迁移；迁入后请确认新服务器上有这些文件",
 			u.project, ui.Names(unknown))
@@ -620,42 +619,62 @@ func approveRoot(pol rootPolicy, path, project string) (real string, system bool
 	return real, false, nil
 }
 
-// treeSize 统计目录或文件的大小，和打包时一样，root 本身是软链接时统计它指向的内容（见 walkRoot）。
-// excludes 里的路径不统计（按原来的写法或者真实路径）；bigLimit 大于 0 时，超过它的文件不统计并
-// 返回它们的路径。
-func treeSize(ctx context.Context, root string, excludes []string, bigLimit int64) (int64, []string) {
-	var total int64
-	var skipped []string
-	_ = walkRoot(root, func(p, real string, d fs.DirEntry, err error) error {
-		if ctx.Err() != nil {
-			return filepath.SkipAll // 按了 Ctrl+C：不用统计完，调用的地方接着会发现
-		}
-		if err != nil {
-			return nil
-		}
-		for _, e := range excludes {
-			if p == e || real == e {
-				if d.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			return nil
-		}
-		if bigLimit > 0 && info.Size() > bigLimit {
-			skipped = append(skipped, p)
-			return nil
-		}
-		total += info.Size()
+// treeSize 统计打包成一份的这几处（目录或文件）迁过去要占的磁盘，和打包时一样：root 本身是软链接时统计
+// 它指向的内容（见 walkRoot）；同一个文件的几个名字（硬链接）只算一次；有空洞的文件只算有数据的部分（见
+// host.DataSize），不然迁入前检查会以为磁盘不够。excludes 里的路径不统计（按原来的写法或者真实路径）；
+// bigLimit 大于 0 时，超过它的文件不统计并返回它们的路径。
+func treeSize(ctx context.Context, roots []string, excludes []string, bigLimit int64) (int64, []string) {
+	s := &sizer{ctx: ctx, excludes: excludes, bigLimit: bigLimit, seen: map[host.FileID]bool{}}
+	for _, root := range roots {
+		_ = walkRoot(root, s.add)
+	}
+	return s.total, s.skipped
+}
+
+// sizer 是 treeSize 统计到哪里了。
+type sizer struct {
+	ctx      context.Context
+	excludes []string
+	bigLimit int64
+	seen     map[host.FileID]bool // 已经算过的有几个名字的文件
+	total    int64
+	skipped  []string
+}
+
+func (s *sizer) add(p, real string, d fs.DirEntry, err error) error {
+	if s.ctx.Err() != nil {
+		return filepath.SkipAll // 按了 Ctrl+C：不用统计完，调用的地方接着会发现
+	}
+	if err != nil {
 		return nil
-	})
-	return total, skipped
+	}
+	for _, e := range s.excludes {
+		if p == e || real == e {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+	}
+	if !d.Type().IsRegular() {
+		return nil
+	}
+	info, err := d.Info()
+	if err != nil {
+		return nil
+	}
+	if s.bigLimit > 0 && info.Size() > s.bigLimit {
+		s.skipped = append(s.skipped, p)
+		return nil
+	}
+	if id, ok := host.HardLinked(info); ok {
+		if s.seen[id] {
+			return nil
+		}
+		s.seen[id] = true
+	}
+	s.total += host.DataSize(real, info)
+	return nil
 }
 
 // driftReason 核对按现在的文件算出来的服务配置和正在运行的容器：镜像不同、或者

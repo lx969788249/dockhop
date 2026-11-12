@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // 迁入的各种写法，迁过去都要照原样运行：Compose 服务有多个副本、同一个服务的副本有的运行有的
@@ -239,6 +241,52 @@ func TestInBindIsMountPoint(t *testing.T) {
 	}
 	if v := exec1(t, name, "cat /data/app.txt"); v != "migrated" {
 		t.Errorf("容器看到的数据：%q", v)
+	}
+	m.waitOutSuccess(t)
+	noLeftovers(t, home)
+}
+
+// 新服务器上放 Compose 项目文件的磁盘不支持扩展属性（这里用 ramfs，实际是没开 ACL 的 ZFS、NFS 这类）：
+// 迁过来的文件上的扩展属性设不上，提醒哪些没能保留，照常迁入。挂载目录用不了 ramfs：它不报告容量，
+// 迁入前检查会当成没有空间。
+func TestInXattrsUnsupported(t *testing.T) {
+	p := fmt.Sprintf("dmtest_xa%d", os.Getpid())
+	t.Cleanup(func() { removeProject(p); removePrefixed(p) })
+	sh(t, "docker", "pull", "-q", "alpine:3.20")
+	dir := filepath.Join(t.TempDir(), p)
+	os.MkdirAll(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "compose.yml"), []byte(`services:
+  web:
+    image: alpine:3.20
+    command: ["sleep", "600"]
+    labels: {com.centurylinklabs.watchtower.enable: "false"}
+`), 0o644)
+	os.WriteFile(filepath.Join(dir, "app.env"), []byte("A=1\n"), 0o644)
+	if err := unix.Lsetxattr(filepath.Join(dir, "app.env"), "user.dockhop", []byte("kept"), 0); err != nil {
+		t.Fatal(err)
+	}
+	c := composeCmd(t)
+	up := exec.Command(c[0], append(c[1:], "-p", p, "up", "-d")...)
+	up.Dir = dir
+	if b, err := up.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, b)
+	}
+	m := startOut(t, "--include", containerByLabel(t, p, "web"))
+	removeProject(p)
+
+	// 新服务器上：项目目录在一块不支持扩展属性的盘上。
+	os.RemoveAll(dir)
+	os.MkdirAll(dir, 0o755)
+	sh(t, "mount", "-t", "ramfs", "ramfs", dir)
+	t.Cleanup(func() { try("umount", dir) })
+	home := t.TempDir()
+	out, code := m.in(t, home, nil)
+	if code != 0 {
+		t.Fatalf("迁入应成功：%d\n%s", code, out)
+	}
+	mustContain(t, out, "Compose 项目 "+p+" 的文件所在的磁盘不支持这些扩展属性，没能保留：user.dockhop（1 个文件）")
+	if b, err := os.ReadFile(filepath.Join(dir, "app.env")); err != nil || string(b) != "A=1\n" {
+		t.Errorf("项目的文件应迁过来：%q %v", b, err)
 	}
 	m.waitOutSuccess(t)
 	noLeftovers(t, home)

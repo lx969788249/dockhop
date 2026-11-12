@@ -234,7 +234,7 @@ func (r *run) checkProject(ctx context.Context, tool *compose.Tool, pkg *bundleF
 	}
 	defer os.RemoveAll(stage)
 	rc := bundle.OpenStream(pkg.dataDir, "compose/"+p.Name+"/"+stream, parts)
-	err := bundle.ExtractTree(rc, stage)
+	_, err := bundle.ExtractTree(rc, stage)
 	rc.Close()
 	if err != nil {
 		r.Log.Printf("没能解开 Compose 项目 %s 的文件来检查：%v", p.Name, err)
