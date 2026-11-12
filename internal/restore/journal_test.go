@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lx969788249/dockhop/internal/docker/dockertest"
 	"github.com/lx969788249/dockhop/internal/ui"
 )
 
@@ -240,5 +242,59 @@ func TestReadJournalUpgradeTakesMetaFromBackup(t *testing.T) {
 	}
 	if m := entries[2].Meta; m != nil {
 		t.Errorf("备份目录不在时没有可取的：%+v", m)
+	}
+}
+
+// 上次迁入已经提交，回滚资料却没删干净（这里是改名备份的旧容器删不掉）：这次迁入照常进行，但那份记录不能丢。
+// 以前开始这次迁入时（begin）连日志一起删掉，剩下的备份就再也没人管了。下次迁入要接着删，删干净了才删记录。
+func TestCommittedLeftoversKeepRecord(t *testing.T) {
+	home := t.TempDir()
+	j, err := openJournal(filepath.Join(home, "rollback", "current"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []Entry{{Op: opRename, Name: "web", ID: "old-web", Backup: "web.dockhop-backup-1"}, {Op: opCommit}} {
+		if err := j.add(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	j.close()
+	removable, deletes := false, 0
+	fake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Method != http.MethodDelete || r.URL.Path != "/containers/old-web" {
+			return false
+		}
+		deletes++
+		if !removable {
+			http.Error(w, `{"message":"删不掉"}`, http.StatusInternalServerError)
+			return true
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return true
+	})
+	dc := fake.Client()
+	r := testRun(t, Deps{Docker: dc, Home: home}, Options{})
+	if err := r.recoverInterrupted(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mg, err := r.begin(nil, &checked{}, &bundleFiles{}, &scope{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mg.j.close()
+	if parked, _ := filepath.Glob(filepath.Join(home, "rollback", "leftover-*")); len(parked) != 1 {
+		t.Fatalf("删不掉时记录应挪到一边留着：%v", parked)
+	}
+
+	removable = true
+	r = testRun(t, Deps{Docker: dc, Home: home}, Options{})
+	if err := r.recoverInterrupted(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if deletes != 2 {
+		t.Errorf("下一次迁入应接着删改名备份的旧容器：删了 %d 次", deletes)
+	}
+	if left, _ := filepath.Glob(filepath.Join(home, "rollback", "*")); len(left) > 0 {
+		t.Errorf("删干净了，记录也应删掉：%v", left)
 	}
 }

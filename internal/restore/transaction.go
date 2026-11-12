@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/lx969788249/dockhop/internal/compose"
 	"github.com/lx969788249/dockhop/internal/ui"
@@ -106,6 +108,7 @@ func (r *migrate) rollback(ctx context.Context) {
 // recoverInterrupted 检查上次迁入有没有被强制结束、留下没删除的改动。
 func (r *run) recoverInterrupted(ctx context.Context) error {
 	s := r.Screen
+	r.cleanLeftovers(ctx)
 	entries, err := readJournal(r.rbDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -124,8 +127,7 @@ func (r *run) recoverInterrupted(ctx context.Context) error {
 	}
 	if committed(entries) {
 		if left := r.undo.cleanupCommitted(ctx, entries); len(left) > 0 {
-			s.Warn("上次迁入已经完成，但有些回滚资料没能删除：%s", strings.Join(left, "；"))
-			return nil
+			return r.parkLeftovers(left)
 		}
 		_ = os.RemoveAll(r.rbDir)
 		return nil
@@ -169,4 +171,35 @@ func (r *run) recoverInterrupted(ctx context.Context) error {
 	s.Info("已删除上次迁入的内容，回到了上次迁入之前的样子")
 	r.cleanHelpers(context.WithoutCancel(ctx))
 	return os.RemoveAll(r.rbDir)
+}
+
+// parkLeftovers 把已经提交、但回滚资料没删干净的日志挪到一边（rollback/leftover-时间），left 是没删掉的。这次
+// 迁入照常进行：开始时（begin）只清空 current，不动它；以后每次迁入都接着删（见 cleanLeftovers），删干净了才删
+// 这份记录。挪不开时停下：不然开始这次迁入时会连日志一起删掉，剩下的备份就再也没人管了。
+func (r *run) parkLeftovers(left []string) error {
+	dst := filepath.Join(filepath.Dir(r.rbDir), "leftover-"+time.Now().Format("20060102-150405.000000000"))
+	if err := os.Rename(r.rbDir, dst); err != nil {
+		return &ui.Failure{Reason: "上次迁入留下的回滚资料没能删干净，也没能挪开", Err: err,
+			Hint: "回滚资料在 " + r.rbDir + "（journal.jsonl 记着要删的备份）：手动删掉这些备份和这个目录后重新运行"}
+	}
+	r.Screen.Warn("上次迁入已经完成，但有些回滚资料没能删除：%s。记录留在 %s，以后每次迁入都会接着删", strings.Join(left, "；"), dst)
+	return nil
+}
+
+// cleanLeftovers 接着删以前迁入没删干净的回滚资料（见 parkLeftovers）：删干净了，记录也删掉；还有删不掉的，
+// 记录留着，说一声，下次迁入再删。
+func (r *run) cleanLeftovers(ctx context.Context) {
+	dirs, _ := filepath.Glob(filepath.Join(filepath.Dir(r.rbDir), "leftover-*"))
+	for _, dir := range dirs {
+		entries, err := readJournal(dir)
+		left := []string{"日志读不了：" + fmt.Sprint(err)}
+		if err == nil {
+			left = r.undo.cleanupCommitted(ctx, entries)
+		}
+		if len(left) == 0 {
+			_ = os.RemoveAll(dir)
+			continue
+		}
+		r.Screen.Warn("以前迁入留下的回滚资料还有没删掉的：%s（记录在 %s，下次迁入接着删）", strings.Join(left, "；"), dir)
+	}
 }
