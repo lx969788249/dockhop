@@ -240,23 +240,17 @@ func (r *run) checkProject(ctx context.Context, tool *compose.Tool, pkg *bundleF
 		r.Log.Printf("没能解开 Compose 项目 %s 的文件来检查：%v", p.Name, err)
 		return nil
 	}
-	var args []string
-	for _, f := range files {
-		if filepath.IsAbs(f) {
-			if !spec.Within(f, p.WorkingDir) {
-				r.Log.Printf("Compose 项目 %s 的配置文件 %s 不在项目目录里，跳过检查", p.Name, f)
-				return nil
-			}
-			f, _ = filepath.Rel(p.WorkingDir, f)
-		}
-		f = filepath.Join(stage, f)
-		if !spec.Within(f, stage) {
-			r.Log.Printf("Compose 项目 %s 的配置文件 %s 不在项目目录里，跳过检查", p.Name, f)
-			return nil
-		}
-		args = append(args, f)
+	args, outPath := stagePaths(files, p.WorkingDir, stage)
+	if outPath != "" {
+		r.Log.Printf("Compose 项目 %s 的配置文件 %s 不在项目目录里，跳过检查", p.Name, outPath)
+		return nil
 	}
-	err = tool.Exec(ctx, compose.Project{Name: p.Name, WorkingDir: stage, Files: args}, r.Log.Printf, "config", "-q")
+	envArgs, outEnv := stagePaths(p.EnvFiles, p.WorkingDir, stage)
+	if outEnv != "" {
+		r.Log.Printf("Compose 项目 %s 的环境文件 %s 不在项目目录里，跳过检查", p.Name, outEnv)
+		return nil
+	}
+	err = tool.Exec(ctx, compose.Project{Name: p.Name, WorkingDir: stage, Files: args, EnvFiles: envArgs}, r.Log.Printf, "config", "-q")
 	if err == nil {
 		return nil
 	}
@@ -273,6 +267,27 @@ func (r *run) checkProject(ctx context.Context, tool *compose.Tool, pkg *bundleF
 	}
 	msg = strings.TrimPrefix(msg, "config -q 失败：")
 	return errors.New(strings.ReplaceAll(msg, stage, p.WorkingDir))
+}
+
+// stagePaths 把 paths（绝对路径或相对于 workingDir）映射到临时目录 stage 下；有路径不在 workingDir
+// 里面时返回那个路径，表示无法在临时目录里单独检查。
+func stagePaths(paths []string, workingDir, stage string) ([]string, string) {
+	var out []string
+	for _, f := range paths {
+		orig := f
+		if filepath.IsAbs(f) {
+			if !spec.Within(f, workingDir) {
+				return nil, orig
+			}
+			f, _ = filepath.Rel(workingDir, f)
+		}
+		f = filepath.Join(stage, f)
+		if !spec.Within(f, stage) {
+			return nil, orig
+		}
+		out = append(out, f)
+	}
+	return out, ""
 }
 
 func legacyHint(tool *compose.Tool) string {

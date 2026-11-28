@@ -94,6 +94,7 @@ type Project struct {
 	WorkingDir  string   `json:"working_dir"`
 	ConfigFiles []string `json:"config_files"`          // 绝对路径
 	ConfigArgs  []string `json:"config_args,omitempty"` // 启动时 -f 的原样写法（可能是相对于项目目录的路径）
+	EnvFiles    []string `json:"env_files,omitempty"`   // 启动时 --env-file 指定的文件（仅默认 .env 时为空）
 	Services    []string `json:"services"`
 	Outside     []string `json:"outside,omitempty"`      // 项目目录以外一起迁移的文件
 	Skipped     []string `json:"skipped,omitempty"`      // 太大没有迁移的文件

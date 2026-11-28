@@ -59,14 +59,21 @@ func (t *Tool) String() string { return strings.Join(t.cmd, " ") + " " + t.Versi
 type Project struct {
 	Name       string
 	WorkingDir string
-	Files      []string // 启动时用的配置文件（绝对路径）
+	Files      []string // 启动时用的配置文件（绝对路径，或相对于项目目录）
+	EnvFiles   []string // 启动时 --env-file 指定的文件（可为空）
 }
 
-func (t *Tool) args(p Project, extra ...string) []string {
+func (t *Tool) args(p Project, withDir bool, extra ...string) []string {
 	a := append([]string{}, t.cmd...)
 	a = append(a, "-p", p.Name)
+	if withDir {
+		a = append(a, "--project-directory", p.WorkingDir)
+	}
 	for _, f := range p.Files {
 		a = append(a, "-f", f)
+	}
+	for _, f := range p.EnvFiles {
+		a = append(a, "--env-file", f)
 	}
 	return append(a, extra...)
 }
@@ -122,7 +129,7 @@ func (t *Tool) Services(ctx context.Context, p Project) (map[string]Service, err
 	if t.Legacy() {
 		return nil, nil
 	}
-	out, err := run(ctx, p.WorkingDir, t.args(p, "config", "--format", "json"))
+	out, err := run(ctx, p.WorkingDir, t.args(p, false, "config", "--format", "json"))
 	if err != nil {
 		return nil, err
 	}
@@ -140,12 +147,7 @@ func (t *Tool) Services(ctx context.Context, p Project) (map[string]Service, err
 func (t *Tool) Exec(ctx context.Context, p Project, logf func(string, ...any), args ...string) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
-	argv := append([]string{}, t.cmd...)
-	argv = append(argv, "-p", p.Name, "--project-directory", p.WorkingDir)
-	for _, f := range p.Files {
-		argv = append(argv, "-f", f)
-	}
-	argv = append(argv, args...)
+	argv := t.args(p, true, args...)
 	logf("$ %s", strings.Join(argv, " "))
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = p.WorkingDir

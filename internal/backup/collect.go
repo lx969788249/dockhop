@@ -402,7 +402,7 @@ func collectProject(ctx context.Context, tool *compose.Tool, u *unit, binds []*b
 		screen.Note("统计项目目录 · " + ui.ShortPath(u.workingDir))
 		p.dirBytes, p.skipped = treeSize(ctx, []string{u.workingDir}, p.excludes, bigFileLimit)
 	}
-	cp := compose.Project{Name: u.project, WorkingDir: u.workingDir, Files: u.files}
+	cp := compose.Project{Name: u.project, WorkingDir: u.workingDir, Files: u.files, EnvFiles: u.envFiles}
 	if p.inBind {
 		for _, f := range compose.CheckFiles(cp) {
 			_, system, err := approveRoot(checkRoot, f, dir)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ const (
 	labelProject      = "com.docker.compose.project"
 	labelWorkingDir   = "com.docker.compose.project.working_dir"
 	labelConfigFiles  = "com.docker.compose.project.config_files"
+	labelEnvFiles     = "com.docker.compose.project.environment_file"
 	labelService      = "com.docker.compose.service"
 	labelOneoff       = "com.docker.compose.oneoff"
 	labelSwarmService = "com.docker.swarm.service.name"
@@ -40,6 +42,7 @@ type unit struct {
 	workingDir string
 	files      []string // Compose 配置文件（绝对路径）
 	fileArgs   []string // 启动时 -f 的原样写法（老的 docker-compose 会把相对路径原样记在标签里）
+	envFiles   []string // 启动时 --env-file 指定的文件（绝对路径；只有默认 .env 时为空）
 	items      []*item
 	panel      bool
 	note       string
@@ -126,10 +129,14 @@ func buildInventory(ctx context.Context, dc *docker.Client, screen *ui.Screen) (
 				key := proj + "|" + wdir
 				u := projects[key]
 				if u == nil {
-					u = &unit{project: proj, workingDir: wdir, files: files, fileArgs: fileArgs(labels[labelConfigFiles], files)}
+					u = &unit{project: proj, workingDir: wdir}
 					projects[key] = u
 					order = append(order, u)
 				}
+				// 同一个项目不同容器启动时可能带有不同的 -f 或 --env-file，合并并去重。
+				u.files = appendUnique(u.files, files...)
+				u.fileArgs = appendUnique(u.fileArgs, fileArgs(labels[labelConfigFiles], files)...)
+				u.envFiles = appendUnique(u.envFiles, composeEnvFiles(labels, wdir, screen)...)
 				u.items = append(u.items, it)
 				inv.unitOf[it] = u
 				continue
@@ -154,6 +161,10 @@ func buildInventory(ctx context.Context, dc *docker.Client, screen *ui.Screen) (
 	})
 	for _, u := range order {
 		sort.Slice(u.items, func(i, j int) bool { return u.items[i].name() < u.items[j].name() })
+		// 只用了项目目录里的默认 .env 时不额外记 --env-file：任何版本的 Compose 都会自动读取它。
+		if u.project != "" && len(u.envFiles) == 1 && filepath.Clean(u.envFiles[0]) == filepath.Join(filepath.Clean(u.workingDir), ".env") {
+			u.envFiles = nil
+		}
 	}
 	inv.units = order
 	return inv, nil
@@ -191,6 +202,33 @@ func composeLocation(labels map[string]string) (string, []string, string) {
 		kept = append(kept, f)
 	}
 	return wdir, kept, ""
+}
+
+// composeEnvFiles 从标签里读出启动时 --env-file 指定的文件（解析为绝对路径）。已不存在的临时文件
+// 跳过并记日志，不因此把整个 Compose 项目降级成独立容器。
+func composeEnvFiles(labels map[string]string, wdir string, screen *ui.Screen) []string {
+	var out []string
+	for _, f := range splitConfigFiles(labels[labelEnvFiles]) {
+		if !filepath.IsAbs(f) && wdir != "" {
+			f = filepath.Join(wdir, f)
+		}
+		f = filepath.Clean(f)
+		if st, err := os.Stat(f); err != nil || st.IsDir() {
+			screen.Detail("Compose 项目 %s 标签里记录的环境文件 %s 不存在，跳过", labels[labelProject], f)
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+func appendUnique(dst []string, items ...string) []string {
+	for _, s := range items {
+		if !slices.Contains(dst, s) {
+			dst = append(dst, s)
+		}
+	}
+	return dst
 }
 
 // fileArgs 是启动时 -f 的原样写法：去掉迁入时临时加的覆盖文件，其余和标签里一样。

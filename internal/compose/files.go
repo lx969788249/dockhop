@@ -65,6 +65,9 @@ func walk(p Project) *walker {
 		// -f 的文件里的相对路径都从项目目录算起，不管文件本身在哪。
 		w.parse(w.add(f, p.WorkingDir), p.WorkingDir)
 	}
+	for _, f := range p.EnvFiles {
+		w.add(f, p.WorkingDir)
+	}
 	return w
 }
 

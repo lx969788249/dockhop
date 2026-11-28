@@ -343,7 +343,7 @@ func (r *migrate) createProject(ctx context.Context, u *unit) error {
 	if len(files) == 0 {
 		files = p.ConfigFiles
 	}
-	cp := compose.Project{Name: p.Name, WorkingDir: p.WorkingDir, Files: append([]string(nil), files...)}
+	cp := compose.Project{Name: p.Name, WorkingDir: p.WorkingDir, Files: append([]string(nil), files...), EnvFiles: append([]string(nil), p.EnvFiles...)}
 	// 旧版本镜像、改名的 digest 镜像、删掉了文件的镜像：用一个临时的覆盖文件按服务指定镜像，
 	// 不改用户自己的文件。
 	override := map[string]map[string]string{}

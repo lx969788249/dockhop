@@ -202,3 +202,43 @@ configs:
 		t.Errorf("检查用的配置文件：\n实际 %s\n期望 %s", strings.Join(rel, " "), want)
 	}
 }
+
+// 启动时 --env-file 指定的文件：在项目目录外的随 DeclaredFiles 一起迁移，在项目目录里的进 CheckFiles；
+// 调用 docker compose config / Exec 时原样带上 --env-file。
+func TestEnvFilesDeclaredCheckedAndPassed(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "app")
+	os.MkdirAll(proj, 0o755)
+	main := filepath.Join(proj, "compose.yml")
+	inEnv := filepath.Join(proj, "prod.env")
+	outEnv := filepath.Join(root, "shared.env")
+	os.WriteFile(main, []byte("services:\n  web: {image: alpine}\n"), 0o644)
+	os.WriteFile(inEnv, []byte("A=1\n"), 0o644)
+	os.WriteFile(outEnv, []byte("B=2\n"), 0o644)
+
+	p := Project{Name: "app", WorkingDir: proj, Files: []string{main}, EnvFiles: []string{inEnv, outEnv}}
+	outside, _ := DeclaredFiles(p)
+	if !reflect.DeepEqual(outside, []string{outEnv}) {
+		t.Errorf("项目外的 --env-file 应进入 DeclaredFiles：%v", outside)
+	}
+	check := CheckFiles(p)
+	if !reflect.DeepEqual(check, []string{main, inEnv}) {
+		t.Errorf("项目内的 --env-file 应进入 CheckFiles：%v", check)
+	}
+
+	bin := filepath.Join(root, "fake-compose")
+	logPath := filepath.Join(root, "argv.log")
+	os.WriteFile(bin, []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> "+logPath+"\necho '{\"services\":{}}'\n"), 0o755)
+	tool := &Tool{cmd: []string{bin}, Version: "2.38.0"}
+	if _, err := tool.Services(t.Context(), p); err != nil {
+		t.Fatal(err)
+	}
+	if err := tool.Exec(t.Context(), p, func(string, ...any) {}, "up", "--no-start"); err != nil {
+		t.Fatal(err)
+	}
+	logged, _ := os.ReadFile(logPath)
+	wantFlag := "--env-file " + inEnv + " --env-file " + outEnv
+	if strings.Count(string(logged), wantFlag) != 2 {
+		t.Errorf("Services 和 Exec 都应带上 %q：\n%s", wantFlag, logged)
+	}
+}

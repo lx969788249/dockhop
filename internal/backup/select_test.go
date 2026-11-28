@@ -2,10 +2,18 @@ package backup
 
 import (
 	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/lx969788249/dockhop/internal/docker"
+	"github.com/lx969788249/dockhop/internal/docker/dockertest"
 	"github.com/lx969788249/dockhop/internal/ui"
 )
 
@@ -88,5 +96,83 @@ func TestChooseUnitsFromMenu(t *testing.T) {
 	}
 	if _, err := chooseUnits(menuInventory(), nil, ui.New(&out, false, nil), ui.NewPrompter(nil, &out)); err == nil {
 		t.Error("不能提问时应停下")
+	}
+}
+
+// 同一个 Compose 项目不同容器上的 -f 和 --env-file 标签要合并起来（不能只看第一个容器）；
+// 只用了项目目录默认 .env 的不用额外记 --env-file；--env-file 指向的临时文件已经删掉时，
+// 项目仍按 Compose 迁移，不降级成独立容器。
+func TestBuildInventoryMergesComposeFilesAndEnvFiles(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "app")
+	os.MkdirAll(proj, 0o755)
+	baseYml := filepath.Join(proj, "compose.yml")
+	extraYml := filepath.Join(proj, "compose.override.yml")
+	prodEnv := filepath.Join(root, "prod.env")
+	dotEnv := filepath.Join(proj, ".env")
+	for _, f := range []string{baseYml, extraYml, prodEnv, dotEnv} {
+		os.WriteFile(f, []byte("x\n"), 0o644)
+	}
+	defProj := filepath.Join(root, "def")
+	os.MkdirAll(defProj, 0o755)
+	defYml := filepath.Join(defProj, "compose.yml")
+	defDotEnv := filepath.Join(defProj, ".env")
+	os.WriteFile(defYml, []byte("x\n"), 0o644)
+	os.WriteFile(defDotEnv, []byte("A=1\n"), 0o644)
+
+	missingEnv := filepath.Join(root, "gone.env")
+	inspect := map[string]string{
+		"a-web": fmt.Sprintf(`{"Id":"a-web","Name":"/app-web-1","Config":{"Labels":{`+
+			`"com.docker.compose.project":"app","com.docker.compose.service":"web",`+
+			`"com.docker.compose.project.working_dir":%q,`+
+			`"com.docker.compose.project.config_files":%q,`+
+			`"com.docker.compose.project.environment_file":%q}}}`, proj, baseYml, prodEnv+","+missingEnv),
+		"a-db": fmt.Sprintf(`{"Id":"a-db","Name":"/app-db-1","Config":{"Labels":{`+
+			`"com.docker.compose.project":"app","com.docker.compose.service":"db",`+
+			`"com.docker.compose.project.working_dir":%q,`+
+			`"com.docker.compose.project.config_files":%q,`+
+			`"com.docker.compose.project.environment_file":%q}}}`, proj, baseYml+","+extraYml, dotEnv+","+prodEnv),
+		"d-web": fmt.Sprintf(`{"Id":"d-web","Name":"/def-web-1","Config":{"Labels":{`+
+			`"com.docker.compose.project":"def","com.docker.compose.service":"web",`+
+			`"com.docker.compose.project.working_dir":%q,`+
+			`"com.docker.compose.project.config_files":%q,`+
+			`"com.docker.compose.project.environment_file":%q}}}`, defProj, defYml, defDotEnv),
+	}
+	fake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+		switch {
+		case r.URL.Path == "/containers/json":
+			io.WriteString(w, `[{"Id":"a-web","Names":["/app-web-1"]},{"Id":"a-db","Names":["/app-db-1"]},{"Id":"d-web","Names":["/def-web-1"]}]`)
+		case strings.HasPrefix(r.URL.Path, "/containers/") && strings.HasSuffix(r.URL.Path, "/json"):
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/containers/"), "/json")
+			io.WriteString(w, inspect[id])
+		default:
+			return false
+		}
+		return true
+	})
+	var out bytes.Buffer
+	inv, err := buildInventory(context.Background(), fake.Client(), ui.New(&out, false, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	byProj := map[string]*unit{}
+	for _, u := range inv.units {
+		if u.project != "" {
+			byProj[u.project] = u
+		}
+	}
+	app := byProj["app"]
+	if app == nil {
+		t.Fatalf("应识别出 app 项目：%+v", inv.units)
+	}
+	if !slices.Equal(app.files, []string{baseYml, extraYml}) {
+		t.Errorf("app 的配置文件应合并两个容器：%v", app.files)
+	}
+	if !slices.Equal(app.envFiles, []string{prodEnv, dotEnv}) {
+		t.Errorf("app 的 envFiles 应合并且去掉不存在的：%v", app.envFiles)
+	}
+	def := byProj["def"]
+	if def == nil || len(def.envFiles) != 0 {
+		t.Errorf("只有默认 .env 时不需要额外记 envFiles：%+v", def)
 	}
 }
