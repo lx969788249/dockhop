@@ -795,9 +795,13 @@ func diskIssues(plan *bundle.Plan, t *Target, d *Decisions, o Options, usedVolum
 			backups += max(t.VolumeBytes(v.Name), 0)
 		}
 	}
-	// 解开后的数据：镜像（格式版本 1 在包里）、数据卷、目录、Compose 项目的文件、容器里的改动。
+	// 解开后的数据：格式版本 1 的镜像在包里会解开；格式版本 2 的镜像单独文件流式加载进 Docker，不占解压目录。
 	// 写进 Docker 的：镜像、数据卷、容器里的改动（写进新容器）。
-	extracted := plan.Sizes.Images + plan.Sizes.Volumes + plan.Sizes.Binds + plan.Sizes.Projects + plan.Sizes.Changes
+	extractedImages := plan.Sizes.Images
+	if len(plan.Images) > 0 || plan.Sizes.ImageFiles > 0 {
+		extractedImages = 0
+	}
+	extracted := extractedImages + plan.Sizes.Volumes + plan.Sizes.Binds + plan.Sizes.Projects + plan.Sizes.Changes
 	dockerNeed := plan.Sizes.Images + plan.Sizes.Volumes + plan.Sizes.Changes - keptVolumes
 	base, berr := t.Disk(o.BaseDir)
 	root, rerr := t.Disk(t.DockerRoot)

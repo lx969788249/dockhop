@@ -83,6 +83,31 @@ func TestDiskCountsProjectsAndChanges(t *testing.T) {
 	}
 }
 
+// 格式版本 2 的镜像单独加密传输、直接流式加载进 Docker，不会解开到解压目录里：
+// 同一块盘上只需算 1 份下载文件 + 1 份加载进 Docker 的镜像，不能把 Images 在 extracted 里再算一遍。
+func TestDiskV2ImagesNotDoubleCounted(t *testing.T) {
+	p := testPlan()
+	p.Sizes.ImageFiles = 120 << 20
+	p.Images = []bundle.ImageFile{{File: "image-1", Bytes: 120 << 20, Size: 200 << 20}}
+	r := Evaluate(p, testTarget(), &Decisions{}, Options{})
+	want := (100 + 120 + 50 + 200) << 20
+	if r.NeedBytes != int64(want) {
+		t.Errorf("v2 同一块磁盘需要的空间：%d，应为 %d（不应在 extracted 里多算一份 Images）", r.NeedBytes, want)
+	}
+	// 分盘时，下载盘同样不含解开后的 Images。
+	tg := testTarget()
+	tg.Disk = func(path string) (host.Disk, error) {
+		if path == "/var/lib/docker" {
+			return host.Disk{Path: path, Free: 500 << 20, Dev: 2}, nil
+		}
+		return host.Disk{Path: path, Free: 300 << 20, Dev: 1}, nil // 够 (100+120+50)=270MB，但不够 470MB
+	}
+	r2 := Evaluate(p, tg, &Decisions{}, Options{BaseDir: "/tmp"})
+	if find(r2, "disk_base") != nil {
+		t.Errorf("v2 分盘时下载盘有 300MB 足够 270MB，不应误报空间不够：%+v", r2.Issues)
+	}
+}
+
 func TestEvaluatePorts(t *testing.T) {
 	tg := testTarget()
 	tg.Listeners = []host.Listener{{Proto: "tcp", Addr: "0.0.0.0", Port: 80}, {Proto: "tcp", Addr: "0.0.0.0", Port: 81}, {Proto: "tcp", Addr: "::", Port: 22}}
