@@ -5,12 +5,22 @@
 // 从 Gitee 或 GitHub 下载，不经过这里。
 //
 // /count 是成功完成迁移的次数：程序开头的菜单显示它（通过一行命令运行时用 run.sh 里填好的，直接
-// 运行程序时来这里读）；迁入成功时程序发一个空的 POST，次数加 1。/failed 是迁移失败的次数：迁出、
-// 迁入失败时程序发一个空的 POST，次数加 1。/stats 显示这两个次数和成功率，浏览器、命令行都能看。
-// D1 里只存这两个数字，不记录任何别的东西。
+// 运行程序时来这里读）；迁入成功时程序发一个空的 POST，次数加 1。
+// /failed 是迁移失败的次数和固定错误点分布：迁出、迁入动手后失败时程序发 POST（可选携带 JSON
+// {"point":"in:start"}，只认固定代号，不含任何服务器信息），failed 和对应错误点计数各加 1。
+// /report 仅在用户于交互终端明确输入 y 同意后，接收经过深度脱敏的错误日志，返回短编号并存入 D1
+//（不对外提供读取接口，仅开发者通过 D1 查询，且自动清理旧记录）。
+// /stats 显示成功、失败的次数、成功率、错误点分布和已收到的脱敏日志份数，浏览器、命令行都能看。
 
 const SCRIPT = "https://raw.githubusercontent.com/lx969788249/dockhop/main/run.sh";
 const REPO = "https://github.com/lx969788249/dockhop";
+
+const POINT_RE = /^(in|out):[a-z_]{1,24}$/;
+const PLATFORM_RE = /^[a-z0-9_/-]{1,32}$/;
+const MAX_REPORT_BODY = 96 * 1024;
+const MAX_REPORT_LOG = 64 * 1024;
+const MAX_REPORTS_KEEP = 500;
+const REPORT_TTL_DAYS = 30;
 
 // 命令行工具：curl、wget、PowerShell 之类。其他（浏览器）一律跳到项目页。
 const isCLI = (ua) => /^(curl|wget|fetch|libfetch|httpie|python-requests|go-http-client|powershell)/i.test(ua) || ua === "";
@@ -31,7 +41,10 @@ export default {
       return count(request, env);
     }
     if (url.pathname === "/failed" && request.method === "POST") {
-      return bump(request, env, "failed");
+      return recordFailed(request, env);
+    }
+    if (url.pathname === "/report" && request.method === "POST") {
+      return recordReport(request, env);
     }
     if (url.pathname === "/stats") {
       return stats(env);
@@ -85,14 +98,25 @@ async function count(request, env) {
   return bump(request, env, "n");
 }
 
+// allowClient 检查请求来自 DockHop 且未触发速率限制（同一个地址一分钟合计最多 5 次）。
+async function allowClient(request, env) {
+  const ua = request.headers.get("user-agent") ?? "";
+  if (!ua.startsWith("DockHop/")) {
+    return { ok: false, status: 403, ua };
+  }
+  const ip = request.headers.get("cf-connecting-ip") ?? "";
+  const { success } = await env.LIMIT.limit({ key: ip });
+  if (!success) {
+    return { ok: false, status: 429, ua };
+  }
+  return { ok: true, status: 200, ua };
+}
+
 // bump 把一个次数加 1（column 是 n：成功完成迁移的次数，或者 failed：迁移失败的次数）。出了问题
 // （例如免费额度用完）返回 503，程序不管结果。
 async function bump(request, env, column) {
   try {
-    // 只认 DockHop 发来的；同一个地址一分钟最多算 5 次（成功、失败合计），防止有人刷数字。
-    const ua = request.headers.get("user-agent") ?? "";
-    const ip = request.headers.get("cf-connecting-ip") ?? "";
-    if (ua.startsWith("DockHop/") && (await env.LIMIT.limit({ key: ip })).success) {
+    if ((await allowClient(request, env)).ok) {
       await env.DB.prepare(`UPDATE counter SET ${column} = ${column} + 1`).run();
     }
     return new Response(null, { status: 204 });
@@ -101,8 +125,106 @@ async function bump(request, env, column) {
   }
 }
 
-// stats 显示成功、失败的次数和成功率（最多保留一位小数；还没有记录时不算成功率）。出了问题
-// （例如免费额度用完）返回 503。
+// recordFailed 记录一次失败，可选携带 JSON {"point":"in:start"}（兼容旧版空请求体）。
+async function recordFailed(request, env) {
+  try {
+    if (!(await allowClient(request, env)).ok) {
+      return new Response(null, { status: 204 });
+    }
+    let point = "";
+    try {
+      const raw = (await request.text()).slice(0, 512);
+      if (raw) {
+        const data = JSON.parse(raw);
+        if (typeof data?.point === "string" && POINT_RE.test(data.point)) {
+          point = data.point;
+        }
+      }
+    } catch {
+      // 旧版客户端发空请求体或非 JSON 时忽略，照常记总失败数
+    }
+    await env.DB.prepare("UPDATE counter SET failed = failed + 1").run();
+    if (point) {
+      try {
+        await env.DB.prepare(
+          "INSERT INTO failure_points (point, n) VALUES (?, 1) ON CONFLICT(point) DO UPDATE SET n = n + 1"
+        )
+          .bind(point)
+          .run();
+      } catch {
+        // 新表尚未迁移时不拖累主计数
+      }
+    }
+    return new Response(null, { status: 204 });
+  } catch {
+    return text("暂时记不了\n", 503);
+  }
+}
+
+// recordReport 接收经用户明确同意上传的脱敏错误日志，存入 D1 并返回短编号（仅开发者可查）。
+async function recordReport(request, env) {
+  try {
+    const auth = await allowClient(request, env);
+    if (!auth.ok) {
+      return text(auth.status === 429 ? "请求过于频繁\n" : "拒绝访问\n", auth.status);
+    }
+    const cl = Number(request.headers.get("content-length") ?? "0");
+    if (Number.isFinite(cl) && cl > MAX_REPORT_BODY) {
+      return text("日志过大\n", 413);
+    }
+    const raw = await request.text();
+    if (raw.length > MAX_REPORT_BODY) {
+      return text("日志过大\n", 413);
+    }
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      return text("格式不对\n", 400);
+    }
+    if (typeof data?.log !== "string" || data.log.trim() === "") {
+      return text("缺少日志内容\n", 400);
+    }
+    const version = auth.ua.slice("DockHop/".length).trim().slice(0, 32);
+    const mode = data.mode === "out" || data.mode === "in" ? data.mode : "";
+    const point = typeof data.point === "string" && POINT_RE.test(data.point) ? data.point : "";
+    const platform = typeof data.platform === "string" && PLATFORM_RE.test(data.platform) ? data.platform : "";
+    const log = data.log.slice(0, MAX_REPORT_LOG);
+    const id = reportID();
+    const createdAt = new Date().toISOString();
+
+    await env.DB.prepare(
+      "INSERT INTO reports (id, created_at, version, platform, mode, point, log) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    )
+      .bind(id, createdAt, version, platform, mode, point, log)
+      .run();
+
+    // 自动清理超过 30 天或超出最近 500 条的旧日志，避免占满 D1 免费额度。
+    try {
+      const cutoff = new Date(Date.now() - REPORT_TTL_DAYS * 86400 * 1000).toISOString();
+      await env.DB.prepare(
+        `DELETE FROM reports WHERE created_at < ?
+         OR id NOT IN (SELECT id FROM reports ORDER BY created_at DESC LIMIT ${MAX_REPORTS_KEEP})`
+      )
+        .bind(cutoff)
+        .run();
+    } catch {
+      // 清理失败不影响返回编号
+    }
+    return text(`${id}\n`, 201);
+  } catch {
+    return text("暂时收不了\n", 503);
+  }
+}
+
+function reportID() {
+  const b = new Uint8Array(4);
+  crypto.getRandomValues(b);
+  return "R-" + Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+// stats 显示成功、失败的次数、成功率、失败错误点分布和已收到的脱敏日志份数。
+// 不公开任何日志原文。出了问题（例如免费额度用完）返回 503。
 async function stats(env) {
   try {
     const row = await env.DB.prepare("SELECT n, failed FROM counter").first();
@@ -111,6 +233,28 @@ async function stats(env) {
     let body = `成功：${n} 次\n失败：${failed} 次\n`;
     if (n + failed > 0) {
       body += `成功率：${Math.round((1000 * n) / (n + failed)) / 10}%\n`;
+    }
+    try {
+      const pts = await env.DB.prepare("SELECT point, n FROM failure_points WHERE n > 0 ORDER BY n DESC, point ASC").all();
+      const rows = pts?.results ?? [];
+      if (rows.length > 0) {
+        const width = Math.max(...rows.map((r) => String(r.point).length));
+        body += "\n失败分布：\n";
+        for (const r of rows) {
+          body += `  ${String(r.point).padEnd(width)}  ${r.n} 次\n`;
+        }
+      }
+    } catch {
+      // 新表尚未迁移时照旧返回基础统计
+    }
+    try {
+      const rep = await env.DB.prepare("SELECT COUNT(*) AS c FROM reports").first();
+      const c = rep?.c ?? 0;
+      if (c > 0) {
+        body += `\n已收到脱敏错误日志：${c} 份\n`;
+      }
+    } catch {
+      // 新表尚未迁移时忽略
     }
     return text(body, 200);
   } catch {

@@ -54,9 +54,10 @@ type Deps struct {
 	Home     string
 	Version  string
 	Test     testpoint.Settings // 测试用的设置，照常运行时是零值（见 testpoint）
-	// Failed 在停机打包之后迁出失败时调用一次，可以为空；还没改动就取消或者停下、按 Ctrl+C 中断、
-	// 传输开始之后自己结束传输时都不调用（见 ending）。之后还有收尾：显示结果。
-	Failed func()
+	// Failed 在停机打包之后迁出失败时调用一次，传入不含隐私信息的固定错误点代号（如 out:pack），
+	// 可以为空；还没改动就取消或者停下、按 Ctrl+C 中断、传输开始之后自己结束传输时都不调用（见 ending）。
+	// 之后还有收尾：显示结果。
+	Failed func(point string)
 }
 
 // totalSteps 是迁出一共几步。
@@ -99,7 +100,7 @@ func Run(ctx context.Context, d Deps, o Options) error {
 	r.cleanup()
 	end := r.ending(ctx, err)
 	if end == endFailed && d.Failed != nil {
-		d.Failed()
+		d.Failed(r.failPoint())
 	}
 	return r.report(end)
 }

@@ -35,7 +35,7 @@ func TestCancelWhileChecking(t *testing.T) {
 	var out bytes.Buffer
 	var counted []string
 	err := Run(ctx, Deps{Docker: dc, Screen: ui.New(&out, false, nil).WithContext(ctx), Home: t.TempDir(),
-		Succeeded: func() { counted = append(counted, "成功") }, Failed: func() { counted = append(counted, "失败") },
+		Succeeded: func() { counted = append(counted, "成功") }, Failed: func(string) { counted = append(counted, "失败") },
 	}, Options{Link: link, Yes: true})
 	if !errors.Is(err, ui.ErrCancelled) || !strings.Contains(out.String(), "已取消，这台服务器上什么都没有改动") || strings.Contains(out.String(), "✗") {
 		t.Fatalf("应按已取消处理、不显示失败：%v\n%s", err, out.String())
@@ -54,7 +54,7 @@ func TestStopBeforeChangeNotCounted(t *testing.T) {
 	var out bytes.Buffer
 	var counted []string
 	err := Run(context.Background(), Deps{Docker: dc, Screen: ui.New(&out, false, nil), Home: t.TempDir(),
-		Succeeded: func() { counted = append(counted, "成功") }, Failed: func() { counted = append(counted, "失败") },
+		Succeeded: func() { counted = append(counted, "成功") }, Failed: func(string) { counted = append(counted, "失败") },
 	}, Options{Link: link, Yes: true})
 	if !errors.Is(err, ui.ErrReported) || !strings.Contains(out.String(), "❌ 迁入失败") || len(counted) > 0 {
 		t.Fatalf("应显示失败，不算成功也不算失败：%v %v\n%s", err, counted, out.String())
@@ -211,5 +211,30 @@ func TestRunDefaultsMountPoint(t *testing.T) {
 	defer mg.j.close()
 	if _, err := mg.newDirSwap(t.TempDir(), true); err != nil && runtime.GOOS == "linux" {
 		t.Fatal(err)
+	}
+}
+
+func TestFailPoint(t *testing.T) {
+	r := testRun(t, Deps{}, Options{})
+	r.Screen.Begin(5, totalSteps, "恢复数据")
+	if got := r.failPoint(endFailed); got != "in:data" {
+		t.Errorf("第 5 步 = %q，应为 in:data", got)
+	}
+	r.Screen.Fail()
+	if got := r.failPoint(endFailed); got != "in:data" {
+		t.Errorf("Fail() 后仍应为 in:data，实际 %q", got)
+	}
+	if got := r.failPoint(endPartial); got != "in:partial" {
+		t.Errorf("部分迁入 = %q，应为 in:partial", got)
+	}
+
+	r2 := testRun(t, Deps{}, Options{})
+	r2.at.sc = &scope{}
+	if got := r2.failPoint(endStopped); got != "in:begin" {
+		t.Errorf("开始事务失败 = %q，应为 in:begin", got)
+	}
+
+	if StepPoint(0) != "" || StepPoint(6) != "in:start" {
+		t.Errorf("StepPoint 异常：0=%q 6=%q", StepPoint(0), StepPoint(6))
 	}
 }

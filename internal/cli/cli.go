@@ -43,6 +43,7 @@ type Env struct {
 	Args     []string
 	Count    string // 成功完成迁移的次数的地址（见 count.go）；为空时不访问
 	Failed   string // 迁移失败的次数的地址（见 count.go）；为空时不访问
+	Report   string // 脱敏错误日志上报的地址（见 report.go）；为空时不询问也不上传
 	// Interrupts 是用户按的 Ctrl+C（以及 SIGTERM、SIGHUP），按 watchInterrupts 的规则处理；为空时不处理。
 	Interrupts <-chan os.Signal
 	// Exit 立即结束程序（收尾时用户确认要停止，见 watchInterrupts），默认 os.Exit。
@@ -265,13 +266,18 @@ func runOut(env *Env, opts OutOptions) error {
 		return ui.ErrReported
 	}
 	wait := func() {} // 迁出失败时发出的计数，退出前等它结束
+	point := ""
 	err = backup.Run(env.Context, backup.Deps{
 		Docker: t.docker, Screen: t.screen, Prompt: t.prompt, Log: t.log, Redactor: t.redactor,
 		Home: t.home, Version: env.Version, Test: t.test,
-		Failed: func() { wait = countFailed(env) },
+		Failed: func(p string) { point = p; wait = countFailed(env, p) },
 	}, backup.Options{Include: opts.Include, StopShared: opts.StopShared, Port: opts.Port, Host: opts.Host})
 	t.finish(err)
 	wait()
+	if point == "" {
+		point = backup.StepPoint(t.screen.Step())
+	}
+	offerLogUpload(t, err, "out", point, opts.Host, "")
 	return err
 }
 
@@ -314,14 +320,19 @@ func runIn(env *Env, opts InOptions) error {
 	}
 	t.redactor.AddSecret(link.Secret())
 	wait := func() {} // 迁入成功、失败时发出的计数，退出前等它结束
+	point := ""
 	err = restore.Run(env.Context, restore.Deps{
 		Docker: t.docker, Screen: t.screen, Prompt: t.prompt, Log: t.log, Redactor: t.redactor,
 		Home: t.home, Version: env.Version, Test: t.test,
 		Succeeded: func() { wait = countSucceeded(env) },
-		Failed:    func() { wait = countFailed(env) },
+		Failed:    func(p string) { point = p; wait = countFailed(env, p) },
 	}, restore.Options{Link: link, Yes: opts.Yes, Existing: opts.Existing, KeepSucceeded: opts.KeepSucceeded})
 	t.finish(err)
 	wait()
+	if point == "" {
+		point = restore.StepPoint(t.screen.Step())
+	}
+	offerLogUpload(t, err, "in", point, link.Host, link.Token)
 	return err
 }
 

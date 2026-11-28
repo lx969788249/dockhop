@@ -77,16 +77,17 @@ type stage struct {
 
 // Screen 把输出写到终端（通常是标准错误）。
 type Screen struct {
-	mu       sync.Mutex
-	out      io.Writer
-	tty      bool
-	log      Logger
-	now      func() time.Time
-	cur      *stage
-	failed   string
-	warnings []string
-	timings  []Timing
-	failure  *Failure
+	mu        sync.Mutex
+	out       io.Writer
+	tty       bool
+	log       Logger
+	now       func() time.Time
+	cur       *stage
+	failed    string
+	failedNum int
+	warnings  []string
+	timings   []Timing
+	failure   *Failure
 	// lineBusy 表示当前行正被步骤标题或进度占用，输出别的内容前要先清掉。
 	lineBusy bool
 	lastNote time.Time
@@ -295,10 +296,21 @@ func (s *Screen) Fail() {
 	}
 	s.timings = append(s.timings, Timing{Title: s.cur.title, Elapsed: s.now().Sub(s.cur.started)})
 	s.failed = s.prefix()
+	s.failedNum = s.cur.num
 	s.log.Printf("失败：%s", s.failed)
 	s.clearLine()
 	s.keep(s.failed + " " + s.color(red, "✗"))
 	s.cur = nil
+}
+
+// Step 返回当前步骤或失败步骤的序号（从 1 开始）；不在任何步骤里时返回 0。
+func (s *Screen) Step() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cur != nil {
+		return s.cur.num
+	}
+	return s.failedNum
 }
 
 // FailedStage 返回失败的步骤，例如“[8/9] 恢复数据”；没有失败时为空。

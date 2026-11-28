@@ -31,6 +31,7 @@ func main() {
 		Width:      terminalWidth,
 		Count:      "https://dockhop.run/count",
 		Failed:     "https://dockhop.run/failed",
+		Report:     "https://dockhop.run/report",
 	})
 	os.Exit(code)
 }

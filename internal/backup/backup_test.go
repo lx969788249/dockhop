@@ -55,7 +55,7 @@ func TestCancelWhileChecking(t *testing.T) {
 	var out bytes.Buffer
 	failed := 0
 	err := Run(ctx, Deps{Docker: dc, Screen: ui.New(&out, false, nil).WithContext(ctx), Home: t.TempDir(),
-		Failed: func() { failed++ }}, Options{})
+		Failed: func(string) { failed++ }}, Options{})
 	if !errors.Is(err, ui.ErrCancelled) || !strings.Contains(out.String(), "已取消，这台服务器上什么都没有改动") || strings.Contains(out.String(), "✗") {
 		t.Fatalf("应按已取消处理、不显示失败：%v\n%s", err, out.String())
 	}
@@ -75,7 +75,7 @@ func TestStopBeforeChangeNotCounted(t *testing.T) {
 	var out bytes.Buffer
 	failed := 0
 	err := Run(context.Background(), Deps{Docker: dc, Screen: ui.New(&out, false, nil), Home: t.TempDir(),
-		Failed: func() { failed++ }}, Options{})
+		Failed: func(string) { failed++ }}, Options{})
 	if !errors.Is(err, ui.ErrReported) || !strings.Contains(out.String(), "❌ 迁出失败") || failed != 0 {
 		t.Fatalf("应显示失败，不算一次失败（算了 %d 次）：%v\n%s", failed, err, out.String())
 	}
@@ -176,4 +176,32 @@ func outSteps(t *testing.T, size int64, port int) error {
 		return true
 	})
 	return testRun(t, Deps{Docker: fake.Client()}, Options{Include: []string{"web"}, Port: port}).steps(context.Background())
+}
+
+func TestFailPoint(t *testing.T) {
+	r := testRun(t, Deps{}, Options{})
+	r.Screen.Begin(4, totalSteps, "停机打包数据")
+	if got := r.failPoint(); got != "out:pack" {
+		t.Errorf("第 4 步 = %q，应为 out:pack", got)
+	}
+	r.Screen.Fail()
+	if got := r.failPoint(); got != "out:pack" {
+		t.Errorf("Fail() 后仍应为 out:pack，实际 %q", got)
+	}
+
+	r2 := testRun(t, Deps{}, Options{})
+	r2.toRestore, r2.restored = 2, 1
+	if got := r2.failPoint(); got != "out:restore_stopped" {
+		t.Errorf("源容器未全恢复 = %q，应为 out:restore_stopped", got)
+	}
+
+	r3 := testRun(t, Deps{}, Options{})
+	r3.server = &transfer.Server{}
+	if got := r3.failPoint(); got != "out:serve" {
+		t.Errorf("传输阶段 = %q，应为 out:serve", got)
+	}
+
+	if StepPoint(0) != "" || StepPoint(5) != "out:images" {
+		t.Errorf("StepPoint 异常：0=%q 5=%q", StepPoint(0), StepPoint(5))
+	}
 }

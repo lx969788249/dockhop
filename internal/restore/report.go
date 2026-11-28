@@ -101,6 +101,39 @@ func (r *run) ending(ctx context.Context, err error) ending {
 	}
 }
 
+// StepPoint 把迁入的步骤序号（1–6）映射为不含隐私信息的固定错误点代号；不在任何步骤里时为空。
+func StepPoint(step int) string {
+	switch step {
+	case 1:
+		return "in:env"
+	case 2:
+		return "in:check"
+	case 3:
+		return "in:download"
+	case 4:
+		return "in:images"
+	case 5:
+		return "in:data"
+	case 6:
+		return "in:start"
+	default:
+		return ""
+	}
+}
+
+func (r *run) failPoint(end ending) string {
+	if end == endPartial {
+		return "in:partial"
+	}
+	if p := StepPoint(r.Screen.Step()); p != "" {
+		return p
+	}
+	if r.at.sc != nil && r.at.mg == nil {
+		return "in:begin"
+	}
+	return "in:other"
+}
+
 func (r *run) report(ctx context.Context, end ending) error {
 	chk, pkg, sc := r.at.chk, r.at.pkg, r.at.sc
 	downloaded := pkg != nil && pkg.downloaded

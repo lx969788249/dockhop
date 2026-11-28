@@ -4,6 +4,7 @@
 
 ## 下一个版本（还没发布）
 
+- 改进失败定位：动手后失败上报 `POST /failed` 时附带不含隐私信息的固定错误点代号（如 `in:start`、`in:data`、`in:partial`、`out:pack`、`out:restore_stopped`，兼容旧版空请求体），`https://dockhop.run/stats` 按环节展示失败分布；交互终端里迁移失败后另外询问用户是否同意上传脱敏错误日志（默认选否 `[y/N]`，非交互或 `DOCKHOP_NO_STATS=1` / `DO_NOT_TRACK=1` 不询问），上传前经 `logging.SanitizeForUpload` 隐藏密码、密钥、Token、公私网 IP、迁移链接、主机名、邮箱和家目录用户名等隐私信息（保留头尾截断至 64KB），上传至 `POST /report` 写入 D1（自动保留最近 30 天且不超过 500 份，不对外提供读取接口）并返回短编号方便反馈。
 - 修复：容器直接以裸镜像 ID（`sha256:...`）创建时，迁入打标签（`tagRefs`/`noteTag`）不再把它误拆成 `sha256:...` 仓库标签报错；被跳过的容器独占的镜像在下载与加载阶段自动跳过，节省带宽和磁盘；`spec.IsPanelContainer` 收紧 1Panel 判定，不再把使用 `1panel/openresty`、`1panel/php` 或挂载 `/opt/1panel/apps`、`/opt/1panel/www`、`/opt/1panel/runtime` 的业务应用误判成“面板自身”而默认跳过。
 - 修复：单文件挂载宿主机自定义 Unix socket（如 `php-fpm.sock`）时以前会打包出空归档并在迁入校验时被拒绝，现在跳过内容只重建挂载；数据卷归档里的硬链接指向同包内的软链接或 FIFO 不再被误拒；`installTree` 和 `copyTree` 改为写完子项后再从里往外设置目录权限和修改时间，避免只读子目录报错或冲掉目录 mtime；`backupCompose` 和 `layerState` 共用 `spec.MountDestinations` 排除 `--tmpfs` 挂载点；`pullRef` 防御不含 `@` 的异常摘要。
 - 修复：双栈服务器上同一容器的 `-p 80:80` 会同时产生 `0.0.0.0:80` 和 `[::]:80` 两条映射，迁入前端口检查以前会误报容器自己和自己抢端口；另外属于未迁移 Compose 项目的网络以前跳过预检、迁入时却由 DockHop 自己创建，现在当所属项目未一起迁入时照常检查网段与驱动冲突。

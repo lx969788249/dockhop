@@ -3,14 +3,19 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/lx969788249/dockhop/internal/crypto"
+	"github.com/lx969788249/dockhop/internal/logging"
+	"github.com/lx969788249/dockhop/internal/ui"
 )
 
 // 只有正式发布的版本、用户没有关闭时才统计（没有设置地址时也不访问，见 TestCountFailed）。
@@ -35,14 +40,15 @@ func TestCountOn(t *testing.T) {
 	}
 }
 
-// 迁出、迁入失败时把失败的次数加一：在后台带着版本号往失败次数的地址发一个空的 POST，wait 等它
-// 发完。关了统计、没有设置地址时不发。
+// 迁出、迁入失败时把失败的次数加一，并带上不含隐私信息的固定错误点代号：在后台带着版本号发 POST，
+// wait 等它发完。关了统计、没有设置地址时不发。
 func TestCountFailed(t *testing.T) {
 	var mu sync.Mutex
 	var got []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
 		mu.Lock()
-		got = append(got, r.Method+" "+r.URL.Path+" "+r.Header.Get("User-Agent"))
+		got = append(got, r.Method+" "+r.URL.Path+" "+r.Header.Get("User-Agent")+" "+strings.TrimSpace(string(body)))
 		mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	}))
@@ -51,15 +57,16 @@ func TestCountFailed(t *testing.T) {
 		return &Env{Version: "1.1.2", Count: srv.URL + "/count", Failed: srv.URL + "/failed", Context: t.Context(),
 			Getenv: func(k string) string { return vars[k] }}
 	}
-	countFailed(env(nil))()
-	countFailed(env(map[string]string{"DOCKHOP_NO_STATS": "1"}))()
+	countFailed(env(nil), "in:start")()
+	countFailed(env(map[string]string{"DOCKHOP_NO_STATS": "1"}), "in:start")()
 	noURL := env(nil)
 	noURL.Failed = ""
-	countFailed(noURL)()
+	countFailed(noURL, "in:start")()
 	mu.Lock()
 	defer mu.Unlock()
-	if strings.Join(got, "、") != "POST /failed DockHop/1.1.2" {
-		t.Errorf("应只发一次失败的计数：%v", got)
+	want := `POST /failed DockHop/1.1.2 {"point":"in:start"}`
+	if strings.Join(got, "、") != want {
+		t.Errorf("应只发一次带错误点的失败计数：%v，应为 %s", got, want)
 	}
 }
 
@@ -180,5 +187,130 @@ func TestMenuShowsCount(t *testing.T) {
 	defer mu.Unlock()
 	if len(posts) != 1 || posts[0] != "DockHop/1.1.2" {
 		t.Errorf("应发一次计数：%v", posts)
+	}
+}
+
+// 失败后经用户明确同意才上传脱敏日志：默认回车选否、非交互、关闭统计、开发版、取消都不上传；
+// 同意后先深度脱敏（隐藏密钥、IP、迁移链接、口令、邮箱和家目录用户名）再上传，上传失败不影响退出码。
+func TestOfferLogUpload(t *testing.T) {
+	var mu sync.Mutex
+	var uploaded []reportPayload
+	var statusCode = http.StatusCreated
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/report" || r.Header.Get("User-Agent") != "DockHop/1.3.1" {
+			http.Error(w, "bad", http.StatusBadRequest)
+			return
+		}
+		var p reportPayload
+		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+			http.Error(w, "json", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		code := statusCode
+		if code == http.StatusCreated {
+			uploaded = append(uploaded, p)
+		}
+		mu.Unlock()
+		w.WriteHeader(code)
+		if code == http.StatusCreated {
+			_, _ = w.Write([]byte("R-1234abcd\n"))
+		}
+	}))
+	defer srv.Close()
+
+	makeTask := func(version string, vars map[string]string, input io.Reader) (*task, *bytes.Buffer) {
+		var out bytes.Buffer
+		env := &Env{
+			Stderr:   &out,
+			Version:  version,
+			Platform: "linux/amd64",
+			Context:  t.Context(),
+			Report:   srv.URL + "/report",
+			Getenv:   func(k string) string { return vars[k] },
+		}
+		home := t.TempDir()
+		red := &logging.Redactor{}
+		red.AddSecret("secret-db-pass-999")
+		l, err := logging.Open(home, "in", red)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Printf("链接 https://203.0.113.7:8080/k3Jx9QmP2vLa/#a7j8zg6qtzkg8ddwxnzl94th3c4ns7ckdzjxu0w0fypeapduldmqq2q4nn")
+		l.Printf("用户 /home/alice/app 邮箱 ops@corp.example 内网 10.0.0.8 密码 secret-db-pass-999")
+		l.Finish(logging.Failed, true)
+		return &task{
+			env:      env,
+			home:     home,
+			ownHome:  false,
+			log:      l,
+			redactor: red,
+			screen:   ui.New(&out, false, nil),
+			prompt:   ui.NewPrompter(input, &out),
+		}, &out
+	}
+
+	// 1. 直接回车（默认否）、输入 n、非交互、关闭统计、开发版、取消：均不上传
+	for _, tc := range []struct {
+		name    string
+		version string
+		vars    map[string]string
+		input   io.Reader
+		runErr  error
+	}{
+		{"默认回车选否", "1.3.1", nil, strings.NewReader("\n"), ui.ErrReported},
+		{"明确拒绝", "1.3.1", nil, strings.NewReader("n\n"), ui.ErrReported},
+		{"非交互终端", "1.3.1", nil, nil, ui.ErrReported},
+		{"关闭统计", "1.3.1", map[string]string{"DOCKHOP_NO_STATS": "1"}, strings.NewReader("y\n"), ui.ErrReported},
+		{"DO_NOT_TRACK", "1.3.1", map[string]string{"DO_NOT_TRACK": "1"}, strings.NewReader("y\n"), ui.ErrReported},
+		{"开发版", "dev", nil, strings.NewReader("y\n"), ui.ErrReported},
+		{"用户取消", "1.3.1", nil, strings.NewReader("y\n"), ui.ErrCancelled},
+	} {
+		tk, _ := makeTask(tc.version, tc.vars, tc.input)
+		offerLogUpload(tk, tc.runErr, "in", "in:start", "203.0.113.7", "k3Jx9QmP2vLa")
+	}
+	mu.Lock()
+	if len(uploaded) != 0 {
+		t.Fatalf("未同意或禁止上报的场景不应上传，实际上传了 %d 次", len(uploaded))
+	}
+	mu.Unlock()
+
+	// 2. 明确输入 y：提示不含隐私、深度脱敏后上传并打印编号
+	tk, out := makeTask("1.3.1", nil, strings.NewReader("y\n"))
+	offerLogUpload(tk, ui.ErrReported, "in", "in:start", "203.0.113.7", "k3Jx9QmP2vLa")
+	text := out.String()
+	for _, want := range []string{"不会上传", "隐私", "[y/N]", "R-1234abcd"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("终端输出缺少 %q：\n%s", want, text)
+		}
+	}
+	mu.Lock()
+	if len(uploaded) != 1 {
+		mu.Unlock()
+		t.Fatalf("应上传 1 次，实际 %d 次", len(uploaded))
+	}
+	got := uploaded[0]
+	mu.Unlock()
+	if got.Mode != "in" || got.Point != "in:start" || got.Platform != "linux/amd64" {
+		t.Errorf("元数据不对：%+v", got)
+	}
+	hostName, _ := os.Hostname()
+	for _, secret := range []string{"203.0.113.7", "k3Jx9QmP2vLa", "alice", "ops@corp.example", "10.0.0.8", "secret-db-pass-999"} {
+		if strings.Contains(got.Log, secret) {
+			t.Errorf("上传的日志泄露了 %q：\n%s", secret, got.Log)
+		}
+	}
+	if len(hostName) >= 4 && strings.Contains(got.Log, hostName) {
+		t.Errorf("上传的日志泄露了主机名 %q", hostName)
+	}
+
+	// 3. 服务端返回 503：给出温和提示，不崩溃
+	mu.Lock()
+	statusCode = http.StatusServiceUnavailable
+	mu.Unlock()
+	tk2, out2 := makeTask("1.3.1", nil, strings.NewReader("y\n"))
+	offerLogUpload(tk2, ui.ErrReported, "out", "out:pack", "", "")
+	if !strings.Contains(out2.String(), "上传失败（不影响本地日志）") {
+		t.Errorf("服务端出错时应提示不影响本地日志：\n%s", out2.String())
 	}
 }
