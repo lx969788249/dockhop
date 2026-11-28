@@ -121,7 +121,8 @@ type scope struct {
 	writers          []writer                             // 要临时停下的、和迁入的数据共用的已有容器
 	seen             []string                             // 和这次迁入有关的已有容器（见 scene），改动之前再核对一次
 	groups           []*group                             // 要迁入的服务分成的组（见 groups.go）
-	groupOf          map[string]string                    // 容器、项目、卷、目录、网络 → 所在组
+	groupOf          map[string]string                    // 容器、项目、卷、目录、独占网络 → 所在组（多组共享的网络为空）
+	netGroups        map[string][]*group                  // 自定义网络 → 用到它的组
 	replaceProjects  []string                             // 要替换的已有同名 Compose 项目
 	existingProjects map[string][]docker.ContainerSummary // 新服务器上已有的 Compose 项目 → 它的容器
 }

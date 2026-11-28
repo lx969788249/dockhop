@@ -71,6 +71,21 @@ func TestStartOrderFollowsReferences(t *testing.T) {
 	if why := deps["p:halo"]; strings.Contains(why, "secret-pass") {
 		t.Errorf("理由里不应有启动参数的值：%s", why)
 	}
+	// 分到不同组时，groupOrder 也要把被提到的 postgresql 排在 halo、pg-backup 前面。
+	groups := []*group{
+		{id: "1", projects: []bundle.Project{{Name: "halo"}}, items: []*citem{halo}},
+		{id: "2", projects: []bundle.Project{{Name: "nginx-proxy-manager"}}, items: []*citem{npm}},
+		{id: "3", projects: []bundle.Project{{Name: "postgresql"}}, items: []*citem{pg}},
+		{id: "4", items: []*citem{backup}},
+	}
+	ordered := groupOrder(groups)
+	pos := map[string]int{}
+	for i, g := range ordered {
+		pos[g.id] = i
+	}
+	if pos["3"] > pos["1"] || pos["3"] > pos["4"] {
+		t.Errorf("postgresql 组应排在 halo 和 pg-backup 组前面：%v", pos)
+	}
 }
 
 // 同一个 Compose 项目里，asidecar 借用 vpn 的网络（network_mode: service:vpn，容器上记的是

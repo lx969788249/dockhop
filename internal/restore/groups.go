@@ -17,10 +17,10 @@ import (
 )
 
 // 一次迁入多个服务时，按“能不能分开”把它们分成组：同一个 Compose 项目、共用数据卷
-// 或目录、共用网络、互相依赖（借用网络、--link、--volumes-from）的容器在同一组。
-// 某一组没能启动时，其他组照常启动；最后让用户选择全部删除（默认），还是只删除
-// 没启动的组、保留已经正常运行的。事务日志里的每条记录都记着属于哪一组，只删除
-// 一部分时按组撤销。
+// 或目录、接在另一个迁入 Compose 项目所建网络上、互相依赖（借用网络、--link、--volumes-from）
+// 的容器在同一组。多组共用的独立自定义网络（如 1panel-network、proxy）作为共享资源，不把互不相干的
+// 服务强绑在一起。某一组没能启动时，其他组照常启动；最后让用户选择全部删除（默认），还是只删除
+// 没启动的组、保留已经正常运行的。事务日志里的每条记录都记着属于哪一组，只删除一部分时按组撤销。
 
 // group 是必须一起迁入的一组服务。
 type group struct {
@@ -118,13 +118,14 @@ func bindKeys(binds []bundle.Bind, source string) []string {
 	return keys
 }
 
-// linkItems 把迁入的容器和它所在的 Compose 项目、用到的数据卷、目录、网络、依赖的其他迁入的容器
-// 合到一组。
+// linkItems 把迁入的容器和它所在的 Compose 项目、用到的数据卷、目录、所属 Compose 项目所建的网络、
+// 依赖的其他迁入的容器合到一组。独立自定义网络（如 1panel-network）不把无关服务绑到同一组，见 groupsFrom。
 func (sc *scope) linkItems(uf unionFind, binds []bundle.Bind, pkg *bundleFiles) {
 	names := map[string]bool{}
 	for _, it := range sc.items {
 		names[it.m.Name] = true
 	}
+	netOwners := networkOwners(pkg, sc)
 	for _, it := range sc.items {
 		c := "c:" + it.m.Name
 		uf.find(c)
@@ -142,8 +143,8 @@ func (sc *scope) linkItems(uf unionFind, binds []bundle.Bind, pkg *bundleFiles) 
 			}
 		}
 		for n := range it.c.NetworkSettings.Networks {
-			if n != "bridge" && n != "host" && n != "none" {
-				uf.union(c, "n:"+n)
+			if owner := netOwners[n]; owner != "" {
+				uf.union(c, "p:"+owner)
 			}
 		}
 		for _, ref := range spec.Dependencies(it.c) {
@@ -268,6 +269,26 @@ func (sc *scope) groupsFrom(uf unionFind, logf func(string, ...any)) {
 			sc.groupOf[k] = g.id
 		}
 	}
+	// 记录每个自定义网络被哪些组用到：单组独占的归属该组（部分回滚时一并删除），多组共享的留空组号
+	// （部分回滚时保留给存活的组，全部回滚时一并删除）。
+	sc.netGroups = map[string][]*group{}
+	for _, g := range sc.groups {
+		for _, it := range g.items {
+			for n := range it.c.NetworkSettings.Networks {
+				if n == "bridge" || n == "host" || n == "none" || slices.Contains(sc.netGroups[n], g) {
+					continue
+				}
+				sc.netGroups[n] = append(sc.netGroups[n], g)
+			}
+		}
+	}
+	for n, users := range sc.netGroups {
+		if len(users) == 1 {
+			sc.groupOf["n:"+n] = users[0].id
+		} else {
+			sc.groupOf["n:"+n] = ""
+		}
+	}
 	if len(sc.groups) > 1 {
 		var parts []string
 		for _, g := range sc.groups {
@@ -289,6 +310,17 @@ func (sc *scope) groupByID(id string) *group {
 		if g.id == id {
 			return g
 		}
+	}
+	return nil
+}
+
+// groupsUsing 返回用到自定义网络 net 的所有组。
+func (sc *scope) groupsUsing(net string) []*group {
+	if len(sc.netGroups[net]) > 0 {
+		return sc.netGroups[net]
+	}
+	if g := sc.groupByID(sc.groupOf["n:"+net]); g != nil {
+		return []*group{g}
 	}
 	return nil
 }

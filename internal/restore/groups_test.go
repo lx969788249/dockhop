@@ -84,6 +84,50 @@ func TestBuildGroups(t *testing.T) {
 	}
 }
 
+// 多个无关服务共用同一个自定义网络（例如 1Panel 的 1panel-network 或代理网络 proxy）时，
+// 不能因为共用网络把它们绑成一个原子组：一个起不来时其他服务仍应独立成功并可保留；
+// 但接在另一个迁入 Compose 项目所建网络上的服务仍必须和那个项目同组（网络随项目建删）。
+func TestBuildGroupsSharedCustomNetwork(t *testing.T) {
+	data := t.TempDir()
+	os.MkdirAll(filepath.Join(data, "networks"), 0o700)
+	os.WriteFile(filepath.Join(data, "networks", "1panel-network.json"),
+		[]byte(`{"Name":"1panel-network","Driver":"bridge"}`), 0o600)
+	os.WriteFile(filepath.Join(data, "networks", "proxy_net.json"),
+		[]byte(`{"Name":"proxy_net","Driver":"bridge","Labels":{"com.docker.compose.project":"zproxy","com.docker.compose.network":"net"}}`), 0o600)
+
+	mk := func(name, proj, net string) *citem {
+		var c docker.Container
+		_ = json.Unmarshal([]byte(`{"Name":"/`+name+`","NetworkSettings":{"Networks":{"`+net+`":{}}}}`), &c)
+		return &citem{m: bundle.Container{Name: name, Project: proj}, c: &c}
+	}
+	projects := []bundle.Project{{Name: "halo", WorkingDir: "/srv/halo"}, {Name: "npm", WorkingDir: "/srv/npm"}, {Name: "zproxy", WorkingDir: "/srv/zproxy"}}
+	r := testMigrate(t, Deps{}, Options{})
+	r.pkg.dataDir = data
+	r.pkg.m = &bundle.Manifest{Projects: projects, Networks: []string{"1panel-network", "proxy_net"}}
+	r.sc.projects = projects
+	r.sc.items = []*citem{
+		mk("halo-1", "halo", "1panel-network"),
+		mk("npm-1", "npm", "1panel-network"),
+		mk("zproxy-1", "zproxy", "proxy_net"),
+		mk("web", "", "proxy_net"),
+		mk("solo", "", "solo-net"),
+	}
+	r.sc.buildGroups(r.chk, r.pkg, t.Logf)
+
+	if r.sc.groupOf["p:halo"] == r.sc.groupOf["p:npm"] {
+		t.Fatalf("共用独立网络 1panel-network 的两个项目不应合到同一组：%v", r.sc.groupOf)
+	}
+	if r.sc.groupOf["n:1panel-network"] != "" {
+		t.Errorf("多组共用的独立网络应记为共享（空组号）：%q", r.sc.groupOf["n:1panel-network"])
+	}
+	if r.sc.groupOf["c:web"] != r.sc.groupOf["p:zproxy"] {
+		t.Errorf("接在 Compose 项目 zproxy 所建网络上的容器应和 zproxy 同组：%v", r.sc.groupOf)
+	}
+	if r.sc.groupOf["n:solo-net"] != r.sc.groupOf["c:solo"] || r.sc.groupOf["n:solo-net"] == "" {
+		t.Errorf("单组独占的网络应归属该组：%q", r.sc.groupOf["n:solo-net"])
+	}
+}
+
 // 写到同一处的项目必须分在同一组：只删除没启动的那组时，不能删掉或换回保留下来的项目还在用的文件。
 func TestBuildGroupsSharedPaths(t *testing.T) {
 	cases := []struct {

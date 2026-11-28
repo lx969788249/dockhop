@@ -24,16 +24,19 @@ import (
 func (r *migrate) startServices(ctx context.Context) error {
 	// 先建好所有独立网络，再启动 Compose 项目：Compose 自动分配网段时会占用第一个空闲网段，
 	// 可能正是独立网络在旧服务器上用的网段。
-	byCompose := r.networkOwners()
+	byCompose := networkOwners(r.pkg, r.sc)
 	for _, n := range r.pkg.m.Networks {
-		g := r.sc.groupByID(r.sc.groupOf["n:"+n])
-		if g == nil || g.reason != "" || n == "bridge" || n == "host" || n == "none" {
+		users := r.sc.groupsUsing(n)
+		if len(users) == 0 || n == "bridge" || n == "host" || n == "none" {
 			continue // 没有要迁入的容器用它
+		}
+		if !slices.ContainsFunc(users, func(g *group) bool { return g.reason == "" }) {
+			continue
 		}
 		r.in("n:" + n)
 		raw, err := os.ReadFile(filepath.Join(r.pkg.dataDir, "networks", n+".json"))
 		if err != nil {
-			r.groupFailed(g, &ui.Failure{Reason: "迁移包里缺少网络 " + n + " 的配置", Err: err})
+			r.networkFailed(users, &ui.Failure{Reason: "迁移包里缺少网络 " + n + " 的配置", Err: err})
 			continue
 		}
 		if byCompose[n] != "" {
@@ -43,18 +46,18 @@ func (r *migrate) startServices(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			r.groupFailed(g, &ui.Failure{Err: err, Hint: "检查是否和新服务器上已有网络的网段冲突"})
+			r.networkFailed(users, &ui.Failure{Err: err, Hint: "检查是否和新服务器上已有网络的网段冲突"})
 		}
 	}
 
-	// 一组没能启动时，接着启动其他组，最后再决定怎么处理。
+	// 一组没能启动时，接着启动其他组，最后再决定怎么处理。组之间按配置引用排序（例如数据库先启动）。
 	total, n := 0, 0
 	for _, it := range r.sc.items {
 		if it.m.Project == "" || !r.sc.projectRestored(it.m.Project) {
 			total++
 		}
 	}
-	for _, g := range r.sc.groups {
+	for _, g := range groupOrder(r.sc.groups) {
 		if g.reason != "" {
 			continue
 		}
@@ -322,4 +325,12 @@ func (r *migrate) groupFailed(g *group, err error) {
 		r.Log.Printf("这一组没能启动：%s", g.label())
 	}
 	r.Screen.StepFailed(&ui.Failure{Err: err})
+}
+
+func (r *migrate) networkFailed(users []*group, err error) {
+	for _, g := range users {
+		if g.reason == "" {
+			r.groupFailed(g, err)
+		}
+	}
 }

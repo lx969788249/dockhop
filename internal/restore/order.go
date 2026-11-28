@@ -92,7 +92,7 @@ func (u *unit) serviceOrder() []string {
 func (r *migrate) units(g *group) []*unit {
 	out := r.groupUnits(g)
 	ix := indexUnits(out)
-	networkOwner := r.networkOwners()
+	networkOwner := networkOwners(r.pkg, r.sc)
 	for _, u := range out {
 		for _, it := range u.items {
 			r.linkDeps(u, it, ix)
@@ -237,11 +237,14 @@ func mentionOf(u, v *unit) string {
 }
 
 // networkOwners 是由迁入的 Compose 项目创建的网络 → 项目名：这些网络交给 Compose 按项目文件
-// 创建（见 startServices），用到它们的其他单位要等这个项目创建好。
-func (r *migrate) networkOwners() map[string]string {
+// 创建（见 startServices），用到它们的其他服务和这个项目分在同一组、并等这个项目先创建好。
+func networkOwners(pkg *bundleFiles, sc *scope) map[string]string {
 	out := map[string]string{}
-	for _, n := range r.pkg.m.Networks {
-		raw, err := os.ReadFile(filepath.Join(r.pkg.dataDir, "networks", n+".json"))
+	if pkg == nil || pkg.m == nil {
+		return out
+	}
+	for _, n := range pkg.m.Networks {
+		raw, err := os.ReadFile(filepath.Join(pkg.dataDir, "networks", n+".json"))
 		if err != nil {
 			continue
 		}
@@ -249,12 +252,43 @@ func (r *migrate) networkOwners() map[string]string {
 			Labels map[string]string `json:"Labels"`
 		}
 		_ = json.Unmarshal(raw, &meta)
-		if proj := meta.Labels["com.docker.compose.project"]; proj != "" && r.sc.projectRestored(proj) &&
+		if proj := meta.Labels["com.docker.compose.project"]; proj != "" && sc.projectRestored(proj) &&
 			meta.Labels["com.docker.compose.network"] != "" {
 			out[n] = proj
 		}
 	}
 	return out
+}
+
+// groupOrder 按组之间的配置引用（mentions）排好启动顺序：例如 1Panel 的 PostgreSQL 和 Halo 在共享的
+// 1panel-network 上各自独立成组，但 Halo 启动参数里写着 postgresql，所以 PostgreSQL 组先启动并就绪。
+func groupOrder(groups []*group) []*group {
+	if len(groups) < 2 {
+		return groups
+	}
+	return dependencyOrder(groups, func(g *group) string { return g.id }, func(g *group) []string {
+		var deps []string
+		for _, other := range groups {
+			if other == g {
+				continue
+			}
+			if groupMentions(g, other) {
+				deps = append(deps, other.id)
+			}
+		}
+		return deps
+	})
+}
+
+func groupMentions(a, b *group) bool {
+	for _, it := range a.items {
+		for _, other := range b.items {
+			if mentions(it.c, other.c) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // mentions 说明容器 a 的配置里写没写着容器 b 的名字：b 接在 a 所在的某个网络上，在那里能按
