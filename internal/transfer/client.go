@@ -283,3 +283,49 @@ func SendStatusQuiet(ctx context.Context, link crypto.Link, st Status) error {
 	defer cancel()
 	return SendStatus(ctx, link, st)
 }
+
+// 旧服务器 IdleLimit 没见到新服务器连过来（取迁移计划、下载、报到、报告迁入结果都算），就自动结束传输
+// （迁出时的提示里写的“30 分钟”就是它）；新服务器迁入期间每隔 AliveEvery 报到一次（见 KeepAlive）。
+// 报到的间隔比时限短得多，断一两次也不要紧。
+const (
+	IdleLimit  = 30 * time.Minute
+	AliveEvery = 5 * time.Minute
+)
+
+// KeepAlive 由新服务器在迁入期间调用：每隔 every 向旧服务器报到一次，直到 ctx 结束。迁入时可能很久不用
+// 下载（解开数据、拉镜像、启动容器），中途却还可能回来下载镜像，失败了还要用同一个链接重试：一直报到，旧服务器
+// 就不会因为很久没连过来而结束传输。报到失败只写日志：旧服务器可能已经结束，不影响迁入。
+func KeepAlive(ctx context.Context, link crypto.Link, every time.Duration, logf func(string, ...any)) {
+	client := httpClient(link, 10*time.Second)
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if err := sendAlive(ctx, client, link); err != nil {
+			logf("向旧服务器报到失败（可能已经结束）：%v", err)
+		}
+	}
+}
+
+// sendAlive 向旧服务器报到一次。
+func sendAlive(ctx context.Context, client *http.Client, link crypto.Link) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, link.AliveURL(), nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("旧服务器返回 HTTP %d", resp.StatusCode)
+	}
+	return nil
+}

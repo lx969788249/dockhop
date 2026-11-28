@@ -23,6 +23,7 @@
 package restore
 
 import (
+	"cmp"
 	"context"
 	"path/filepath"
 	"time"
@@ -36,6 +37,7 @@ import (
 	"github.com/lx969788249/dockhop/internal/logging"
 	"github.com/lx969788249/dockhop/internal/preflight"
 	"github.com/lx969788249/dockhop/internal/testpoint"
+	"github.com/lx969788249/dockhop/internal/transfer"
 	"github.com/lx969788249/dockhop/internal/ui"
 )
 
@@ -160,6 +162,11 @@ func Run(ctx context.Context, d Deps, o Options) error {
 		return ui.ErrReported
 	}
 	defer lock.Unlock()
+	// 迁入期间一直向旧服务器报到，旧服务器就不会因为很久没连过来而结束传输（见 transfer.KeepAlive）。
+	// 回滚、收尾也算还在迁入：报到到这里返回为止。
+	alive, stopAlive := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopAlive()
+	go transfer.KeepAlive(alive, o.Link, cmp.Or(d.Test.AliveEvery, transfer.AliveEvery), d.Log.Printf)
 	helper.Clean(ctx, d.Docker, lockPath(d.Home))
 	r.dropStale()
 

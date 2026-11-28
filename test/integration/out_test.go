@@ -493,6 +493,50 @@ func TestOutLargeLayerWarns(t *testing.T) {
 	p.wait(t, time.Minute)
 }
 
+// 迁出之后新服务器一直没连过来（照常是 30 分钟，测试版改短）：自动结束传输，和按 Esc 再按回车一样收尾，
+// 删掉迁移包、正常退出，链接随即失效。忘了结束的话，端口和迁移包会一直留着。
+func TestOutEndsWhenIdle(t *testing.T) {
+	name := fmt.Sprintf("dmtest_idle%d", os.Getpid())
+	t.Cleanup(func() { try("docker", "rm", "-f", name) })
+	sh(t, "docker", "pull", "-q", "alpine:3.20")
+	sh(t, "docker", "run", "-d", "--name", name, "--label", noWatchtower, "alpine:3.20", "sleep", "600")
+	home := t.TempDir()
+	p := start(t, []string{"DOCKHOP_HOME=" + home, "DOCKHOP_TEST_SERVE_IDLE=3s"}, "out", "--include", name, "--host", "127.0.0.1", "--port", fmt.Sprint(nextPort()))
+	p.waitFor(t, linkPattern, 5*time.Minute)
+	if code := p.wait(t, time.Minute); code != 0 {
+		t.Fatalf("新服务器一直没连过来时应自动结束、正常退出，退出码 %d：\n%s", code, p.out())
+	}
+	mustContain(t, p.out(), "新服务器 30 分钟没有连过来，已自动结束传输，链接随即失效", "已结束传输，没有收到新服务器迁入成功的消息")
+	if left, _ := filepath.Glob(filepath.Join(home, "work", "out-*")); len(left) > 0 {
+		t.Errorf("迁移包应删掉：%v", left)
+	}
+}
+
+// 新服务器迁入时可能很久不用下载（解开数据、拉镜像、启动容器），中途却还可能回来下载镜像，失败了还要用同一个
+// 链接重试：它在迁入期间定时报到，旧服务器就一直等到迁入结果，不会因为很久没连过来而结束。测试版把旧服务器的
+// 时限改成 8 秒、报到改成每秒一次，迁入在恢复完数据后停住 20 秒。
+func TestOutWaitsWhileMigrating(t *testing.T) {
+	name := fmt.Sprintf("dmtest_alive%d", os.Getpid())
+	t.Cleanup(func() { try("docker", "rm", "-f", name) })
+	sh(t, "docker", "pull", "-q", "alpine:3.20")
+	sh(t, "docker", "run", "-d", "--name", name, "--label", noWatchtower, "alpine:3.20", "sleep", "600")
+	m := startOutEnv(t, []string{"DOCKHOP_TEST_SERVE_IDLE=8s"}, "--include", name)
+	removeAll(name)
+
+	home := t.TempDir()
+	p := start(t, []string{"DOCKHOP_HOME=" + home, "DOCKHOP_TEST_KEEP_LOG=1", "DOCKHOP_TEST_STARTUP_GRACE=2s",
+		"DOCKHOP_TEST_ALIVE_EVERY=1s", "DOCKHOP_TEST_PAUSE=after-data"}, "in", "--yes", m.link)
+	marker := filepath.Join(home, "test-paused-after-data")
+	waitFile(t, marker, 10*time.Minute)
+	time.Sleep(20 * time.Second)
+	os.Remove(marker)
+	if code := p.wait(t, 5*time.Minute); code != 0 {
+		t.Fatalf("迁入应成功，退出码 %d：\n%s", code, p.out())
+	}
+	m.waitOutSuccess(t)
+	noLeftovers(t, home)
+}
+
 // 用 --rm 启动的容器一停止就会被 Docker 连同匿名卷一起删掉：停机打包之前就要停下，
 // 包括因为共用数据被连带停止的容器。
 func TestOutRefusesAutoRemove(t *testing.T) {

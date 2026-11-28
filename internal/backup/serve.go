@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/lx969788249/dockhop/internal/bundle"
 	"github.com/lx969788249/dockhop/internal/crypto"
@@ -16,9 +18,11 @@ import (
 )
 
 // 提供下载（屏幕上的第 6 步）：开一个只认这次迁移链接的下载服务，告诉用户下一步怎么做，显示
-// 新服务器的下载进度；新服务器报告迁入成功、或者用户按 Esc 再按回车时结束。
+// 新服务器的下载进度；新服务器报告迁入成功、新服务器 30 分钟没连过来、或者用户按 Esc 再按回车时结束。
 
-// serve 是最后一步：提供下载，直到新服务器迁入成功、用户按 Esc 和回车结束或程序被结束。
+// serve 是最后一步：提供下载，直到新服务器迁入成功、用户按 Esc 和回车结束或程序被结束。新服务器 30 分钟
+// 没连过来（transfer.IdleLimit；它迁入期间会定时报到）也自动结束，和按 Esc 再按回车一样收尾：忘了结束的话，
+// 端口和迁移包会一直留着。
 func (r *run) serve(ctx context.Context, ln net.Listener, link crypto.Link, bundlePath, planPath string, images []bundle.ImageFile) error {
 	s := r.Screen
 	live := &liveLine{s: s}
@@ -57,6 +61,10 @@ func (r *run) serve(ctx context.Context, ln net.Listener, link crypto.Link, bund
 	live.wait("等待新服务器连接")
 	keys, restore := r.Prompt.Keys()
 	defer restore()
+	// 到点时看新服务器最后一次连过来是什么时候，还没满时限就接着等剩下的。
+	idle := cmp.Or(r.Test.ServeIdle, transfer.IdleLimit)
+	idleCheck := time.NewTimer(idle)
+	defer idleCheck.Stop()
 	asked := false // 按了 Esc，在等回车确认
 	for {
 		select {
@@ -103,6 +111,14 @@ func (r *run) serve(ctx context.Context, ln net.Listener, link crypto.Link, bund
 			if err != nil {
 				return &ui.Failure{Reason: "下载服务意外停止", Err: err, Hint: "重新运行迁出"}
 			}
+			return nil
+		case <-idleCheck.C:
+			if left := idle - time.Since(srv.LastContact()); left > 0 {
+				idleCheck.Reset(left)
+				continue
+			}
+			live.stop()
+			s.Warn("新服务器 30 分钟没有连过来，已自动结束传输，链接随即失效")
 			return nil
 		}
 	}

@@ -34,8 +34,9 @@ func TestLinkRoundTrip(t *testing.T) {
 		if got.String() != s || got.Host != host || got.Port != 8080 || got.Token != l.Token {
 			t.Errorf("解析结果不一致：%+v", got)
 		}
-		if got.BundleURL() != l.Base()+"bundle" || got.PlanURL() != l.Base()+"plan" || got.StatusURL() != l.Base()+"status" {
-			t.Errorf("三个地址不对：%s %s %s", got.BundleURL(), got.PlanURL(), got.StatusURL())
+		if got.BundleURL() != l.Base()+"bundle" || got.PlanURL() != l.Base()+"plan" || got.StatusURL() != l.Base()+"status" ||
+			got.AliveURL() != l.Base()+"alive" {
+			t.Errorf("四个地址不对：%s %s %s %s", got.BundleURL(), got.PlanURL(), got.StatusURL(), got.AliveURL())
 		}
 	}
 }

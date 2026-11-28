@@ -21,6 +21,8 @@ type Settings struct {
 	KeepLog        bool          // 成功、取消时也留下日志（DOCKHOP_TEST_KEEP_LOG=1）
 	ConnectTimeout time.Duration // 连旧服务器最多等多久（DOCKHOP_TEST_CONNECT_TIMEOUT=5s）
 	StartupGrace   time.Duration // 容器启动后至少看多久，再判断它稳不稳（DOCKHOP_TEST_STARTUP_GRACE=2s）
+	ServeIdle      time.Duration // 迁出时新服务器多久没连过来，就自动结束传输（DOCKHOP_TEST_SERVE_IDLE=3s）
+	AliveEvery     time.Duration // 迁入时多久向旧服务器报到一次（DOCKHOP_TEST_ALIVE_EVERY=1s）
 
 	// 单元测试直接设：
 	HealthWait   time.Duration // 等容器就绪至少等多久

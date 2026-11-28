@@ -18,5 +18,7 @@ func FromEnv(getenv func(string) string) Settings {
 	}
 	s.ConnectTimeout, _ = time.ParseDuration(getenv("DOCKHOP_TEST_CONNECT_TIMEOUT"))
 	s.StartupGrace, _ = time.ParseDuration(getenv("DOCKHOP_TEST_STARTUP_GRACE"))
+	s.ServeIdle, _ = time.ParseDuration(getenv("DOCKHOP_TEST_SERVE_IDLE"))
+	s.AliveEvery, _ = time.ParseDuration(getenv("DOCKHOP_TEST_ALIVE_EVERY"))
 	return s
 }

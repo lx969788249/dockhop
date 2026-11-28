@@ -92,11 +92,12 @@ func (l Link) Base() string {
 // String 返回完整的迁移链接（含密钥）。只能显示给用户，不能写进日志。
 func (l Link) String() string { return l.Base() + "#" + l.key() }
 
-// BundleURL、PlanURL、StatusURL 是同一条链接下的三个地址：迁移包、迁移计划、
-// 迁入完成后通知旧服务器的地址。
+// BundleURL、PlanURL、StatusURL、AliveURL 是同一条链接下的四个地址：迁移包、迁移计划、
+// 迁入完成后通知旧服务器的地址、迁入期间向旧服务器报到的地址。
 func (l Link) BundleURL() string { return l.Base() + "bundle" }
 func (l Link) PlanURL() string   { return l.Base() + "plan" }
 func (l Link) StatusURL() string { return l.Base() + "status" }
+func (l Link) AliveURL() string  { return l.Base() + "alive" }
 
 // ImageURL 是单独提供的一个镜像文件的下载地址。
 func (l Link) ImageURL(name string) string { return l.Base() + "image/" + name }

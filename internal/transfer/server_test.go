@@ -45,12 +45,21 @@ func (r *recorder) has(kind EventKind) bool {
 
 func startServer(t *testing.T) (crypto.Link, []byte, *recorder) {
 	t.Helper()
-	link, data, rec, _ := startServerLogs(t)
-	return link, data, rec
+	s := startTestServer(t)
+	return s.link, s.data, s.rec
 }
 
-// startServerLogs 开一个下载服务，另外返回下载服务写进日志的内容。
-func startServerLogs(t *testing.T) (crypto.Link, []byte, *recorder, func() string) {
+// liveServer 是开着的测试用下载服务。
+type liveServer struct {
+	*Server
+	link crypto.Link
+	data []byte // 迁移包的内容
+	rec  *recorder
+	logs func() string // 下载服务写进日志的内容
+}
+
+// startTestServer 开一个下载服务：迁移包是 3MB 随机数据，迁移计划是“PLAN”。
+func startTestServer(t *testing.T) *liveServer {
 	t.Helper()
 	dir := t.TempDir()
 	data := make([]byte, 3<<20)
@@ -76,11 +85,11 @@ func startServerLogs(t *testing.T) (crypto.Link, []byte, *recorder, func() strin
 	}
 	go s.Serve()
 	t.Cleanup(func() { s.Shutdown(context.Background()) })
-	return link, data, rec, func() string {
+	return &liveServer{Server: s, link: link, data: data, rec: rec, logs: func() string {
 		mu.Lock()
 		defer mu.Unlock()
 		return logs.String()
-	}
+	}}
 }
 
 // get 像新服务器一样下载：按链接核对旧服务器的证书。
@@ -163,6 +172,81 @@ func TestServerStatus(t *testing.T) {
 	}
 }
 
+// 新服务器最后一次连过来的时间：取迁移计划、下载、报告迁入结果都算，路径不对的请求不算。迁出据此在
+// 新服务器很久没连过来时自动结束传输。
+func TestServerLastContact(t *testing.T) {
+	s := startTestServer(t)
+	last := s.LastContact()
+	if time.Since(last) > time.Minute {
+		t.Fatalf("还没连过来时应是下载服务建起来的时间：%v", last)
+	}
+	contacted := func(what string) {
+		t.Helper()
+		if now := s.LastContact(); !now.After(last) {
+			t.Errorf("%s应算新服务器连过来", what)
+		} else {
+			last = now
+		}
+	}
+	time.Sleep(5 * time.Millisecond)
+	if resp, _ := get(t, s.link, strings.Replace(s.link.PlanURL(), s.link.Token, "wrongtoken12", 1), ""); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("路径不对应返回 404：%d", resp.StatusCode)
+	}
+	if !s.LastContact().Equal(last) {
+		t.Error("路径不对的请求不算新服务器连过来")
+	}
+	get(t, s.link, s.link.PlanURL(), "")
+	contacted("取迁移计划")
+	time.Sleep(5 * time.Millisecond)
+	get(t, s.link, s.link.BundleURL(), "bytes=0-1023")
+	contacted("下载")
+	time.Sleep(5 * time.Millisecond)
+	if err := SendStatus(context.Background(), s.link, Status{Result: "failed"}); err != nil {
+		t.Fatal(err)
+	}
+	contacted("报告迁入结果")
+}
+
+// 新服务器迁入期间定时报到：每次都算连过来。旧服务器已经关了的，报到失败只写日志，接着报；ctx 结束就停。
+func TestKeepAlive(t *testing.T) {
+	s := startTestServer(t)
+	var mu sync.Mutex
+	var logs []string
+	logf := func(format string, args ...any) {
+		mu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		mu.Unlock()
+	}
+	logged := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Join(logs, "\n")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { KeepAlive(ctx, s.link, 20*time.Millisecond, logf); close(done) }()
+	waitUntil := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal(what)
+			}
+		}
+	}
+
+	started := s.LastContact()
+	waitUntil("报到应算新服务器连过来", func() bool { return s.LastContact().After(started) })
+	s.Shutdown(context.Background())
+	waitUntil("旧服务器关了时，报到失败应写进日志", func() bool { return strings.Contains(logged(), "向旧服务器报到失败") })
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ctx 结束后应停止报到")
+	}
+}
+
 // 只拿到链接 # 前面那部分（没有密钥）的人不核对证书硬连（像 curl -k）：迁移计划、迁移包、
 // 镜像文件一个字节也拿不到，也发不了迁入结果，旧服务器不会把它当成新服务器在下载。
 func TestServerRequiresKey(t *testing.T) {
@@ -189,7 +273,8 @@ func TestServerRequiresKey(t *testing.T) {
 
 // 下载服务走 HTTPS：不加密的请求拿不到任何东西，握手失败只写进日志，不打到屏幕上。
 func TestServerRefusesPlainHTTP(t *testing.T) {
-	link, data, _, logs := startServerLogs(t)
+	s := startTestServer(t)
+	link, data, logs := s.link, s.data, s.logs
 	plain := strings.Replace(link.BundleURL(), "https://", "http://", 1)
 	resp, err := http.Get(plain)
 	if err != nil {

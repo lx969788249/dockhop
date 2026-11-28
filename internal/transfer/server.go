@@ -67,6 +67,7 @@ type Server struct {
 	mu       sync.Mutex
 	position int64
 	complete bool
+	contact  time.Time // 新服务器最后一次连过来的时间，见 LastContact
 }
 
 // 新服务器下载时带上这两个请求头：这一轮里排在这个文件前面的文件合计多少字节、这一轮
@@ -108,12 +109,14 @@ func NewServer(ln net.Listener, link crypto.Link, bundlePath, planPath string, n
 	}
 	ln = tls.NewListener(ln, cfg)
 	prefix := "/" + link.Token + "/"
-	s := &Server{link: link, prefix: prefix, bundlePath: bundlePath, planPath: planPath, size: st.Size(), notify: notify, logf: logf, ln: ln}
+	s := &Server{link: link, prefix: prefix, bundlePath: bundlePath, planPath: planPath, size: st.Size(), notify: notify, logf: logf, ln: ln,
+		contact: time.Now()}
 	mux := http.NewServeMux()
-	mux.HandleFunc(prefix+"bundle", s.serveBundle)
-	mux.HandleFunc(prefix+"image/", s.serveImage)
-	mux.HandleFunc(prefix+"plan", s.servePlan)
-	mux.HandleFunc(prefix+"status", s.receiveStatus)
+	mux.HandleFunc(prefix+"bundle", s.contacted(s.serveBundle))
+	mux.HandleFunc(prefix+"image/", s.contacted(s.serveImage))
+	mux.HandleFunc(prefix+"plan", s.contacted(s.servePlan))
+	mux.HandleFunc(prefix+"status", s.contacted(s.receiveStatus))
+	mux.HandleFunc(prefix+"alive", s.contacted(alive))
 	s.srv = &http.Server{Handler: s.logged(mux), ReadHeaderTimeout: 30 * time.Second,
 		// 连接层面的错误（扫描端口的程序常常握手到一半就断开）只写进日志，不打到屏幕上。
 		ErrorLog: log.New(logWriter(logf), "", 0)}
@@ -139,6 +142,38 @@ func (s *Server) Serve() error {
 
 // Shutdown 停止下载服务。
 func (s *Server) Shutdown(ctx context.Context) error { return s.srv.Shutdown(ctx) }
+
+// LastContact 是新服务器最后一次连过来的时间：取迁移计划、下载（下载时每发出一块都算）、迁入期间报到
+// （见 KeepAlive）、报告迁入结果；还没连过来时是下载服务建起来的时间。扫描端口的程序、路径不对的请求不算。
+func (s *Server) LastContact() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.contact
+}
+
+// contacted 包住给新服务器的请求（这次迁移的随机路径下的）：记下新服务器这时连过来了。
+func (s *Server) contacted(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		s.touch()
+		h(w, r)
+	}
+}
+
+// touch 记下新服务器这时连过来了。
+func (s *Server) touch() {
+	s.mu.Lock()
+	s.contact = time.Now()
+	s.mu.Unlock()
+}
+
+// alive 是新服务器迁入期间的报到（见 KeepAlive）：记下它连过来了（见 contacted），别的什么都不做。
+func alive(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "", http.StatusMethodNotAllowed)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
 
 // Size 是迁移包的大小。
 func (s *Server) Size() int64 { return s.size }
@@ -196,8 +231,10 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, path string, 
 	http.ServeContent(cw, r, "bundle", time.Time{}, f)
 }
 
-// advance 记录下载到了文件的 pos 处，通知调用方总的下载进度；迁移包下载完时通知下载完成。
+// advance 记录下载到了文件的 pos 处，通知调用方总的下载进度；迁移包下载完时通知下载完成。每发出一块都算
+// 新服务器连着：下载一个大文件的一次请求可能很久。
 func (s *Server) advance(bundle bool, pos, size, before, total int64, remote string) {
+	s.touch()
 	done := false
 	if bundle {
 		s.mu.Lock()

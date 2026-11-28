@@ -35,9 +35,15 @@ type migration struct {
 
 func startOut(t *testing.T, args ...string) *migration {
 	t.Helper()
+	return startOutEnv(t, nil, args...)
+}
+
+// startOutEnv 和 startOut 一样，另外加上环境变量 env。
+func startOutEnv(t *testing.T, env []string, args ...string) *migration {
+	t.Helper()
 	home := t.TempDir()
 	all := append([]string{"out", "--stop-shared", "--host", "127.0.0.1", "--port", fmt.Sprint(nextPort())}, args...)
-	p := start(t, []string{"DOCKHOP_HOME=" + home, "DOCKHOP_TEST_KEEP_LOG=1"}, all...)
+	p := start(t, append([]string{"DOCKHOP_HOME=" + home, "DOCKHOP_TEST_KEEP_LOG=1"}, env...), all...)
 	m := &migration{out: p, link: p.waitFor(t, linkPattern, 10*time.Minute), home: home}
 	t.Cleanup(func() {
 		_ = p.cmd.Process.Signal(os.Interrupt)
