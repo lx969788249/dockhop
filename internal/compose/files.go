@@ -21,17 +21,53 @@ import (
 // 不再列出路径，而且有的版本加了 --no-env-resolution 也一样），所以不依赖它的输出。
 func DeclaredFiles(p Project) (files, unknown []string) {
 	w := walk(p)
-	for path := range w.found {
-		if !w.covered(path) {
-			files = append(files, path)
-		}
-	}
+	files = dedupPaths(w.found)
 	for path := range w.unknown {
 		unknown = append(unknown, path)
 	}
-	sort.Strings(files)
 	sort.Strings(unknown)
 	return files, unknown
+}
+
+// ProjectFiles 是项目目录内部由 Compose 配置声明的文件和子目录：-f、--env-file、项目目录的
+// .env，以及配置里写到的 env_file、build 上下文、configs、secrets、include、extends。
+// 当项目目录是 /root、/opt、用户家目录这类共享目录时，只打包这些声明的路径，不把整个目录里的
+// .ssh 等无关文件一起打进去。build: . 指向项目目录本身时跳过并设 skippedSelf 为 true。
+func ProjectFiles(p Project) (files []string, skippedSelf bool) {
+	w := walk(p)
+	keep := map[string]bool{}
+	proj := filepath.Clean(p.WorkingDir)
+	for path := range w.inside {
+		if path == proj {
+			skippedSelf = true
+			continue
+		}
+		keep[path] = true
+	}
+	dotEnv := filepath.Join(proj, ".env")
+	if st, err := os.Stat(dotEnv); err == nil && !st.IsDir() {
+		keep[dotEnv] = true
+	}
+	return dedupPaths(keep), skippedSelf
+}
+
+// dedupPaths 去掉互相包含的路径（目录里的文件不再单独列出）并按字典序排序。
+func dedupPaths(paths map[string]bool) []string {
+	var out []string
+	for p := range paths {
+		covered := false
+		for dir := range paths {
+			if p != dir && strings.HasPrefix(p, dir+string(filepath.Separator)) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // CheckFiles 是 docker compose config 读配置时用到的、在项目目录里面的文件：-f 的文件、
@@ -102,16 +138,6 @@ func (w *walker) add(path, base string) string {
 		w.inside[path] = true
 	}
 	return path
-}
-
-// covered 表示 path 在另一个要迁移的目录里面，不用单独列出。
-func (w *walker) covered(path string) bool {
-	for dir := range w.found {
-		if strings.HasPrefix(path, dir+string(filepath.Separator)) {
-			return true
-		}
-	}
-	return false
 }
 
 // parse 读一个 Compose 文件，记下它写到的文件。base 是它里面的相对路径的起点。

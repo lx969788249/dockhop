@@ -96,6 +96,14 @@ func TestBuildGroupsSharedPaths(t *testing.T) {
 		{"目录外的文件在另一个项目里", []bundle.Project{{Name: "a", WorkingDir: "/srv/a", Outside: []string{"/srv/b/.env"}}, {Name: "b", WorkingDir: "/srv/b"}}, true},
 		{"共用目录外的同一个文件", []bundle.Project{{Name: "a", WorkingDir: "/srv/a", Outside: []string{"/etc/app.env"}}, {Name: "b", WorkingDir: "/srv/b", Outside: []string{"/etc/app.env"}}}, true},
 		{"互不相干", []bundle.Project{{Name: "a", WorkingDir: "/srv/a"}, {Name: "b", WorkingDir: "/srv/ab"}}, false},
+		{"都在共享目录但各自用不同文件", []bundle.Project{
+			{Name: "a", WorkingDir: "/root", DirFiles: []string{"/root/a.yml"}},
+			{Name: "b", WorkingDir: "/root", DirFiles: []string{"/root/b.yml"}},
+		}, false},
+		{"都在共享目录且共用同一个 .env", []bundle.Project{
+			{Name: "a", WorkingDir: "/root", DirFiles: []string{"/root/a.yml", "/root/.env"}},
+			{Name: "b", WorkingDir: "/root", DirFiles: []string{"/root/b.yml", "/root/.env"}},
+		}, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

@@ -17,6 +17,7 @@ import (
 	"github.com/lx969788249/dockhop/internal/bundle"
 	"github.com/lx969788249/dockhop/internal/compose"
 	"github.com/lx969788249/dockhop/internal/docker/dockertest"
+	"github.com/lx969788249/dockhop/internal/host"
 	"github.com/lx969788249/dockhop/internal/host/hosttest"
 )
 
@@ -246,6 +247,26 @@ func TestApproveRootAroundProject(t *testing.T) {
 			}
 		}
 	}
+}
+
+// 打包目录时子文件在遍历过程中消失（例如临时缓存文件）跳过并记日志，不中断打包；
+// 但要打包的根目录本身不存在时必须报错。
+func TestHostTarSkipsVanishedChild(t *testing.T) {
+	root := t.TempDir()
+	keep := filepath.Join(root, "keep.txt")
+	os.WriteFile(keep, []byte("ok"), 0o644)
+	gone := filepath.Join(root, "gone.tmp")
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	h := hostTar{ctx: context.Background(), roots: []string{root}, base: root, logf: t.Logf}
+	if err := h.entry(tw, map[host.FileID]string{}, gone, gone, nil, os.ErrNotExist); err != nil {
+		t.Errorf("消失的子文件应跳过：%v", err)
+	}
+	if err := h.entry(tw, map[host.FileID]string{}, root, root, nil, os.ErrNotExist); err == nil {
+		t.Error("根目录本身不存在时应报错")
+	}
+	tw.Close()
 }
 
 // 打包容器里改动过的文件：接口按每个路径的上级目录给出相对路径，改成相对于根目录（目录名带 /，硬链接的目标

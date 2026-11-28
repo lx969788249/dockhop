@@ -82,15 +82,17 @@ type networkInfo struct {
 }
 
 type projectInfo struct {
-	u        *unit
-	excludes []string // 项目目录里已经作为挂载目录迁移的路径
-	outside  []string // 项目目录以外被引用的文件
-	skipped  []string // 太大没有迁移的文件
-	drift    []string // 现在的文件和运行中的容器对不上的服务
-	dirBytes int64
-	outBytes int64
-	inBind   bool     // 项目目录本身在某个挂载目录里，随挂载目录迁移
-	check    []string // inBind 时另外打包的配置文件，迁入前检查用（见 compose.CheckFiles）
+	u         *unit
+	excludes  []string // 项目目录里已经作为挂载目录迁移的路径
+	outside   []string // 项目目录以外被引用的文件
+	dirFiles  []string // sharedDir 时项目目录内实际打包的声明文件
+	sharedDir bool     // 项目目录是共享/系统目录（如 /root、/opt、用户家目录），只打包 dirFiles
+	skipped   []string // 太大没有迁移的文件
+	drift     []string // 现在的文件和运行中的容器对不上的服务
+	dirBytes  int64
+	outBytes  int64
+	inBind    bool     // 项目目录本身在某个挂载目录里，随挂载目录迁移
+	check     []string // inBind 时另外打包的配置文件，迁入前检查用（见 compose.CheckFiles）
 }
 
 type collected struct {
@@ -136,8 +138,14 @@ func (c *collected) hostRoots() []hostRoot {
 	for _, p := range c.projects {
 		name := "Compose 项目 " + p.u.project
 		if !p.inBind {
-			out = append(out, hostRoot{stream: projectStream(p, "dir"), label: name, fail: "打包 " + name + " 失败",
-				paths: []string{p.u.workingDir}, base: p.u.workingDir, excludes: p.excludes, bigLimit: bigFileLimit, bytes: p.dirBytes})
+			paths := []string{p.u.workingDir}
+			if p.sharedDir {
+				paths = p.dirFiles
+			}
+			if len(paths) > 0 {
+				out = append(out, hostRoot{stream: projectStream(p, "dir"), label: name, fail: "打包 " + name + " 失败",
+					paths: paths, base: p.u.workingDir, excludes: p.excludes, bigLimit: bigFileLimit, bytes: p.dirBytes})
+			}
 		}
 		if len(p.check) > 0 {
 			out = append(out, hostRoot{stream: projectStream(p, "check"), label: name + " 的配置文件", fail: "打包 " + name + " 的配置文件失败",
@@ -187,8 +195,8 @@ func (c *collected) dataBytes() int64 {
 	return n
 }
 
-// collect 读取选中内容的全部配置和大小。只读，不改动任何东西。
-func collect(ctx context.Context, dc *docker.Client, tool *compose.Tool, inv *inventory, sel *selection, screen *ui.Screen) (*collected, error) {
+// collect 读取选中内容的全部配置和大小。只读，不改动任何东西。home 是 DockHop 自己的目录，估算大小时排除。
+func collect(ctx context.Context, dc *docker.Client, tool *compose.Tool, inv *inventory, sel *selection, home string, screen *ui.Screen) (*collected, error) {
 	out := &collected{sel: sel, inv: inv}
 	usage, err := dc.VolumeUsage(ctx)
 	if err != nil {
@@ -259,14 +267,18 @@ func collect(ctx context.Context, dc *docker.Client, tool *compose.Tool, inv *in
 		out.networks = append(out.networks, n)
 	}
 	sort.Slice(out.networks, func(i, j int) bool { return out.networks[i].name < out.networks[j].name })
-	if out.binds, err = mergeBinds(ctx, bindPaths, screen); err != nil {
+	var ownExcludes []string
+	if home != "" {
+		ownExcludes = []string{host.RealPath(home)}
+	}
+	if out.binds, err = mergeBinds(ctx, bindPaths, ownExcludes, screen); err != nil {
 		return nil, err
 	}
 	for _, u := range sel.units {
 		if u.project == "" {
 			continue
 		}
-		p, err := collectProject(ctx, tool, u, out.binds, screen)
+		p, err := collectProject(ctx, tool, u, out.binds, ownExcludes, screen)
 		if err != nil {
 			return nil, err
 		}
@@ -350,7 +362,7 @@ func layerSizes(ctx context.Context, dc *docker.Client, items []*item, screen *u
 
 // mergeBinds 去掉重复和嵌套的挂载目录：外层目录迁移了，里面的就不用再迁一次。数据只迁一份，但每个
 // 软链接都要记下：容器挂载时用的可能是其中任何一个。留下的编上号、统计大小。
-func mergeBinds(ctx context.Context, paths []*bindInfo, screen *ui.Screen) ([]*bindInfo, error) {
+func mergeBinds(ctx context.Context, paths []*bindInfo, ownExcludes []string, screen *ui.Screen) ([]*bindInfo, error) {
 	sort.Slice(paths, func(i, j int) bool { return len(paths[i].path) < len(paths[j].path) })
 	var binds []*bindInfo
 	for _, b := range paths {
@@ -372,7 +384,7 @@ func mergeBinds(ctx context.Context, paths []*bindInfo, screen *ui.Screen) ([]*b
 		b.dir = st.IsDir()
 		b.id = fmt.Sprintf("b%03d", len(binds)+1)
 		screen.Note("统计目录大小 · " + ui.ShortPath(b.path))
-		b.bytes, _ = treeSize(ctx, []string{b.path}, nil, 0)
+		b.bytes, _ = treeSize(ctx, []string{b.path}, ownExcludes, 0)
 		binds = append(binds, b)
 	}
 	return binds, nil
@@ -380,7 +392,8 @@ func mergeBinds(ctx context.Context, paths []*bindInfo, screen *ui.Screen) ([]*b
 
 // collectProject 读取 Compose 项目 u 要打包的东西：项目目录（在挂载的目录 binds 里面的已经随它打包，
 // 只另外打包迁入前检查用的配置文件）、项目目录外的文件，以及配置和正在运行的容器对不上的地方。
-func collectProject(ctx context.Context, tool *compose.Tool, u *unit, binds []*bindInfo, screen *ui.Screen) (*projectInfo, error) {
+// 项目目录本身是共享/系统目录（如 /root、/opt、用户家目录）时，只打包配置声明的文件（见 collectSharedProjectFiles）。
+func collectProject(ctx context.Context, tool *compose.Tool, u *unit, binds []*bindInfo, ownExcludes []string, screen *ui.Screen) (*projectInfo, error) {
 	p := &projectInfo{u: u}
 	stop := func(err error) error {
 		return &ui.Failure{Reason: "Compose 项目 " + u.project + " 没法迁移", Err: err,
@@ -398,11 +411,18 @@ func collectProject(ctx context.Context, tool *compose.Tool, u *unit, binds []*b
 			p.excludes = append(p.excludes, b.path)
 		}
 	}
-	if !p.inBind {
-		screen.Note("统计项目目录 · " + ui.ShortPath(u.workingDir))
-		p.dirBytes, p.skipped = treeSize(ctx, []string{u.workingDir}, p.excludes, bigFileLimit)
-	}
 	cp := compose.Project{Name: u.project, WorkingDir: u.workingDir, Files: u.files, EnvFiles: u.envFiles}
+	if !p.inBind {
+		sizeExcludes := slices.Concat(p.excludes, ownExcludes)
+		if spec.IsSystemPath(dir) || host.IsUserHome(dir) {
+			if err := collectSharedProjectFiles(ctx, p, cp, dir, sizeExcludes, screen); err != nil {
+				return nil, stop(err)
+			}
+		} else {
+			screen.Note("统计项目目录 · " + ui.ShortPath(u.workingDir))
+			p.dirBytes, p.skipped = treeSize(ctx, []string{u.workingDir}, sizeExcludes, bigFileLimit)
+		}
+	}
 	if p.inBind {
 		for _, f := range compose.CheckFiles(cp) {
 			_, system, err := approveRoot(checkRoot, f, dir)
@@ -443,6 +463,31 @@ func collectProject(ctx context.Context, tool *compose.Tool, u *unit, binds []*b
 		}
 	}
 	return p, nil
+}
+
+// collectSharedProjectFiles 处理项目目录本身是共享/系统目录（如 /root、/opt、用户家目录）的 Compose 项目：
+// 只打包配置里声明的文件和子目录，避免把 .ssh、缓存或其他项目的文件打包并覆盖到新服务器。
+func collectSharedProjectFiles(ctx context.Context, p *projectInfo, cp compose.Project, dir string, excludes []string, screen *ui.Screen) error {
+	p.sharedDir = true
+	files, skippedSelf := compose.ProjectFiles(cp)
+	for _, f := range files {
+		real, system, err := approveRoot(checkRoot, f, dir)
+		if err != nil {
+			return err
+		}
+		if system || slices.ContainsFunc(p.excludes, func(ex string) bool { return spec.Within(real, ex) }) {
+			continue
+		}
+		p.dirFiles = append(p.dirFiles, f)
+	}
+	screen.Note("统计项目文件 · " + ui.ShortPath(p.u.workingDir))
+	p.dirBytes, p.skipped = treeSize(ctx, p.dirFiles, excludes, bigFileLimit)
+	extra := ""
+	if skippedSelf {
+		extra = "（build: . 不打包整个目录，已构建好的镜像会直接迁过去）"
+	}
+	screen.Warn("Compose 项目 %s 的目录是 %s，只打包配置里用到的文件，不打包这个目录里的其他文件%s", p.u.project, p.u.workingDir, extra)
+	return nil
 }
 
 // sharers 找出打包时要和选中的容器 sel 一起临时停止的容器，菜单里不能选的容器（docker compose run

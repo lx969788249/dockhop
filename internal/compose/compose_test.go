@@ -245,3 +245,37 @@ func TestEnvFilesDeclaredCheckedAndPassed(t *testing.T) {
 		t.Errorf("Services 应带上 --profile * 才能读出带 profiles 的服务：\n%s", logged)
 	}
 }
+
+// 项目目录是 /root 这类共享目录时，ProjectFiles 只挑出项目声明的文件和子目录，
+// 跳过无关文件，去掉嵌套重复，build: . 指向目录本身时跳过并告知调用方。
+func TestProjectFiles(t *testing.T) {
+	proj := t.TempDir()
+	for _, d := range []string{".ssh", "sub"} {
+		os.MkdirAll(filepath.Join(proj, d), 0o755)
+	}
+	for _, f := range []string{".ssh/authorized_keys", ".env", "prod.env", "sub/Dockerfile", "sub/app.env", "unrelated.txt"} {
+		os.WriteFile(filepath.Join(proj, f), []byte("x"), 0o644)
+	}
+	main := filepath.Join(proj, "compose.yml")
+	os.WriteFile(main, []byte(`
+services:
+  web:
+    build: .
+    env_file: ./sub/app.env
+  api:
+    build: ./sub
+`), 0o644)
+	got, skippedSelf := ProjectFiles(Project{Name: "p", WorkingDir: proj, Files: []string{main}, EnvFiles: []string{filepath.Join(proj, "prod.env")}})
+	if !skippedSelf {
+		t.Error("build: . 指向项目目录本身时应标记 skippedSelf")
+	}
+	var rel []string
+	for _, f := range got {
+		r, _ := filepath.Rel(proj, f)
+		rel = append(rel, r)
+	}
+	want := ".env compose.yml prod.env sub"
+	if strings.Join(rel, " ") != want {
+		t.Errorf("ProjectFiles：\n实际 %s\n期望 %s", strings.Join(rel, " "), want)
+	}
+}

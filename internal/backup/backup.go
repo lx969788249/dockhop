@@ -161,7 +161,7 @@ func (r *run) steps(ctx context.Context) error {
 	s.End(r.chosen)
 
 	s.Begin(3, totalSteps, "读取配置")
-	col, err := collect(ctx, dc, tool, inv, sel, s)
+	col, err := collect(ctx, dc, tool, inv, sel, r.Home, s)
 	if err != nil {
 		return &ui.Failure{Err: err}
 	}

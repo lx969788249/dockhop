@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -279,7 +280,17 @@ func (h hostTar) write(w io.Writer) error {
 
 // entry 打包一项：p 是按 root 写的路径（决定名字），real 是真实路径（读文件用），见 walkRoot。
 func (h hostTar) entry(tw *tar.Writer, links map[host.FileID]string, p, real string, d fs.DirEntry, err error) error {
+	vanished := func(e error) bool {
+		if !errors.Is(e, fs.ErrNotExist) || slices.Contains(h.roots, p) {
+			return false
+		}
+		h.logf("文件打包时已消失，跳过：%s", p)
+		return true
+	}
 	if err != nil {
+		if vanished(err) {
+			return nil
+		}
 		return fmt.Errorf("读取 %s 失败：%v", p, err)
 	}
 	if err := h.ctx.Err(); err != nil {
@@ -295,6 +306,9 @@ func (h hostTar) entry(tw *tar.Writer, links map[host.FileID]string, p, real str
 	}
 	info, err := os.Lstat(real)
 	if err != nil {
+		if vanished(err) {
+			return nil
+		}
 		return fmt.Errorf("读取 %s 失败：%v", p, err)
 	}
 	mode := info.Mode()
@@ -312,11 +326,17 @@ func (h hostTar) entry(tw *tar.Writer, links map[host.FileID]string, p, real str
 	link := ""
 	if mode&fs.ModeSymlink != 0 {
 		if link, err = os.Readlink(real); err != nil {
+			if vanished(err) {
+				return nil
+			}
 			return err
 		}
 	}
 	hdr, err := bundle.FileHeader(real, info, link)
 	if err != nil {
+		if vanished(err) {
+			return nil
+		}
 		return fmt.Errorf("读取 %s 失败：%v", p, err)
 	}
 	hdr.Name = name
@@ -330,13 +350,21 @@ func (h hostTar) entry(tw *tar.Writer, links map[host.FileID]string, p, real str
 		}
 		links[id] = name
 	}
-	if err := tw.WriteHeader(hdr); err != nil {
-		return err
-	}
 	if mode.IsRegular() {
-		return copyFile(h.ctx, tw, real, hdr.Size, h.logf)
+		f, err := os.Open(real)
+		if err != nil {
+			if vanished(err) {
+				return nil
+			}
+			return fmt.Errorf("读取 %s 失败：%v", p, err)
+		}
+		defer f.Close()
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		return copyOpen(h.ctx, tw, f, real, hdr.Size, h.logf)
 	}
-	return nil
+	return tw.WriteHeader(hdr)
 }
 
 func (h hostTar) name(p string) (string, error) {
@@ -361,6 +389,10 @@ func copyFile(ctx context.Context, w io.Writer, p string, size int64, logf func(
 		return fmt.Errorf("读取 %s 失败：%v", p, err)
 	}
 	defer f.Close()
+	return copyOpen(ctx, w, f, p, size, logf)
+}
+
+func copyOpen(ctx context.Context, w io.Writer, f io.Reader, p string, size int64, logf func(string, ...any)) error {
 	n, err := io.CopyN(w, ctxReader{ctx, f}, size)
 	if err == nil {
 		return nil

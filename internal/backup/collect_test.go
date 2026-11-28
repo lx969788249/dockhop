@@ -70,7 +70,7 @@ func TestSharedWritersIncludeUnlisted(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		col, err := collect(context.Background(), dc, nil, inv, &selection{units: inv.units, items: inv.units[0].items}, s)
+		col, err := collect(context.Background(), dc, nil, inv, &selection{units: inv.units, items: inv.units[0].items}, "", s)
 		switch {
 		case want == "停止" && (err != nil || len(col.shared) != 1 || col.shared[0].name() != "writer"):
 			t.Errorf("临时容器应一起停止：%v", err)
@@ -139,7 +139,7 @@ func TestSharedWritersIncludeProjectFiles(t *testing.T) {
 	if app == nil {
 		t.Fatalf("没认出 Compose 项目：%+v", inv.units)
 	}
-	col, err := collect(context.Background(), dc, nil, inv, &selection{units: []*unit{app}, items: app.items}, s)
+	col, err := collect(context.Background(), dc, nil, inv, &selection{units: []*unit{app}, items: app.items}, "", s)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
@@ -150,6 +150,44 @@ func TestSharedWritersIncludeProjectFiles(t *testing.T) {
 	slices.Sort(names)
 	if got := strings.Join(names, " "); got != "envreader sidecar" {
 		t.Errorf("要一起停的：%q，应为挂载着项目目录和项目外的文件的 envreader sidecar", got)
+	}
+}
+
+// 项目目录在共享/系统目录（如 /root）时，只打包配置声明的文件（不打包 .ssh 等无关文件），
+// hostRoots / hostPaths 也只含这些文件，不会牵连同目录下挂载其他子目录的容器。
+func TestCollectProjectSharedDirOnlyPacksDeclared(t *testing.T) {
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, ".ssh"), 0o700)
+	os.WriteFile(filepath.Join(dir, ".ssh", "authorized_keys"), []byte("ssh-ed25519 AAAA\n"), 0o600)
+	os.WriteFile(filepath.Join(dir, "compose.yml"), []byte("services:\n  web:\n    image: alpine\n    env_file: ./app.env\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "app.env"), []byte("K=1\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "unrelated.bin"), bytes.Repeat([]byte("z"), 4096), 0o644)
+
+	u := &unit{project: "app", workingDir: dir, files: []string{filepath.Join(dir, "compose.yml")}}
+	var out bytes.Buffer
+	s := ui.New(&out, false, nil)
+	p := &projectInfo{u: u}
+	cp := compose.Project{Name: u.project, WorkingDir: dir, Files: u.files}
+	if err := collectSharedProjectFiles(context.Background(), p, cp, dir, nil, s); err != nil {
+		t.Fatal(err)
+	}
+	if !p.sharedDir {
+		t.Fatal("应标记为 sharedDir")
+	}
+	col := &collected{projects: []*projectInfo{p}}
+	roots := col.hostRoots()
+	if len(roots) != 1 {
+		t.Fatalf("hostRoots 应有 1 项：%+v", roots)
+	}
+	want := []string{filepath.Join(dir, "app.env"), filepath.Join(dir, "compose.yml")}
+	if !slices.Equal(roots[0].paths, want) {
+		t.Errorf("只应打包项目声明的文件：\n实际 %v\n期望 %v", roots[0].paths, want)
+	}
+	if p.dirBytes >= 4096 {
+		t.Errorf("估算大小不应包含无关文件：%d", p.dirBytes)
+	}
+	if !strings.Contains(out.String(), "只打包配置里用到的文件") {
+		t.Errorf("应提醒用户只打包配置里用到的文件：\n%s", out.String())
 	}
 }
 
@@ -229,7 +267,7 @@ func TestRecheckBeforeStop(t *testing.T) {
 					web = u
 				}
 			}
-			col, err := collect(context.Background(), dc, nil, inv, &selection{units: []*unit{web}, items: web.items}, s)
+			col, err := collect(context.Background(), dc, nil, inv, &selection{units: []*unit{web}, items: web.items}, "", s)
 			if err != nil || len(col.shared) != 1 || col.shared[0].name() != "reader" {
 				t.Fatalf("读的时候要一起停的应是 reader：%v %v", col.shared, err)
 			}

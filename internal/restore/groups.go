@@ -182,7 +182,13 @@ func (sc *scope) linkPlaces(uf unionFind, binds []bundle.Bind) {
 	for _, p := range sc.projects {
 		k := "p:" + p.Name
 		uf.find(k)
-		at(k, p.WorkingDir)
+		if len(p.DirFiles) > 0 {
+			for _, f := range p.DirFiles {
+				at(k, f)
+			}
+		} else {
+			at(k, p.WorkingDir)
+		}
 		for _, o := range p.Outside {
 			at(k, o)
 		}

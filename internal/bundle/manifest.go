@@ -97,6 +97,7 @@ type Project struct {
 	EnvFiles    []string `json:"env_files,omitempty"`   // 启动时 --env-file 指定的文件（仅默认 .env 时为空）
 	Services    []string `json:"services"`
 	Outside     []string `json:"outside,omitempty"`      // 项目目录以外一起迁移的文件
+	DirFiles    []string `json:"dir_files,omitempty"`    // 项目目录是共享/系统目录时，目录内实际打包的声明文件
 	Skipped     []string `json:"skipped,omitempty"`      // 太大没有迁移的文件
 	ConfigDrift []string `json:"config_drift,omitempty"` // 现在的文件和运行中的容器对不上的服务
 	DirParts    int      `json:"dir_parts"`

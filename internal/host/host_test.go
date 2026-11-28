@@ -75,6 +75,27 @@ func TestDiskOfUnknownCapacity(t *testing.T) {
 	}
 }
 
+func TestIsUserHome(t *testing.T) {
+	passwd := "root:x:0:0:root:/root:/bin/bash\n" +
+		"nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n" +
+		"sync:x:4:65534:sync:/bin:/bin/sync\n" +
+		"ubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash\n" +
+		"sys:x:3:3:sys:/:/usr/sbin/nologin\n"
+	for path, want := range map[string]bool{
+		"/root":            true,
+		"/home/ubuntu":     true,
+		"/home/ubuntu/":    true,
+		"/home/ubuntu/app": false,
+		"/home/wordpress":  false,
+		"/":                false,
+		"/nonexistent":     false,
+	} {
+		if got := isUserHome(strings.NewReader(passwd), path); got != want {
+			t.Errorf("isUserHome(%q) = %v，应为 %v", path, got, want)
+		}
+	}
+}
+
 func TestInfo(t *testing.T) {
 	if OSName() == "" || Kernel() == "" {
 		t.Fatal("系统信息不应为空")

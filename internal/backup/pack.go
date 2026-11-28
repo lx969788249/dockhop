@@ -261,7 +261,7 @@ func (r *run) packHost(ctx context.Context, w *bundle.Writer, m *bundle.Manifest
 	}
 	for _, p := range col.projects {
 		mp := bundle.Project{Name: p.u.project, WorkingDir: p.u.workingDir, ConfigFiles: p.u.files, ConfigArgs: p.u.fileArgs,
-			EnvFiles: p.u.envFiles, Outside: p.outside, Skipped: p.skipped, ConfigDrift: p.drift,
+			EnvFiles: p.u.envFiles, Outside: p.outside, DirFiles: p.dirFiles, Skipped: p.skipped, ConfigDrift: p.drift,
 			DirParts: parts[projectStream(p, "dir")], CheckParts: parts[projectStream(p, "check")], OutParts: parts[projectStream(p, "outside")]}
 		for _, it := range p.u.items {
 			mp.Services = append(mp.Services, it.c.Config.Labels[labelService])

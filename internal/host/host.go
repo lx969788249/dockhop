@@ -119,6 +119,36 @@ func MountsUnder(path string) ([]string, error) {
 	return mountsUnder(f, RealPath(path))
 }
 
+// IsUserHome 表示 path 是否是 /etc/passwd 里某个用户的家目录（如 /root、/home/ubuntu）。
+// 排除 "/" 和 "/nonexistent" 这类系统账号的占位目录。
+func IsUserHome(path string) bool {
+	f, err := os.Open("/etc/passwd")
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	return isUserHome(f, RealPath(path))
+}
+
+func isUserHome(r io.Reader, path string) bool {
+	target := filepath.Clean(path)
+	if target == "" || target == "/" || target == "/nonexistent" {
+		return false
+	}
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		fields := strings.Split(sc.Text(), ":")
+		if len(fields) < 6 {
+			continue
+		}
+		home := filepath.Clean(fields[5])
+		if home != "" && home != "/" && home != "/nonexistent" && home == target {
+			return true
+		}
+	}
+	return false
+}
+
 // RealPath 是 p 在本机的真实位置：解析掉路径里的软链接（自己或者上级目录），不存在的部分原样
 // 接在后面。判断两个路径是不是同一处、是不是互相包含都按它：经过软链接指过来的也是同一处。
 // 要求路径必须存在、读不到要报错的地方直接用 filepath.EvalSymlinks。
