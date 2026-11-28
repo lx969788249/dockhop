@@ -68,6 +68,11 @@ func (r *migrate) restoreData(ctx context.Context) error {
 			return err
 		}
 		if !existed {
+			if dev := spec.LocalBindDevice(meta.Driver, meta.Options); dev != "" {
+				if err := r.mkdirAll(dev, 0o755); err != nil {
+					return &ui.Failure{Reason: "数据卷 " + v.Name + " 绑定的目录 " + dev + " 创建失败", Err: err}
+				}
+			}
 			if err := dc.CreateVolume(ctx, v.Name, meta.Driver, meta.Options, meta.Labels); err != nil {
 				return &ui.Failure{Reason: "数据卷 " + v.Name + " 创建失败", Err: err, Hint: "不是 local 驱动的卷，需要先在新服务器安装对应的卷插件"}
 			}
@@ -270,8 +275,12 @@ func (r *migrate) installProject(p bundle.Project) error {
 			return err
 		}
 		lost.Add(dirLost)
-	} else if err := r.mkdirAll(p.WorkingDir, 0o755); err != nil {
-		return err
+	} else if st, err := os.Stat(p.WorkingDir); err != nil || !st.IsDir() {
+		// 项目目录随挂载目录迁移（DirParts == 0）时，它本身可能是 restoreBind 刚建好的指向真实目录
+		// 的软链接：这里用 os.Stat 跟过软链接确认它已经是目录，不再误触发 mkdirAll 的 os.Lstat 报错。
+		if err := r.mkdirAll(p.WorkingDir, 0o755); err != nil {
+			return err
+		}
 	}
 	if p.OutParts > 0 {
 		outLost, err := r.extractAndInstall("compose/"+p.Name+"/outside", p.OutParts, "/", skip)

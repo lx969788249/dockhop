@@ -146,6 +146,24 @@ func TestEvaluatePermissions(t *testing.T) {
 	}
 }
 
+// local 驱动的数据卷带 driver_opts：o=bind 时 device 目录要走家目录重叠和写权限检查；
+// type=nfs/cifs 等外部文件系统挂载要在预检时提前提示。
+func TestEvaluateLocalVolumeDriverOpts(t *testing.T) {
+	p := testPlan()
+	p.Containers[0].Volumes = []string{"bindvol", "nfsvol"}
+	p.Volumes = []bundle.PlanVolume{
+		{Name: "bindvol", Driver: "local", Opts: map[string]string{"type": "none", "o": "bind", "device": "/root/.dockhop/sub"}},
+		{Name: "nfsvol", Driver: "local", Opts: map[string]string{"type": "nfs", "o": "addr=10.0.0.1,rw", "device": ":/export/data"}},
+	}
+	r := Evaluate(p, testTarget(), &Decisions{}, Options{Home: "/root/.dockhop"})
+	if i := find(r, "bind_home"); i == nil || i.Level != Stop {
+		t.Errorf("local bind 卷的 device 与 DOCKHOP_HOME 重叠时应停下：%+v", r.Issues)
+	}
+	if i := find(r, "volume_mount"); i == nil || i.Level != Info || !strings.Contains(i.Title, "nfs") {
+		t.Errorf("local NFS 卷应在预检提示外部存储依赖：%+v", r.Issues)
+	}
+}
+
 func TestEvaluateHostIP(t *testing.T) {
 	p := testPlan()
 	p.Containers[0].Ports[0].HostIP = "10.9.9.9"

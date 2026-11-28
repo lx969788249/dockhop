@@ -109,6 +109,24 @@ var anonymousVolume = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func IsAnonymousVolume(name string) bool { return anonymousVolume.MatchString(name) }
 
+// LocalBindDevice 返回 local 驱动绑定卷（driver_opts 里 o 含 bind）指定的宿主机目录；
+// 不是本地绑定卷时为空。迁入前检查和迁入创建卷前都按它判断。
+func LocalBindDevice(driver string, opts map[string]string) string {
+	if driver != "" && driver != "local" || len(opts) == 0 {
+		return ""
+	}
+	dev := opts["device"]
+	if !path.IsAbs(dev) {
+		return ""
+	}
+	for _, opt := range strings.Split(opts["o"], ",") {
+		if strings.TrimSpace(opt) == "bind" {
+			return path.Clean(dev)
+		}
+	}
+	return ""
+}
+
 // Dep 是容器依赖的另一个容器（名字或 ID）。Running 表示 Docker 要求被依赖的容器先在
 // 运行（借用它的网络、进程、IPC 命名空间，--link）；否则只要求它先存在（--volumes-from）。
 type Dep struct {

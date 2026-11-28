@@ -396,7 +396,7 @@ func Evaluate(plan *bundle.Plan, t *Target, d *Decisions, o Options) *Result {
 	existingVolumeIssues(plan, t, d, usedVolumes, addIssue)
 	existingBindIssues(plan, t, usedBinds, addIssue)
 	projectIssues(w, t, o.Home, addIssue)
-	permissionIssues(w, t, addIssue)
+	permissionIssues(plan, w, t, usedVolumes, addIssue)
 	networkIssues(plan, t, d, containers, match, addIssue)
 	portIssues(t, d, containers, match, addIssue)
 	digestIssues(t, d, containers, addIssue)
@@ -456,6 +456,12 @@ func hardwareIssues(plan *bundle.Plan, t *Target, containers []bundle.PlanContai
 			addIssue(Issue{Level: Stop, Kind: "volume_plugin", Volume: v.Name,
 				Title: fmt.Sprintf("数据卷 %s 使用 %s 插件存储，新服务器没有安装这个插件", v.Name, v.Driver),
 				Hint:  "先在新服务器安装 " + v.Driver + " 卷插件再重试"})
+		} else if (v.Driver == "" || v.Driver == "local") && spec.LocalBindDevice(v.Driver, v.Opts) == "" {
+			if fsType := v.Opts["type"]; fsType != "" && fsType != "none" && fsType != "tmpfs" {
+				addIssue(Issue{Level: Info, Kind: "volume_mount", Volume: v.Name,
+					Title: fmt.Sprintf("数据卷 %s 使用 local 驱动挂载外部文件系统（type=%s，device=%s），需要新服务器能访问该存储并已安装对应的挂载工具",
+						v.Name, fsType, v.Opts["device"])})
+			}
 		}
 	}
 	var memNeed int64
@@ -468,11 +474,18 @@ func hardwareIssues(plan *bundle.Plan, t *Target, containers []bundle.PlanContai
 	}
 }
 
-// homeIssues：挂载目录（连同指向它的软链接）不能盖住 DockHop 自己的文件（见 HomeClash）。
+// homeIssues：挂载目录（连同指向它的软链接）及本地绑定卷的 device 目录不能盖住 DockHop 自己的文件（见 HomeClash）。
 func homeIssues(plan *bundle.Plan, home string, addIssue func(Issue)) {
 	for _, b := range plan.Binds {
 		for _, p := range append([]string{b.Path}, b.AllLinks()...) {
 			if is := HomeClash(p, home); is != nil {
+				addIssue(*is)
+			}
+		}
+	}
+	for _, v := range plan.Volumes {
+		if dev := spec.LocalBindDevice(v.Driver, v.Opts); dev != "" {
+			if is := HomeClash(dev, home); is != nil {
 				addIssue(*is)
 			}
 		}
@@ -642,7 +655,7 @@ func projectPaths(p bundle.PlanProject, binds []string) []string {
 
 // permissionIssues 在下载和改动之前检查当前用户对要写入的宿主机路径有没有写权限，避免非 root（例如只在
 // docker 组里）用户下载完、动手写入到一半才因 permission denied 失败；非 root 恢复挂载目录时也提醒无法保留原属主。
-func permissionIssues(w Writes, t *Target, addIssue func(Issue)) {
+func permissionIssues(plan *bundle.Plan, w Writes, t *Target, usedVolumes map[string]bool, addIssue func(Issue)) {
 	if t.Writable != nil {
 		var paths []string
 		for _, b := range w.Binds {
@@ -651,6 +664,14 @@ func permissionIssues(w Writes, t *Target, addIssue func(Issue)) {
 		for _, p := range w.Projects {
 			for _, path := range projectPaths(p, w.Binds) {
 				paths = append(paths, path, filepath.Dir(path))
+			}
+		}
+		for _, v := range plan.Volumes {
+			if !usedVolumes[v.Name] {
+				continue
+			}
+			if dev := spec.LocalBindDevice(v.Driver, v.Opts); dev != "" {
+				paths = append(paths, dev, filepath.Dir(dev))
 			}
 		}
 		seen := map[string]bool{}
