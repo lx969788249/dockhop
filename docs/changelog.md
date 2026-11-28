@@ -2,6 +2,16 @@
 
 现在是怎么设计的见 [design.md](design.md)，这里只记每个版本在设计上改了什么、为什么改。给用户看的更新说明在 GitHub 的发布页上（也写在 Git 的附注标签里）。
 
+## v1.3.3
+
+依据 `v1.3.2` 三方独立复审结果，补齐底层存储建模、回滚状态机、Compose 归属与跨引擎保护、隐私三处绕过以及发布/监控收口。发布前结构体检（`internal/codecheck`）：947 个函数，认知复杂度中位 3 / 95% 19 / 99% 33 / 最大 64，最深嵌套 4 层，例外表仍仅保留原有 `spec Rebuild.Build`（零新增）。
+
+- 修复（P0）：`spec.LocalBindDevice` 同时识别 `o=bind` 与 `o=rbind`，预检与迁入均拦下指向系统目录的本地绑定卷；`groups.linkPlaces` 与 `linkMounts` 将 `VolumeDevices` 纳入路径重叠合组，避免不同卷名指向同一宿主机目录时部分回滚覆盖存活服务的新写入；源端 `collect`/`recheck` 与目标端 `findWriters` 不再吞掉 `Docker.Volumes()` 错误。
+- 修复（P0）：目标端 `saveVolume` 在备份落盘后立即用 `bundle.ScanArchive` 核验完整（含 tar 结束块），清空原卷前拒收残缺备份；新建本地绑定卷在回滚写回旧数据失败时不再被更早的 `opVolume` 误删，确保故障恢复后二次回滚仍可还原原目录。
+- 修复（P1）：事务日志 `opStart` 绑定 `Docker Info().ID`，`recoverInterrupted` 与 `cleanLeftovers` 遇到引擎不匹配立即中止；`restopOldCompose` 遵循精确 ID 与 `isForeignOccupant` 归属检查，绝不停掉运行中的应急容器；`createProject` 先校验全部服务数量再写 `opCreated`，`removeComposeUp` 仅清理未启动（`created`）的半落库容器并保留报告任何运行中未知容器。
+- 修复（P1）：封堵全部 3 条隐私绕过——`ui.Failure` 区分安全 `Reason`/`Hint` 与本地 `Local`/`LocalHint`（`Screen.Failure().Reason` 不再携带容器输出回流配对旧机，DNS 内网域名仅留在本地展示与 `LocalPrintf`）；helper 清卷/删文件辅助容器日志改走 `LocalBlock` 不进错误文本；`Logger.Printf`/`Block` 统一转义本地段边界标记；更新本地日志外发提示文案。
+- 修复（P1/P2）：`release.yml` 改为“草稿校验 → 正式公开 → 推送 `main`”，并禁止单应用 `workflow_dispatch` 绕过 `apps.yml` 全矩阵门禁；`monitor.yml` 改为严格断言 `/health` 200、`/stats` 404、`dash.dockhop.run/health` 200 及 `run.sh` 版本一致；镜像导出校验 `verifyImageTarID` 复用 `bundle.TarEOFChecker` 拒收截断或无清单 tar；源端 `restoreStates` 二次核对稳态（拒收 503、`restarting` 与闪退）；停机打包 `copyOpen` 发现文件缩短直接报错；迁入侧停机补齐 137/OOM 警告；修正部分提交回滚中断时的报告误判，并同步 `docs/design.md` 与 `README.md`。
+
 ## v1.3.2
 
 依据多方独立工程审查的逐项复核结果，从根源集中修复了 8 项可靠性/隐私/数据一致性缺陷并加固发布与线上观测体系。发布前结构体检（`internal/codecheck`）：934 个函数，认知复杂度中位 2 / 95% 19 / 99% 33 / 最大 64，最深嵌套 4 层，例外表仍仅保留原有 `spec Rebuild.Build`（零新增）。

@@ -57,20 +57,37 @@ jobs:
             echo "$TAG 已经有了" >&2
             exit 1
           fi
-      - name: 检查同 SHA 的 ci 与 apps 验收已通过
+      - name: 检查同 SHA 的 ci 与全矩阵 apps 验收已通过
         if: ${{ !inputs.skip_ci_check }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           SHA=$(git rev-parse HEAD)
-          for wf in ci.yml apps.yml; do
-            ok=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${wf}/runs?head_sha=${SHA}&per_page=20" \
-              --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success")] | length')
-            if [[ "$ok" -eq 0 ]]; then
-              echo "拒绝发布：${SHA} 尚未通过 ${wf} 验收，请等该提交的 ci 与 apps 全部变绿后再发布" >&2
+          ci_ok=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${SHA}&per_page=20" \
+            --jq '[.workflow_runs[] | select(.event == "push" and .status == "completed" and .conclusion == "success")] | length')
+          if [[ "$ci_ok" -eq 0 ]]; then
+            echo "拒绝发布：${SHA} 尚未通过 push 触发的 ci.yml 验收" >&2
+            exit 1
+          fi
+          apps_push=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/apps.yml/runs?head_sha=${SHA}&per_page=20" \
+            --jq '[.workflow_runs[] | select(.event == "push" and .status == "completed" and .conclusion == "success")] | length')
+          if [[ "$apps_push" -eq 0 ]]; then
+            # 允许手动全量重跑，但拒绝单应用 workflow_dispatch 绕过全矩阵（要求至少 20 个成功任务）。
+            full_dispatch=0
+            for rid in $(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/apps.yml/runs?head_sha=${SHA}&per_page=20" \
+              --jq '.workflow_runs[] | select(.status == "completed" and .conclusion == "success") | .id'); do
+              jobs_ok=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${rid}/jobs?per_page=50" \
+                --jq '[.jobs[] | select(.conclusion == "success")] | length')
+              if [[ "$jobs_ok" -ge 20 ]]; then
+                full_dispatch=1
+                break
+              fi
+            done
+            if [[ "$full_dispatch" -eq 0 ]]; then
+              echo "拒绝发布：${SHA} 尚未通过全矩阵 apps.yml 验收（单应用手动运行不能替代全矩阵门禁）" >&2
               exit 1
             fi
-          done
+          fi
       - name: 检查 Go 是不是最新的补丁版本
         # 发布的程序用 go.mod 定的 Go 编译。它不是官方现在维护的最新补丁版本时不发布：以前一直用 1.26.0，
         # 后面九个带安全修复的补丁版（TLS、HTTP、tar、证书）都没进发布的程序。
@@ -95,7 +112,7 @@ jobs:
           fi
       - name: 测试 run.sh
         run: scripts/test-run-sh.sh dist
-      - name: 原子发布（草稿 Release → 推 main → 正式公开）
+      - name: 原子发布（草稿 Release → 校验产物 → 正式公开 → 推 main）
         env:
           NOTES: ${{ inputs.notes }}
           GH_TOKEN: ${{ github.token }}
@@ -117,6 +134,11 @@ jobs:
           trap cleanup EXIT
 
           cp dist/run.sh run.sh
+          while read -r sum name; do
+            [[ "$name" == *.gz ]] && continue
+            grep -q "$sum" run.sh || { echo "run.sh 缺少 $name 的校验值 $sum" >&2; exit 1; }
+          done < dist/SHA256SUMS
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -am "发布 ${TAG}：更新 run.sh 的版本号和校验值"
@@ -131,25 +153,20 @@ jobs:
             --title "DockHop $VERSION" --notes-file "$RUNNER_TEMP/notes.md" --generate-notes
           DRAFT_CREATED=1
 
-          git push origin HEAD:main
+          # 先核验全部产物已上传齐全并正式公开 Release，确认公开后再切 main 上的 run.sh，
+          # 避免公开失败时 main 已指向不存在的新版本。
+          for f in dockhop-linux-amd64 dockhop-linux-arm64 dockhop-linux-armv7 dockhop-linux-amd64.gz dockhop-linux-arm64.gz dockhop-linux-armv7.gz SHA256SUMS run.sh; do
+            gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx "$f"
+          done
           gh release edit "$TAG" --draft=false
-          PUBLISHED=1
-      - name: 发布后校验产物与 run.sh 校验值
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
           is_draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
           if [[ "$is_draft" != "false" ]]; then
             echo "Release 仍处于草稿状态" >&2
             exit 1
           fi
-          for f in dockhop-linux-amd64 dockhop-linux-arm64 dockhop-linux-armv7 dockhop-linux-amd64.gz dockhop-linux-arm64.gz dockhop-linux-armv7.gz SHA256SUMS run.sh; do
-            gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx "$f"
-          done
-          while read -r sum name; do
-            [[ "$name" == *.gz ]] && continue
-            grep -q "$sum" run.sh || { echo "run.sh 缺少 $name 的校验值 $sum" >&2; exit 1; }
-          done < dist/SHA256SUMS
+          PUBLISHED=1
+
+          git push origin HEAD:main
 
   # 同步失败不影响上面已经完成的 GitHub 发布，run.sh 会改从 GitHub 下载；可以在 Actions 里重跑这一步。
   gitee:

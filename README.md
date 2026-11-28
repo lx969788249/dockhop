@@ -100,9 +100,11 @@ bash <(curl -fsSL https://dockhop.run) out --port 9000
 </details>
 
 <details>
-<summary><b>旧服务器要停机多久？</b></summary>
+<summary><b>旧服务器要停机多久？打包后旧服务器新产生的数据会同步吗？</b></summary>
 
 只在打包数据时停一下，打包完马上恢复。小服务不到 1 秒，几百 MB 的数据库几十秒。导出镜像和传输都不影响旧服务器上的服务。
+
+注意：DockHop 迁移的是**停机打包时刻的数据快照**；旧服务器恢复运行后产生的新写入不会同步到新服务器。如果你希望彻底不丢一笔写入再切流，请在迁出前先停止外部写入流量，等新服务器迁入验证后再切流量。
 </details>
 
 <details>
@@ -166,7 +168,7 @@ bash <(curl -fsSL https://dockhop.run) out --port 9000
 <details>
 <summary><b>出错了怎么反馈？</b></summary>
 
-失败时程序会询问是否同意上传脱敏后的错误日志（默认不上传），同意后会返回一个编号（如 `R-xxxxxxxx`）；结果里也会写出本地日志的位置，提交 [Issue](https://github.com/lx969788249/dockhop/issues) 时附上编号或本地日志即可。日志里的密钥和密码已自动隐藏。
+失败时程序会询问是否同意上传脱敏后的错误日志（默认不上传），同意后会返回一个编号（如 `R-xxxxxxxx`），提交 [Issue](https://github.com/lx969788249/dockhop/issues) 时附上该编号即可。结果里也会给出本地日志位置——本地日志虽然已自动隐藏密码和密钥，但为了方便你在本机排障会保留容器原始输出，若要手动附到公开 Issue，请先核对其中是否包含业务文本。
 </details>
 
 ## 参与开发

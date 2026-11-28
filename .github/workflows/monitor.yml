@@ -15,22 +15,34 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: 探活计数与健康检查接口
+      - name: 探活主入口、私有边界与看板健康接口
         run: |
           count=$(curl -fsSL --retry 3 https://dockhop.run/count)
           [[ "$count" =~ ^[0-9]+$ ]] || { echo "/count 返回异常：$count" >&2; exit 1; }
-          code=$(curl -sS -o /dev/null -w '%{http_code}' https://dockhop.run/health)
-          if [[ "$code" -ge 500 ]]; then
-            echo "/health 返回服务端异常：$code" >&2
-            exit 1
-          fi
-          echo "count=$count health=$code"
+
+          health_body=$(curl -fsSL --retry 3 https://dockhop.run/health)
+          [[ "$health_body" == "ok" ]] || { echo "dockhop.run/health 返回异常：$health_body" >&2; exit 1; }
+
+          stats_code=$(curl -sS -o /dev/null -w '%{http_code}' https://dockhop.run/stats)
+          [[ "$stats_code" == "404" ]] || { echo "公开 /stats 应为 404，实际返回：$stats_code" >&2; exit 1; }
+
+          dash_body=$(curl -fsSL --retry 3 https://dash.dockhop.run/health)
+          [[ "$dash_body" == "ok" ]] || { echo "dash.dockhop.run/health 返回异常：$dash_body" >&2; exit 1; }
+
+          echo "count=$count health=200 stats=$stats_code dash_health=200"
       - name: 端到端验证一行命令下载与校验
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           script="$RUNNER_TEMP/run.sh"
           curl -fsSL --retry 3 https://dockhop.run -o "$script"
           head -n 20 "$script" | grep -q '^VERSION="[0-9]\+\.[0-9]\+\.[0-9]\+"$'
           version=$(sed -n 's/^VERSION="\([^"]*\)"$/\1/p' "$script")
+          latest=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name' | sed 's/^v//')
+          if [[ -n "$latest" && "$version" != "$latest" ]]; then
+            echo "run.sh 版本（$version）与最新 Release（$latest）不一致" >&2
+            exit 1
+          fi
           out=$(bash "$script" version)
           echo "$out"
           grep -q "$version" <<<"$out"
