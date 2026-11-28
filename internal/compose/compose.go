@@ -129,7 +129,7 @@ func (t *Tool) Services(ctx context.Context, p Project) (map[string]Service, err
 	if t.Legacy() {
 		return nil, nil
 	}
-	out, err := run(ctx, p.WorkingDir, t.args(p, false, "config", "--format", "json"))
+	out, err := run(ctx, p.WorkingDir, t.args(p, false, "--profile", "*", "config", "--format", "json"))
 	if err != nil {
 		return nil, err
 	}

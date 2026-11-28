@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -242,28 +243,12 @@ func (r *migrate) readyItem(ctx context.Context, it *citem) error {
 	return nil
 }
 
-// startProject 把项目里每个容器恢复成旧服务器上的状态。docker compose start 会把一个服务的
-// 全部容器、连同它依赖的服务一起启动，所以只有原来全部在运行时才交给它；有停着的容器（例如
-// 同一个服务一个副本在运行、一个停着）时，按依赖顺序逐个服务启动原来在运行的容器，等它们
-// 就绪再启动依赖它们的服务。
+// startProject 按依赖顺序经 Docker 接口启动项目里原来在运行的容器（不用 docker compose start：
+// 它不支持 profiles 服务、不按条件等依赖就绪，还会把停着的副本或未迁移的依赖一起启动）。
+// 互不依赖的服务依次发出启动、不互相等；有依赖的服务先等被依赖的服务就绪再启动，从配置里猜出来的
+// 依赖等不到时不拦着，最后由 waitUnit 再给一次完整的等待时间。
 func (r *migrate) startProject(ctx context.Context, u *unit) error {
-	allRunning := true
-	for _, it := range u.items {
-		allRunning = allRunning && it.starts()
-	}
-	if allRunning {
-		if len(u.services) == 0 {
-			return nil
-		}
-		if err := r.tool.Exec(ctx, u.cp, r.Log.Printf, append([]string{"start"}, u.services...)...); err != nil {
-			return err
-		}
-		now := time.Now()
-		for _, it := range u.items {
-			it.startedAt = now
-		}
-		return nil
-	}
+	started, waited := map[string]bool{}, map[string]bool{}
 	for _, svc := range u.serviceOrder() {
 		var up []*citem
 		for _, it := range replicas(u.items, svc) {
@@ -271,16 +256,60 @@ func (r *migrate) startProject(ctx context.Context, u *unit) error {
 				up = append(up, it)
 			}
 		}
+		if len(up) == 0 {
+			continue
+		}
+		if err := r.waitServiceDeps(ctx, u, svc, started, waited); err != nil {
+			return err
+		}
 		for _, it := range up {
 			if err := r.Docker.StartContainer(ctx, it.newID); err != nil {
 				return fmt.Errorf("没能启动 %s：%v", it.m.Name, err)
 			}
 			it.startedAt = time.Now()
 		}
-		for _, it := range up {
-			if err := r.readyItem(ctx, it); err != nil {
+		started[svc] = true
+	}
+	return nil
+}
+
+// waitServiceDeps 在启动服务 svc 之前等它依赖的同项目服务就绪：depends_on 和借用网络/--link 等
+// 必须等到；配置里猜出来的依赖等不到时不拦着，标记为之后再等一次。
+func (r *migrate) waitServiceDeps(ctx context.Context, u *unit, svc string, started, waited map[string]bool) error {
+	hard := slices.Concat(u.configured[svc].Needs(), u.uses[svc])
+	for _, dep := range hard {
+		if !started[dep] {
+			continue
+		}
+		if err := r.readyService(ctx, u, dep); err != nil {
+			return err
+		}
+	}
+	for _, dep := range u.prefers[svc] {
+		if !started[dep] || waited[dep] || slices.Contains(hard, dep) {
+			continue
+		}
+		if err := r.readyService(ctx, u, dep); err != nil {
+			if ctx.Err() != nil {
 				return err
 			}
+			r.Log.Printf("服务 %s 没有就绪（%v）；这个依赖是从配置里认出来的，可能认错了，先接着启动 %s，最后再等它一次", dep, err, svc)
+			waited[dep] = true
+			for _, it := range replicas(u.items, dep) {
+				if !it.ready {
+					it.startedAt, it.extra = time.Time{}, time.Minute
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// readyService 等项目 u 里服务 svc 所有需要启动的副本就绪。
+func (r *migrate) readyService(ctx context.Context, u *unit, svc string) error {
+	for _, it := range replicas(u.items, svc) {
+		if err := r.readyItem(ctx, it); err != nil {
+			return err
 		}
 	}
 	return nil

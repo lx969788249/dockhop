@@ -344,16 +344,23 @@ func (r *migrate) createProject(ctx context.Context, u *unit) error {
 		files = p.ConfigFiles
 	}
 	cp := compose.Project{Name: p.Name, WorkingDir: p.WorkingDir, Files: append([]string(nil), files...), EnvFiles: append([]string(nil), p.EnvFiles...)}
-	// 旧版本镜像、改名的 digest 镜像、删掉了文件的镜像：用一个临时的覆盖文件按服务指定镜像，
-	// 不改用户自己的文件。
+	services := uniqueServices(members)
+	configured, err := r.tool.Services(ctx, cp)
+	if err != nil {
+		r.Log.Printf("读不出 Compose 项目 %s 的配置：%v", p.Name, err)
+	}
+	// 旧版本镜像、改名的 digest 镜像、删掉了文件的镜像，以及只写了 build: 没写 image: 的服务
+	// （避免 v1→v2 默认镜像名 proj_svc / proj-svc 不一致或触发重新构建）：用一个临时的覆盖文件
+	// 按服务指定旧容器实际用的镜像，不改用户自己的文件。
 	override := map[string]map[string]string{}
-	for _, svc := range uniqueServices(members) {
+	for _, svc := range services {
 		reps := replicas(members, svc)
 		img, err := r.serviceImage(ctx, p.Name, svc, reps)
 		if err != nil {
 			return err
 		}
-		if img != reps[0].c.Config.Image {
+		cfg, hasCfg := configured[svc]
+		if img != reps[0].c.Config.Image || (hasCfg && cfg.Image == "" && img != "") {
 			override[svc] = map[string]string{"image": img}
 		}
 	}
@@ -379,12 +386,8 @@ func (r *migrate) createProject(ctx context.Context, u *unit) error {
 	// 再按副本编号一一对应，每个副本的匿名卷和容器里的改动放进对应的新容器。
 	// 只在个数和配置文件里写的不一样时才加 --scale：有的 Compose 版本（例如 2.17）会把它
 	// 算进记在容器上的配置摘要，之后用户自己 docker compose up 时就会重建容器。
-	services := uniqueServices(members)
-	args := append([]string{"up", "--no-start"}, r.tool.PullMissing(ctx)...)
-	configured, err := r.tool.Services(ctx, cp)
-	if err != nil {
-		r.Log.Printf("读不出 Compose 项目 %s 配置里的副本个数：%v", p.Name, err)
-	}
+	// --no-build 防止镜像已就位时还触发构建，--no-deps 防止拉起未迁移的依赖服务。
+	args := append([]string{"up", "--no-start", "--no-build", "--no-deps"}, r.tool.PullMissing(ctx)...)
 	for _, svc := range services {
 		want, have := len(replicas(members, svc)), 1
 		if c, ok := configured[svc]; ok {
@@ -427,7 +430,7 @@ func (r *migrate) createProject(ctx context.Context, u *unit) error {
 			return err
 		}
 	}
-	u.cp, u.services, u.configured = cp, services, configured
+	u.services, u.configured = services, configured
 	return nil
 }
 

@@ -91,6 +91,25 @@ func TestServiceOrderFollowsContainerReferences(t *testing.T) {
 	}
 }
 
+// 同一个 Compose 项目里，app 没写 depends_on，但环境变量里写着同网络上另一个服务 db 的名字：
+// 也要先启动 db，再启动 app。
+func TestServiceOrderFollowsIntraProjectMentions(t *testing.T) {
+	app := oldContainer(t, `{"Name":"/stack-app-1","Config":{"Labels":{"com.docker.compose.project":"stack","com.docker.compose.service":"app"},
+		"Env":["DATABASE_URL=postgres://db:5432/app"]},"NetworkSettings":{"Networks":{"stack_default":{"Aliases":["app"]}}}}`)
+	db := oldContainer(t, `{"Name":"/stack-db-1","Config":{"Labels":{"com.docker.compose.project":"stack","com.docker.compose.service":"db"}},
+		"NetworkSettings":{"Networks":{"stack_default":{"Aliases":["db"]}}}}`)
+	projects := []bundle.Project{{Name: "stack"}}
+	r := testMigrate(t, Deps{}, Options{})
+	r.sc.items = []*citem{app, db}
+	r.sc.projects = projects
+	r.pkg.m = &bundle.Manifest{}
+	u := r.units(&group{projects: projects, items: r.sc.items})[0]
+	u.services = uniqueServices(u.items)
+	if got := strings.Join(u.serviceOrder(), " "); got != "db app" {
+		t.Fatalf("同项目内的环境变量引用应排在前面：%s", got)
+	}
+}
+
 // 要先存在的必须先创建：项目 aapp 用的网络是项目 zproxy 建的（Compose 按 zproxy 的文件建它），
 // 项目 bweb 借用独立容器 vpn 的网络，独立容器 sidecar 用 --volumes-from 了 data。借用网络还要求
 // 先就绪才能启动；只要先存在的，启动不用等。

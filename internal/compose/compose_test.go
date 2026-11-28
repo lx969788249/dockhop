@@ -241,4 +241,7 @@ func TestEnvFilesDeclaredCheckedAndPassed(t *testing.T) {
 	if strings.Count(string(logged), wantFlag) != 2 {
 		t.Errorf("Services 和 Exec 都应带上 %q：\n%s", wantFlag, logged)
 	}
+	if !strings.Contains(string(logged), "--profile * config --format json") {
+		t.Errorf("Services 应带上 --profile * 才能读出带 profiles 的服务：\n%s", logged)
+	}
 }

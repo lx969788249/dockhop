@@ -39,11 +39,11 @@ type unit struct {
 	ready   bool
 	waited  bool // 作为“最好先就绪”的依赖等过它、没等到：后面不再为它等，最后再等一次
 
-	// Compose 项目里的服务 → 它的容器借用网络、--link、--volumes-from 的同一个项目里的服务
-	uses map[string][]string
+	// Compose 项目里的服务 → 同项目里被它硬依赖（借用网络、--link、--volumes-from）或配置里提到的服务
+	uses    map[string][]string
+	prefers map[string][]string
 
 	// Compose 项目创建时算出来的，启动和等待时还要用
-	cp         compose.Project
 	services   []string
 	configured map[string]compose.Service
 }
@@ -79,12 +79,13 @@ func (u *unit) startAfter() []string {
 	return out
 }
 
-// serviceOrder 是 Compose 项目里的服务按依赖排好的顺序：配置里的 depends_on，加上借用网络、
-// --link、--volumes-from 用到的服务。老版 docker-compose 读不出配置（见 compose.Services），
-// 后面这些从容器的配置就能知道。
+// serviceOrder 是 Compose 项目里的服务按依赖排好的顺序：配置里的 depends_on、借用网络/
+// --link/--volumes-from 用到的服务，加上配置里提到同网络上其他服务名（见 intraMentions）。
 func (u *unit) serviceOrder() []string {
 	return dependencyOrder(u.services, func(svc string) string { return svc },
-		func(svc string) []string { return slices.Concat(u.configured[svc].Needs(), u.uses[svc]) })
+		func(svc string) []string {
+			return slices.Concat(u.configured[svc].Needs(), u.uses[svc], u.prefers[svc])
+		})
 }
 
 // units 列出一组服务里的启动单位，并找出它们之间的依赖（三种，见本文件开头）。
@@ -97,6 +98,9 @@ func (r *migrate) units(g *group) []*unit {
 			r.linkDeps(u, it, ix)
 			networkDeps(u, it, ix, networkOwner)
 		}
+		if u.project != nil {
+			intraMentions(u)
+		}
 		mentionDeps(u, out)
 	}
 	return out
@@ -107,7 +111,7 @@ func (r *migrate) groupUnits(g *group) []*unit {
 	var out []*unit
 	for i := range g.projects {
 		p := &g.projects[i]
-		u := &unit{key: "p:" + p.Name, label: "项目 " + p.Name, project: p, uses: map[string][]string{}}
+		u := &unit{key: "p:" + p.Name, label: "项目 " + p.Name, project: p, uses: map[string][]string{}, prefers: map[string][]string{}}
 		for _, it := range r.sc.items {
 			if it.m.Project == p.Name {
 				u.items = append(u.items, it)
@@ -187,6 +191,20 @@ func networkDeps(u *unit, it *citem, ix unitIndex, networkOwner map[string]strin
 			if d := u.depOn(ix.byKey["p:"+proj]); d != nil {
 				d.exist = true
 				d.why = append(d.why, it.m.Name+" 接在 Compose 项目 "+proj+" 建的网络 "+n+" 上")
+			}
+		}
+	}
+}
+
+// intraMentions 记下同一个 Compose 项目里，一个服务的配置提到了另一个服务（“最好先就绪”）。
+func intraMentions(u *unit) {
+	for _, a := range u.items {
+		for _, b := range u.items {
+			if a.m.Service == "" || b.m.Service == "" || a.m.Service == b.m.Service {
+				continue
+			}
+			if mentions(a.c, b.c) != "" && !slices.Contains(u.prefers[a.m.Service], b.m.Service) {
+				u.prefers[a.m.Service] = append(u.prefers[a.m.Service], b.m.Service)
 			}
 		}
 	}

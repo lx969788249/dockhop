@@ -4,6 +4,7 @@
 
 ## 下一个版本（还没发布）
 
+- 修复：Compose 项目含 `profiles:`、`build:` 或服务间依赖时迁入容易失败：`docker compose start` 不支持带 `profiles` 的服务且不等 `depends_on` 里的数据库就绪就直接同时拉起应用；`up --no-start` 没加 `--no-build --no-deps` 会触发本地构建或拉起未迁移的依赖服务；`config --format json` 漏掉带 `profiles` 的服务。现在统一按依赖顺序（`depends_on`、命名空间借用、同项目内环境变量/命令引用）经 Docker 接口启动，先等依赖就绪再启上游，不再调用 `docker compose start`；`up --no-start` 加上 `--no-build --no-deps` 并为无 `image:` 的 `build:` 服务固定旧容器镜像名；`config` 加上 `--profile '*'`。
 - 修复：用 `docker compose --env-file` 启动的项目迁入时会丢掉 `--env-file` 参数、项目外的环境文件也没一起打包；同一个项目下不同容器带有不同 `-f` 文件时以前只读第一个容器。现在读取并合并同一个项目所有容器的 `config_files` 和 `environment_file` 标签（仅默认 `.env` 时不额外传，兼容旧版 Compose），项目外的环境文件自动进入项目外文件清单一起迁移，迁出检查、迁入前检查和创建容器都原样带上 `--env-file`。
 
 - 修复：迁入提交之后有回滚资料删不掉（例如改名备份的旧容器），下次迁入时再删还是删不掉，开始新的迁入就会连日志一起删掉，剩下的备份从此没人管。现在这份日志挪到 `rollback/leftover-时间/` 留着，以后每次迁入都接着删，删干净了才删记录；挪不开就停下，不开始新的迁入（外部审查发现的）。

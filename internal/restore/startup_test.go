@@ -121,3 +121,101 @@ esac
 		t.Fatalf("启动了 %v；compose 命令：\n%s", started, log)
 	}
 }
+
+// 创建 Compose 项目容器时必须带 --no-build --no-deps（不现场构建，也不拉起未迁移的依赖）；
+// 配置只写了 build: 没写 image: 时（例如 v1 建出的 proj_web 迁到 v2），通过临时覆盖文件固定旧容器的镜像名；
+// 全部容器都在运行时（含 profiles 服务）也按依赖顺序经 Docker 接口逐个启动，先等 db 就绪再启 web，
+// 不走 docker compose start。
+func TestProjectCreateNoBuildNoDepsAndOrderedStart(t *testing.T) {
+	home := t.TempDir()
+	bin := filepath.Join(home, "bin")
+	os.MkdirAll(bin, 0o700)
+	cmdlog := filepath.Join(home, "compose.log")
+	overrideCopy := filepath.Join(home, "seen-override.yml")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_COMPOSE_LOG", cmdlog)
+	t.Setenv("FAKE_OVERRIDE_COPY", overrideCopy)
+	os.WriteFile(filepath.Join(bin, "docker"), []byte(`#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_COMPOSE_LOG"
+for a in "$@"; do
+  case "$a" in *dockhop-override-*) cp "$a" "$FAKE_OVERRIDE_COPY" 2>/dev/null || true ;; esac
+done
+case " $* " in
+ *" version "*) echo 2.38.0 ;;
+ *" config "*) echo '{"services":{"web":{"image":"","depends_on":{"db":{"condition":"service_healthy"}}},"db":{"image":"postgres:16"}}}' ;;
+esac
+`), 0o700)
+	tool, err := compose.Detect(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var events []string
+	fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+		p := req.URL.Path
+		switch {
+		case p == "/networks":
+			io.WriteString(w, `[]`)
+		case p == "/containers/json":
+			io.WriteString(w, `[{"Id":"new-web-1","Labels":{"com.docker.compose.service":"web","com.docker.compose.container-number":"1"}},`+
+				`{"Id":"new-db-1","Labels":{"com.docker.compose.service":"db","com.docker.compose.container-number":"1"}}]`)
+		case strings.HasSuffix(p, "/start"):
+			id := strings.TrimSuffix(strings.TrimPrefix(p, "/containers/"), "/start")
+			mu.Lock()
+			events = append(events, "start:"+id)
+			mu.Unlock()
+			w.WriteHeader(204)
+		case strings.HasSuffix(p, "/json"):
+			id := strings.TrimSuffix(strings.TrimPrefix(p, "/containers/"), "/json")
+			mu.Lock()
+			events = append(events, "check:"+id)
+			mu.Unlock()
+			io.WriteString(w, `{"Id":"`+id+`","State":{"Status":"running","Running":true,"Health":{"Status":"healthy"}},"Config":{"Image":"alpine"}}`)
+		default:
+			return false
+		}
+		return true
+	})
+	member := func(name, svc, img string) *citem {
+		c := &docker.Container{Name: "/" + name}
+		c.Config.Image = img
+		c.Config.Labels = map[string]string{"com.docker.compose.container-number": "1"}
+		c.State.Running = true
+		return &citem{m: bundle.Container{Name: name, Project: "stack", Service: svc}, c: c}
+	}
+	j, err := openJournal(filepath.Join(home, "rollback"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.close()
+	var out bytes.Buffer
+	r := testMigrate(t, Deps{Docker: fake.Client(), Screen: ui.New(&out, false, nil), Home: home,
+		Test: testpoint.Settings{StartupGrace: time.Nanosecond}}, Options{})
+	r.tool = tool
+	r.j = j
+	r.pkg.workdir = home
+	r.sc.items = []*citem{member("stack_web_1", "web", "stack_web"), member("stack_db_1", "db", "postgres:16")}
+	u := &unit{key: "p:stack", project: &bundle.Project{Name: "stack", WorkingDir: home}, items: r.sc.items, uses: map[string][]string{}}
+	if err := r.createProject(context.Background(), u); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.startProject(context.Background(), u); err != nil {
+		t.Fatal(err)
+	}
+	logBytes, _ := os.ReadFile(cmdlog)
+	logStr := string(logBytes)
+	if !strings.Contains(logStr, "up --no-start --no-build --no-deps") {
+		t.Errorf("up 应带 --no-build --no-deps：\n%s", logStr)
+	}
+	if strings.Contains(logStr, " start") {
+		t.Errorf("不应调用 docker compose start：\n%s", logStr)
+	}
+	ov, _ := os.ReadFile(overrideCopy)
+	if !strings.Contains(string(ov), `"stack_web"`) {
+		t.Errorf("build 无 image 字段时应通过覆盖文件固定旧镜像名：%q", ov)
+	}
+	got := strings.Join(events, ",")
+	if got != "start:new-db-1,check:new-db-1,start:new-web-1" {
+		t.Errorf("应先启 db、等 db 就绪再启 web：%s", got)
+	}
+}
