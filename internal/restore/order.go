@@ -79,12 +79,30 @@ func (u *unit) startAfter() []string {
 	return out
 }
 
+func (u *unit) hardServiceDeps(svc string) []string {
+	return slices.Concat(u.configured[svc].Needs(), u.uses[svc])
+}
+
+// preferServiceDeps 是服务 svc 从配置里猜出的“最好先就绪”依赖，剔除已属硬依赖、与硬依赖方向相反、
+// 或互相提到的情况（避免数据库环境变量如 POSTGRES_USER=halo 与 depends_on 形成环路导致顺序颠倒）。
+func (u *unit) preferServiceDeps(svc string) []string {
+	hard := u.hardServiceDeps(svc)
+	var out []string
+	for _, dep := range u.prefers[svc] {
+		if slices.Contains(hard, dep) || reaches(u.hardServiceDeps, dep, svc) || slices.Contains(u.prefers[dep], svc) {
+			continue
+		}
+		out = append(out, dep)
+	}
+	return out
+}
+
 // serviceOrder 是 Compose 项目里的服务按依赖排好的顺序：配置里的 depends_on、借用网络/
-// --link/--volumes-from 用到的服务，加上配置里提到同网络上其他服务名（见 intraMentions）。
+// --link/--volumes-from 用到的硬依赖，加上不与硬依赖冲突的配置引用（见 preferServiceDeps）。
 func (u *unit) serviceOrder() []string {
 	return dependencyOrder(u.services, func(svc string) string { return svc },
 		func(svc string) []string {
-			return slices.Concat(u.configured[svc].Needs(), u.uses[svc], u.prefers[svc])
+			return slices.Concat(u.hardServiceDeps(svc), u.preferServiceDeps(svc))
 		})
 }
 
@@ -103,7 +121,87 @@ func (r *migrate) units(g *group) []*unit {
 		}
 		mentionDeps(u, out)
 	}
+	pruneUnitPrefers(out)
 	return out
+}
+
+// pruneUnitPrefers 去掉与硬依赖（ready）方向相反或互指的弱猜测依赖（prefer），避免形成误判环路。
+func pruneUnitPrefers(units []*unit) {
+	byKey := map[string]*unit{}
+	for _, u := range units {
+		byKey[u.key] = u
+	}
+	hard := func(k string) []string { return unitReadyDeps(byKey[k]) }
+	drop := map[*unitDep]bool{}
+	for _, u := range units {
+		for _, d := range u.deps {
+			if d.prefer && !d.ready && (reaches(hard, d.on.key, u.key) || hasWeakPrefer(d.on, u)) {
+				drop[d] = true
+			}
+		}
+	}
+	if len(drop) == 0 {
+		return
+	}
+	for _, u := range units {
+		u.deps = filterUnitDeps(u.deps, drop)
+	}
+}
+
+func unitReadyDeps(u *unit) []string {
+	if u == nil {
+		return nil
+	}
+	var out []string
+	for _, d := range u.deps {
+		if d.ready {
+			out = append(out, d.on.key)
+		}
+	}
+	return out
+}
+
+func hasWeakPrefer(a, b *unit) bool {
+	for _, d := range a.deps {
+		if d.on == b && d.prefer && !d.ready {
+			return true
+		}
+	}
+	return false
+}
+
+func filterUnitDeps(deps []*unitDep, drop map[*unitDep]bool) []*unitDep {
+	var kept []*unitDep
+	for _, d := range deps {
+		if drop[d] {
+			d.prefer = false
+			if !d.exist {
+				continue
+			}
+		}
+		kept = append(kept, d)
+	}
+	return kept
+}
+
+// reaches 判断按 edges 能否从 from 走到 target（用于剔除与硬依赖方向相反的猜测依赖）。
+func reaches(edges func(string) []string, from, target string) bool {
+	seen := map[string]bool{from: true}
+	queue := []string{from}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, next := range edges(cur) {
+			if next == target {
+				return true
+			}
+			if !seen[next] {
+				seen[next] = true
+				queue = append(queue, next)
+			}
+		}
+	}
+	return false
 }
 
 // groupUnits 是一组服务里的启动单位：迁入的 Compose 项目各一个，单独迁入的容器各一个。
@@ -260,32 +358,13 @@ func networkOwners(pkg *bundleFiles, sc *scope) map[string]string {
 	return out
 }
 
-// groupOrder 按组之间的配置引用（mentions）排好启动顺序：例如 1Panel 的 PostgreSQL 和 Halo 在共享的
-// 1panel-network 上各自独立成组，但 Halo 启动参数里写着 postgresql，所以 PostgreSQL 组先启动并就绪。
-func groupOrder(groups []*group) []*group {
-	if len(groups) < 2 {
-		return groups
-	}
-	return dependencyOrder(groups, func(g *group) string { return g.id }, func(g *group) []string {
-		var deps []string
-		for _, other := range groups {
-			if other == g {
-				continue
-			}
-			if groupMentions(g, other) {
-				deps = append(deps, other.id)
-			}
-		}
-		return deps
-	})
-}
-
-func groupMentions(a, b *group) bool {
-	for _, it := range a.items {
-		for _, other := range b.items {
-			if mentions(it.c, other.c) != "" {
-				return true
-			}
+// nonHostEnv 判断环境变量名是否明显表示账号、密码或库名（如 POSTGRES_USER、POSTGRES_DB、
+// MYSQL_DATABASE），这类变量的值常和业务服务同名（如 halo），不是要连接的主机名。
+func nonHostEnv(key string) bool {
+	k := strings.ToUpper(key)
+	for _, suf := range []string{"_USER", "_USERNAME", "_PASSWORD", "_PASSWD", "_PASS", "_SECRET", "_DB", "_DATABASE"} {
+		if strings.HasSuffix(k, suf) {
+			return true
 		}
 	}
 	return false
@@ -311,6 +390,9 @@ func mentions(a, b *docker.Container) string {
 	}
 	for _, kv := range a.Config.Env {
 		k, v, _ := strings.Cut(kv, "=")
+		if nonHostEnv(k) {
+			continue
+		}
 		if w := wordIn(v, names); w != "" {
 			return fmt.Sprintf("环境变量 %s 里写着 %s", k, w)
 		}

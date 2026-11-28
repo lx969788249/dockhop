@@ -50,14 +50,14 @@ func (r *migrate) startServices(ctx context.Context) error {
 		}
 	}
 
-	// 一组没能启动时，接着启动其他组，最后再决定怎么处理。组之间按配置引用排序（例如数据库先启动）。
+	// 一组没能启动时，接着启动其他组，最后再决定怎么处理。
 	total, n := 0, 0
 	for _, it := range r.sc.items {
 		if it.m.Project == "" || !r.sc.projectRestored(it.m.Project) {
 			total++
 		}
 	}
-	for _, g := range groupOrder(r.sc.groups) {
+	for _, g := range r.sc.groups {
 		if g.reason != "" {
 			continue
 		}
@@ -279,8 +279,7 @@ func (r *migrate) startProject(ctx context.Context, u *unit) error {
 // waitServiceDeps 在启动服务 svc 之前等它依赖的同项目服务就绪：depends_on 和借用网络/--link 等
 // 必须等到；配置里猜出来的依赖等不到时不拦着，标记为之后再等一次。
 func (r *migrate) waitServiceDeps(ctx context.Context, u *unit, svc string, started, waited map[string]bool) error {
-	hard := slices.Concat(u.configured[svc].Needs(), u.uses[svc])
-	for _, dep := range hard {
+	for _, dep := range u.hardServiceDeps(svc) {
 		if !started[dep] {
 			continue
 		}
@@ -288,8 +287,8 @@ func (r *migrate) waitServiceDeps(ctx context.Context, u *unit, svc string, star
 			return err
 		}
 	}
-	for _, dep := range u.prefers[svc] {
-		if !started[dep] || waited[dep] || slices.Contains(hard, dep) {
+	for _, dep := range u.preferServiceDeps(svc) {
+		if !started[dep] || waited[dep] {
 			continue
 		}
 		if err := r.readyService(ctx, u, dep); err != nil {

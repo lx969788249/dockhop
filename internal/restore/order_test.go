@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/lx969788249/dockhop/internal/bundle"
+	"github.com/lx969788249/dockhop/internal/compose"
 	"github.com/lx969788249/dockhop/internal/docker"
 )
 
@@ -71,21 +72,6 @@ func TestStartOrderFollowsReferences(t *testing.T) {
 	if why := deps["p:halo"]; strings.Contains(why, "secret-pass") {
 		t.Errorf("理由里不应有启动参数的值：%s", why)
 	}
-	// 分到不同组时，groupOrder 也要把被提到的 postgresql 排在 halo、pg-backup 前面。
-	groups := []*group{
-		{id: "1", projects: []bundle.Project{{Name: "halo"}}, items: []*citem{halo}},
-		{id: "2", projects: []bundle.Project{{Name: "nginx-proxy-manager"}}, items: []*citem{npm}},
-		{id: "3", projects: []bundle.Project{{Name: "postgresql"}}, items: []*citem{pg}},
-		{id: "4", items: []*citem{backup}},
-	}
-	ordered := groupOrder(groups)
-	pos := map[string]int{}
-	for i, g := range ordered {
-		pos[g.id] = i
-	}
-	if pos["3"] > pos["1"] || pos["3"] > pos["4"] {
-		t.Errorf("postgresql 组应排在 halo 和 pg-backup 组前面：%v", pos)
-	}
 }
 
 // 同一个 Compose 项目里，asidecar 借用 vpn 的网络（network_mode: service:vpn，容器上记的是
@@ -122,6 +108,41 @@ func TestServiceOrderFollowsIntraProjectMentions(t *testing.T) {
 	u.services = uniqueServices(u.items)
 	if got := strings.Join(u.serviceOrder(), " "); got != "db app" {
 		t.Fatalf("同项目内的环境变量引用应排在前面：%s", got)
+	}
+}
+
+// Halo + PostgreSQL 场景：数据库的 POSTGRES_USER/POSTGRES_DB 常与应用服务同名（如 halo），
+// 甚至可能在其他环境变量里出现应用名；硬依赖 depends_on 必须优先于弱猜测，绝不能形成环路让应用先启动。
+func TestHardDependsOnBeatsReverseMentions(t *testing.T) {
+	halo := oldContainer(t, `{"Name":"/halo-halo-1","Config":{"Labels":{"com.docker.compose.project":"halo","com.docker.compose.service":"halo"},
+		"Cmd":["--spring.r2dbc.url=r2dbc:pool:postgresql://halodb/halo"]},
+		"NetworkSettings":{"Networks":{"halo_default":{"Aliases":["halo"],"DNSNames":["halo","halo-halo-1"]}}}}`)
+	halodb := oldContainer(t, `{"Name":"/halo-halodb-1","Config":{"Labels":{"com.docker.compose.project":"halo","com.docker.compose.service":"halodb"},
+		"Env":["POSTGRES_USER=halo","POSTGRES_DB=halo","POSTGRES_PASSWORD=secret","EXTRA_WEBHOOK=http://halo:8090"]},
+		"NetworkSettings":{"Networks":{"halo_default":{"Aliases":["halodb"],"DNSNames":["halodb","halo-halodb-1"]}}}}`)
+	projects := []bundle.Project{{Name: "halo"}}
+	r := testMigrate(t, Deps{}, Options{})
+	r.sc.items = []*citem{halo, halodb}
+	r.sc.projects = projects
+	r.pkg.m = &bundle.Manifest{}
+	u := r.units(&group{projects: projects, items: r.sc.items})[0]
+	u.services = uniqueServices(u.items)
+	u.configured = map[string]compose.Service{
+		"halo":   {DependsOn: map[string]any{"halodb": map[string]any{"condition": "service_healthy"}}},
+		"halodb": {},
+	}
+	if got := strings.Join(u.serviceOrder(), " "); got != "halodb halo" {
+		t.Fatalf("显式 depends_on 必须让 halodb 排在 halo 前面：%s", got)
+	}
+	if got := u.preferServiceDeps("halodb"); len(got) != 0 {
+		t.Fatalf("反向的弱猜测依赖必须被剔除，避免 halodb 反过来等 halo：%v", got)
+	}
+	// POSTGRES_USER/POSTGRES_DB 本身也不应被当成主机名引用。
+	dbOnly := oldContainer(t, `{"Name":"/halo-halodb-1","Config":{"Labels":{"com.docker.compose.project":"halo","com.docker.compose.service":"halodb"},
+		"Env":["POSTGRES_USER=halo","POSTGRES_DB=halo","MYSQL_DATABASE=halo"]},
+		"NetworkSettings":{"Networks":{"halo_default":{"Aliases":["halodb"]}}}}`)
+	if why := mentions(dbOnly.c, halo.c); why != "" {
+		t.Errorf("数据库账号和库名不应算主机名引用：%s", why)
 	}
 }
 

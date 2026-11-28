@@ -95,27 +95,36 @@ func TestBuildGroupsSharedCustomNetwork(t *testing.T) {
 	os.WriteFile(filepath.Join(data, "networks", "proxy_net.json"),
 		[]byte(`{"Name":"proxy_net","Driver":"bridge","Labels":{"com.docker.compose.project":"zproxy","com.docker.compose.network":"net"}}`), 0o600)
 
-	mk := func(name, proj, net string) *citem {
+	mk := func(name, proj, net string, extra string) *citem {
 		var c docker.Container
-		_ = json.Unmarshal([]byte(`{"Name":"/`+name+`","NetworkSettings":{"Networks":{"`+net+`":{}}}}`), &c)
+		_ = json.Unmarshal([]byte(`{"Name":"/`+name+`",`+extra+`"NetworkSettings":{"Networks":{"`+net+`":{"Aliases":["`+proj+`"]}}}}`), &c)
 		return &citem{m: bundle.Container{Name: name, Project: proj}, c: &c}
 	}
-	projects := []bundle.Project{{Name: "halo", WorkingDir: "/srv/halo"}, {Name: "npm", WorkingDir: "/srv/npm"}, {Name: "zproxy", WorkingDir: "/srv/zproxy"}}
+	projects := []bundle.Project{
+		{Name: "halo", WorkingDir: "/srv/halo"},
+		{Name: "postgresql", WorkingDir: "/srv/postgresql"},
+		{Name: "npm", WorkingDir: "/srv/npm"},
+		{Name: "zproxy", WorkingDir: "/srv/zproxy"},
+	}
 	r := testMigrate(t, Deps{}, Options{})
 	r.pkg.dataDir = data
 	r.pkg.m = &bundle.Manifest{Projects: projects, Networks: []string{"1panel-network", "proxy_net"}}
 	r.sc.projects = projects
 	r.sc.items = []*citem{
-		mk("halo-1", "halo", "1panel-network"),
-		mk("npm-1", "npm", "1panel-network"),
-		mk("zproxy-1", "zproxy", "proxy_net"),
-		mk("web", "", "proxy_net"),
-		mk("solo", "", "solo-net"),
+		mk("halo-1", "halo", "1panel-network", `"Config":{"Cmd":["--url=postgres://postgresql:5432/halo"]},`),
+		mk("pg-1", "postgresql", "1panel-network", ""),
+		mk("npm-1", "npm", "1panel-network", ""),
+		mk("zproxy-1", "zproxy", "proxy_net", ""),
+		mk("web", "", "proxy_net", ""),
+		mk("solo", "", "solo-net", ""),
 	}
 	r.sc.buildGroups(r.chk, r.pkg, t.Logf)
 
+	if r.sc.groupOf["p:halo"] != r.sc.groupOf["p:postgresql"] {
+		t.Fatalf("共用网络且配置里引用了数据库的两个项目应同组：%v", r.sc.groupOf)
+	}
 	if r.sc.groupOf["p:halo"] == r.sc.groupOf["p:npm"] {
-		t.Fatalf("共用独立网络 1panel-network 的两个项目不应合到同一组：%v", r.sc.groupOf)
+		t.Fatalf("共用独立网络 1panel-network 但互不引用的两个项目不应合到同一组：%v", r.sc.groupOf)
 	}
 	if r.sc.groupOf["n:1panel-network"] != "" {
 		t.Errorf("多组共用的独立网络应记为共享（空组号）：%q", r.sc.groupOf["n:1panel-network"])

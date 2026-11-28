@@ -17,10 +17,11 @@ import (
 )
 
 // 一次迁入多个服务时，按“能不能分开”把它们分成组：同一个 Compose 项目、共用数据卷
-// 或目录、接在另一个迁入 Compose 项目所建网络上、互相依赖（借用网络、--link、--volumes-from）
-// 的容器在同一组。多组共用的独立自定义网络（如 1panel-network、proxy）作为共享资源，不把互不相干的
-// 服务强绑在一起。某一组没能启动时，其他组照常启动；最后让用户选择全部删除（默认），还是只删除
-// 没启动的组、保留已经正常运行的。事务日志里的每条记录都记着属于哪一组，只删除一部分时按组撤销。
+// 或目录、接在另一个迁入 Compose 项目所建网络上、互相依赖（借用网络、--link、--volumes-from）、
+// 或共用自定义网络且配置里互相引用的容器在同一组。多组共用的独立自定义网络（如 1panel-network、
+// proxy）上互不引用的无关服务仍各自独立成组。某一组没能启动时，其他组照常启动；最后让用户选择
+// 全部删除（默认），还是只删除没启动的组、保留已经正常运行的。事务日志里的每条记录都记着属于
+// 哪一组，只删除一部分时按组撤销。
 
 // group 是必须一起迁入的一组服务。
 type group struct {
@@ -94,9 +95,22 @@ func (sc *scope) buildGroups(chk *checked, pkg *bundleFiles, logf func(string, .
 		}
 	}
 	sc.linkItems(uf, binds, pkg)
+	sc.linkMentions(uf)
 	sc.linkPlaces(uf, binds)
 	sc.linkWriters(uf, chk)
 	sc.groupsFrom(uf, logf)
+}
+
+// linkMentions 把共用自定义网络且配置里互相提到的容器合到同一组（例如 1Panel 里 Halo 引用 PostgreSQL），
+// 让组内的依赖排序、日志与猜错兜底（waitBefore）统一生效；同网络上互不引用的无关服务仍然独立成组。
+func (sc *scope) linkMentions(uf unionFind) {
+	for i, a := range sc.items {
+		for _, b := range sc.items[i+1:] {
+			if mentions(a.c, b.c) != "" || mentions(b.c, a.c) != "" {
+				uf.union("c:"+a.m.Name, "c:"+b.m.Name)
+			}
+		}
+	}
 }
 
 // overlap 表示两个路径是不是同一处或者互相包含。按新服务器上解析软链接之后的实际位置比较：父目录是
