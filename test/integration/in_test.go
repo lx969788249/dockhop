@@ -246,24 +246,30 @@ func TestInBindIsMountPoint(t *testing.T) {
 	noLeftovers(t, home)
 }
 
-// 新服务器上放 Compose 项目文件的磁盘不支持扩展属性（这里用 ramfs，实际是没开 ACL 的 ZFS、NFS 这类）：
-// 迁过来的文件上的扩展属性设不上，提醒哪些没能保留，照常迁入。挂载目录用不了 ramfs：它不报告容量，
-// 迁入前检查会当成没有空间。
-func TestInXattrsUnsupported(t *testing.T) {
-	p := fmt.Sprintf("dmtest_xa%d", os.Getpid())
+// 新服务器上，Compose 项目的目录和挂载的目录都在 ramfs 上。ramfs 不支持扩展属性，也不报告容量，
+// 代表没开 ACL 的 ZFS、NFS，和没实现容量查询的 FUSE 这类磁盘。扩展属性设不上时提醒哪些没能保留；
+// 不知道还剩多少空间时不检查空间。两种情况都照常迁入。
+func TestInRamfs(t *testing.T) {
+	p := fmt.Sprintf("dmtest_rf%d", os.Getpid())
 	t.Cleanup(func() { removeProject(p); removePrefixed(p) })
 	sh(t, "docker", "pull", "-q", "alpine:3.20")
 	dir := filepath.Join(t.TempDir(), p)
+	data := filepath.Join(t.TempDir(), "data")
 	os.MkdirAll(dir, 0o755)
+	os.MkdirAll(data, 0o755)
 	os.WriteFile(filepath.Join(dir, "compose.yml"), []byte(`services:
   web:
     image: alpine:3.20
     command: ["sleep", "600"]
+    volumes: ["`+data+`:/data"]
     labels: {com.centurylinklabs.watchtower.enable: "false"}
 `), 0o644)
 	os.WriteFile(filepath.Join(dir, "app.env"), []byte("A=1\n"), 0o644)
-	if err := unix.Lsetxattr(filepath.Join(dir, "app.env"), "user.dockhop", []byte("kept"), 0); err != nil {
-		t.Fatal(err)
+	os.WriteFile(filepath.Join(data, "app.txt"), []byte("migrated"), 0o644)
+	for _, f := range []string{filepath.Join(dir, "app.env"), filepath.Join(data, "app.txt")} {
+		if err := unix.Lsetxattr(f, "user.dockhop", []byte("kept"), 0); err != nil {
+			t.Fatal(err)
+		}
 	}
 	c := composeCmd(t)
 	up := exec.Command(c[0], append(c[1:], "-p", p, "up", "-d")...)
@@ -274,19 +280,26 @@ func TestInXattrsUnsupported(t *testing.T) {
 	m := startOut(t, "--include", containerByLabel(t, p, "web"))
 	removeProject(p)
 
-	// 新服务器上：项目目录在一块不支持扩展属性的盘上。
-	os.RemoveAll(dir)
-	os.MkdirAll(dir, 0o755)
-	sh(t, "mount", "-t", "ramfs", "ramfs", dir)
-	t.Cleanup(func() { try("umount", dir) })
+	// 新服务器上：项目目录和挂载的目录各是一块 ramfs。
+	for _, d := range []string{dir, data} {
+		os.RemoveAll(d)
+		os.MkdirAll(d, 0o755)
+		sh(t, "mount", "-t", "ramfs", "ramfs", d)
+		t.Cleanup(func() { try("umount", d) })
+	}
 	home := t.TempDir()
 	out, code := m.in(t, home, nil)
 	if code != 0 {
 		t.Fatalf("迁入应成功：%d\n%s", code, out)
 	}
-	mustContain(t, out, "Compose 项目 "+p+" 的文件所在的磁盘不支持这些扩展属性，没能保留：user.dockhop（1 个文件）")
+	mustContain(t, out,
+		"Compose 项目 "+p+" 的文件所在的磁盘不支持这些扩展属性，没能保留：user.dockhop（1 个文件）",
+		"目录 "+data+" 所在的磁盘不支持这些扩展属性，没能保留：user.dockhop（1 个文件）")
 	if b, err := os.ReadFile(filepath.Join(dir, "app.env")); err != nil || string(b) != "A=1\n" {
 		t.Errorf("项目的文件应迁过来：%q %v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(data, "app.txt")); err != nil || string(b) != "migrated" {
+		t.Errorf("挂载的目录里的文件应迁过来：%q %v", b, err)
 	}
 	m.waitOutSuccess(t)
 	noLeftovers(t, home)

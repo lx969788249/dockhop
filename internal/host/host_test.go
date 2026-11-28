@@ -64,6 +64,17 @@ func TestDiskOfMissingDir(t *testing.T) {
 	}
 }
 
+// 不报告容量的文件系统（ramfs、没实现容量查询的 FUSE；/proc 也是）总容量是 0：还剩多少不知道，
+// 不能当成一点不剩，不然检查空间时会把它当成满了。
+func TestDiskOfUnknownCapacity(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("只有 Linux 上一定有不报告容量的文件系统（/proc）")
+	}
+	if d, err := DiskOf("/proc"); err == nil {
+		t.Fatalf("不报告容量时应报错，不能当成只剩 %d 字节：%+v", d.Free, d)
+	}
+}
+
 func TestInfo(t *testing.T) {
 	if OSName() == "" || Kernel() == "" {
 		t.Fatal("系统信息不应为空")

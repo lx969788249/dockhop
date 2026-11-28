@@ -64,7 +64,8 @@ type Disk struct {
 }
 
 // DiskOf 返回目录所在磁盘的空间。目录还不存在时（例如即将创建的工作目录），
-// 统计它最近的已存在的父目录。
+// 统计它最近的已存在的父目录。文件系统不报告容量时（总容量是 0：ramfs、没实现容量查询的 FUSE）
+// 返回错误：还剩多少不知道，不能当成一点不剩。检查空间的地方读不到就不检查。
 func DiskOf(path string) (Disk, error) {
 	p, err := filepath.Abs(path)
 	if err != nil {
@@ -83,6 +84,9 @@ func DiskOf(path string) (Disk, error) {
 	var st unix.Statfs_t
 	if err := unix.Statfs(p, &st); err != nil {
 		return Disk{}, err
+	}
+	if st.Blocks == 0 {
+		return Disk{}, fmt.Errorf("%s 所在的文件系统不报告容量", p)
 	}
 	var fi unix.Stat_t
 	if err := unix.Stat(p, &fi); err != nil {
