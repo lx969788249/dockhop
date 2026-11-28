@@ -40,11 +40,12 @@ func (nopLogger) Printf(string, ...any) {}
 //
 // 结果摘要里写本次任务的第一条失败（见 Screen.Failure），它通常就是根因。
 type Failure struct {
-	Kind   error
-	Reason string
-	Local  string
-	Err    error
-	Hint   string
+	Kind      error
+	Reason    string
+	Local     string
+	Err       error
+	Hint      string
+	LocalHint string
 }
 
 // Error 是显示出来的原因：Reason（及 Err），有 Local 时接在后面供本地排查。
@@ -97,6 +98,18 @@ func LocalOf(err error) string {
 	for errors.As(err, &f) {
 		if f.Local != "" {
 			return f.Local
+		}
+		err = f.Err
+	}
+	return ""
+}
+
+// LocalHintOf 返回 err 链里第一段仅限本地展示/日志的建议（例如从容器输出提取的内网域名）。
+func LocalHintOf(err error) string {
+	var f *Failure
+	for errors.As(err, &f) {
+		if f.LocalHint != "" {
+			return f.LocalHint
 		}
 		err = f.Err
 	}
@@ -427,22 +440,26 @@ func (s *Screen) StepFailed(err error) {
 		s.log.Printf("被打断：%s", SafeError(err))
 		return
 	}
-	s.recordError(err.Error(), SafeError(err), LocalOf(err), HintOf(err))
+	s.recordError(err.Error(), SafeError(err), LocalOf(err), HintOf(err), LocalHintOf(err))
 }
 
-// recordError 把失败原因显示在屏幕上，同时把不含容器自由文本的 safeReason 写入常规日志，
-// 仅限本机的 local 细节写入本地专用日志段。
-func (s *Screen) recordError(display, safeReason, local, hint string) {
+// recordError 把失败原因显示在屏幕上，同时把不含容器自由文本的 safeReason 和 safe hint 写入常规日志，
+// 仅限本机的 local 细节与 localHint 写入本地专用日志段。
+// s.failure.Reason 严格保留不含 Local 的安全原因，防止跨机状态通知或日志复用把容器输出带出本机。
+func (s *Screen) recordError(display, safeReason, local, hint, localHint string) {
 	s.logFailure(safeReason, hint)
-	if local != "" {
-		if ll, ok := s.log.(localLogger); ok {
+	if ll, ok := s.log.(localLogger); ok {
+		if local != "" {
 			ll.LocalPrintf("失败细节（仅本地）：%s", local)
+		}
+		if localHint != "" {
+			ll.LocalPrintf("本地排查建议（仅本地）：%s", localHint)
 		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.failure == nil {
-		s.failure = &Failure{Reason: display, Hint: hint}
+		s.failure = &Failure{Reason: safeReason, Local: local, Hint: hint, LocalHint: localHint}
 	}
 	s.clearLine()
 	s.keep(s.color(red, "✗") + " " + display)
@@ -611,14 +628,18 @@ func (s *Screen) PrintReport(r Report) {
 	}
 	if !r.Success {
 		if s.failure != nil {
-			b.WriteString("原因：" + s.failure.Reason + "\n")
-			if s.failure.Hint != "" {
-				b.WriteString("建议：" + s.failure.Hint + "\n")
+			b.WriteString("原因：" + s.failure.Error() + "\n")
+			hint := s.failure.LocalHint
+			if hint == "" {
+				hint = s.failure.Hint
+			}
+			if hint != "" {
+				b.WriteString("建议：" + hint + "\n")
 			}
 		}
 		if r.LogPath != "" {
 			b.WriteString("日志：" + r.LogPath + "\n")
-			b.WriteString("      反馈问题时请附上这个文件（密钥和密码已自动隐藏）。\n")
+			b.WriteString("      本地日志保留容器输出以便排查（已隐藏密钥密码）；公开反馈请优先使用脱敏上报编号或发帖前核对。\n")
 		}
 	}
 	b.WriteString(strings.Repeat("━", 20+displayWidth(middle)) + "\n")

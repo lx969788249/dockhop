@@ -58,12 +58,17 @@ const (
 	localEnd   = "<<< DOCKHOP LOCAL-ONLY END >>>"
 )
 
-// Printf 追加一行带时间的日志。
+func escapeLocalMarkers(s string) string {
+	s = strings.ReplaceAll(s, localBegin, "[local-marker]")
+	return strings.ReplaceAll(s, localEnd, "[local-marker]")
+}
+
+// Printf 追加一行带时间的日志（同时转义可能伪造的本地段边界标记，防止普通日志截断上传内容）。
 func (l *Logger) Printf(format string, args ...any) {
 	if l == nil || l.f == nil {
 		return
 	}
-	msg := l.redactor.Redact(fmt.Sprintf(format, args...))
+	msg := escapeLocalMarkers(l.redactor.Redact(fmt.Sprintf(format, args...)))
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	ts := l.now().Format("15:04:05")
@@ -85,9 +90,7 @@ func (l *Logger) LocalBlock(header, text string) {
 		return
 	}
 	clean := func(s string) string {
-		s = l.redactor.Redact(s)
-		s = strings.ReplaceAll(s, localBegin, "[local-marker]")
-		return strings.ReplaceAll(s, localEnd, "[local-marker]")
+		return escapeLocalMarkers(l.redactor.Redact(s))
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -108,15 +111,16 @@ func (l *Logger) LocalBlock(header, text string) {
 	fmt.Fprintln(l.f, localEnd)
 }
 
-// Block 原样写入一段多行内容（如环境信息），同样会隐藏秘密。
+// Block 原样写入一段多行内容（如环境信息），同样会隐藏秘密并转义边界标记。
 func (l *Logger) Block(text string) {
 	if l == nil || l.f == nil {
 		return
 	}
+	safe := escapeLocalMarkers(l.redactor.Redact(text))
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	fmt.Fprint(l.f, l.redactor.Redact(text))
-	if !strings.HasSuffix(text, "\n") {
+	fmt.Fprint(l.f, safe)
+	if !strings.HasSuffix(safe, "\n") {
 		fmt.Fprintln(l.f)
 	}
 }

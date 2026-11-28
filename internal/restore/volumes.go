@@ -33,6 +33,9 @@ func (r *run) helperImage(ctx context.Context) string {
 // DockHop 程序。复制失败时返回错误，程序路径为空，照样能读写（见 volumeIO）。
 func (r *run) newVolumeIO(ctx context.Context) (*volumeIO, error) {
 	v := &volumeIO{dc: r.Docker, lock: lockPath(r.Home)}
+	if r.Log != nil {
+		v.localBlock = r.Log.LocalBlock
+	}
 	var err error
 	if r.Docker.Local() {
 		v.helperBin, err = prepareHelper(r.Home)
@@ -78,11 +81,12 @@ func anyImage(list []docker.Image) string {
 }
 
 type volumeIO struct {
-	dc        *docker.Client
-	image     string // 用来创建临时容器的镜像（任何本地镜像都行）
-	helperBin string // 宿主机上 DockHop 程序的路径，清空卷时挂进临时容器
-	lock      string // 这个任务拿着的锁，标在临时容器上（见 helper.Label）
-	n         atomic.Int32
+	dc         *docker.Client
+	image      string // 用来创建临时容器的镜像（任何本地镜像都行）
+	helperBin  string // 宿主机上 DockHop 程序的路径，清空卷时挂进临时容器
+	lock       string // 这个任务拿着的锁，标在临时容器上（见 helper.Label）
+	localBlock func(header, text string)
+	n          atomic.Int32
 }
 
 // helperHostConfig 是启动辅助容器挂载 dockhop-helper 时共用的 HostConfig：断网、只读挂载程序，
@@ -171,7 +175,10 @@ func (v *volumeIO) clear(ctx context.Context, volume string) error {
 		return err
 	}
 	if code != 0 {
-		return fmt.Errorf("清空数据卷失败（退出码 %d）：%s", code, v.dc.ContainerLogs(ctx, id, 10))
+		if logs := strings.TrimSpace(v.dc.ContainerLogs(ctx, id, 10)); logs != "" && v.localBlock != nil {
+			v.localBlock("清空数据卷 "+volume+" 临时容器输出：", logs)
+		}
+		return fmt.Errorf("清空数据卷失败（退出码 %d，详情见本地日志）", code)
 	}
 	return nil
 }

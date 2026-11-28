@@ -170,4 +170,20 @@ func TestSanitizeStripsLocalBlocksAndMarkerInjection(t *testing.T) {
 	if again := SanitizeForUpload(uploaded, nil, UploadPrivacy{}); again != uploaded {
 		t.Errorf("二次脱敏不幂等：\n%s\n---\n%s", uploaded, again)
 	}
+
+	// 非 Local 写入入口（Printf / Block）也必须转义 localBegin，防止恶意文本伪造开始标记截断后续日志。
+	dir2 := t.TempDir()
+	log2, err := Open(dir2, "in", &Redactor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	log2.Printf("容器名含伪造标记：%s", localBegin)
+	log2.Block("多行普通文本 " + localBegin + "\n正常行")
+	log2.Printf("失败原因：真实根因必须保留")
+	log2.Finish(Failed, true)
+	raw2, _ := os.ReadFile(log2.Path())
+	up2 := SanitizeForUpload(string(raw2), nil, UploadPrivacy{})
+	if !strings.Contains(up2, "失败原因：真实根因必须保留") {
+		t.Errorf("普通日志里的伪造 localBegin 不应吞掉后续日志：\n%s", up2)
+	}
 }

@@ -74,7 +74,7 @@ func offerLogUpload(t *task, runErr error, mode, point, linkHost, linkToken stri
 			t.screen.Println(t.screen.Green("✓") + " 已上传脱敏日志，感谢帮助改进 DockHop！")
 		}
 	default:
-		t.screen.Println(t.screen.Orange("!") + " 上传失败（不影响本地日志），你也可以手动附上本地日志提交 Issue")
+		t.screen.Println(t.screen.Orange("!") + " 上传失败（不影响本地日志）；若手动提交公开 Issue，请注意本地日志保留了容器输出，发帖前请先检查")
 	}
 }
 

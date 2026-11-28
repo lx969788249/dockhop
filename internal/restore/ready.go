@@ -342,10 +342,11 @@ func (r *run) notReady(ctx context.Context, it *citem, reason, hint string) erro
 	if l := keyLine(logs); l != "" {
 		local = "最后的输出：" + l
 	}
+	var localHint string
 	if hint == "" {
-		hint = unresolvedHint(it.m.Name, logs)
+		hint, localHint = unresolvedHint(it.m.Name, logs)
 	}
-	return &ui.Failure{Reason: reason, Local: local, Hint: hint}
+	return &ui.Failure{Reason: reason, Local: local, Hint: hint, LocalHint: localHint}
 }
 
 // exitedHint 是原来在运行的容器迁过来之后自己退出了时的建议：退出码是 0 的，多半是做完就退出的一次性任务。
@@ -428,17 +429,20 @@ func unresolvedHost(logs string) string {
 	return host
 }
 
-// unresolvedHint 是容器按名字找不到别的服务时的建议。名字里有点的是外面的域名；没有点的是
-// 同一台服务器上的服务（服务名、容器名）。
-func unresolvedHint(name, logs string) string {
+// unresolvedHint 是容器按名字找不到别的服务时的建议：
+//   - safeHint 不含从容器输出提取的具体内网域名/主机名，可安全记入常规日志；
+//   - localHint 保留具体域名或服务名，仅展示在本机终端与本地专用日志段。
+func unresolvedHint(name, logs string) (safeHint, localHint string) {
 	host := unresolvedHost(logs)
 	switch {
 	case host == "":
-		return ""
+		return "", ""
 	case strings.Contains(host, "."):
-		return fmt.Sprintf("容器 %s 解析不了域名 %s，检查新服务器的 DNS 和网络能不能访问它", name, host)
+		return fmt.Sprintf("容器 %s 解析不了某个外部域名，检查新服务器的 DNS 和网络能不能访问它", name),
+			fmt.Sprintf("容器 %s 解析不了域名 %s，检查新服务器的 DNS 和网络能不能访问它", name, host)
 	}
-	return fmt.Sprintf("容器 %s 按名字找不到它要连的 %s：这个服务没有一起迁过来、没能启动，或者不在同一个 Docker 网络里", name, host)
+	return fmt.Sprintf("容器 %s 按名字找不到它要连的依赖服务：这个服务没有一起迁过来、没能启动，或者不在同一个 Docker 网络里", name),
+		fmt.Sprintf("容器 %s 按名字找不到它要连的 %s：这个服务没有一起迁过来、没能启动，或者不在同一个 Docker 网络里", name, host)
 }
 
 func sleep(ctx context.Context, d time.Duration) error {

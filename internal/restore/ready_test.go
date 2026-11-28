@@ -98,8 +98,11 @@ func TestWaitReadyExitedExplains(t *testing.T) {
 	if err.Error() != want {
 		t.Errorf("报错：%s\n应为：%s", err, want)
 	}
-	if hint := ui.HintOf(err); !strings.Contains(hint, "按名字找不到它要连的 postgresql") {
-		t.Errorf("建议应说出找不到的名字：%s", hint)
+	if hint := ui.LocalHintOf(err); !strings.Contains(hint, "按名字找不到它要连的 postgresql") {
+		t.Errorf("本地建议应说出找不到的名字：%s", hint)
+	}
+	if safeHint := ui.HintOf(err); strings.Contains(safeHint, "postgresql") || !strings.Contains(safeHint, "依赖服务") {
+		t.Errorf("可上传建议不应暴露具体服务名：%s", safeHint)
 	}
 	if text := logText(t, r); !strings.Contains(text, "Failed to resolve 'postgresql'") {
 		t.Errorf("容器最后的输出应完整记进日志：\n%s", text)
@@ -329,8 +332,12 @@ func TestUnresolvedHost(t *testing.T) {
 			t.Errorf("unresolvedHost(%q) = %q，应为 %q", logs, got, want)
 		}
 	}
-	if h := unresolvedHint("halo", "Failed to resolve 'api.example.com'"); !strings.Contains(h, "解析不了域名 api.example.com") {
-		t.Errorf("外面的域名：%s", h)
+	safeH, localH := unresolvedHint("halo", "Failed to resolve 'api.example.com'")
+	if !strings.Contains(localH, "解析不了域名 api.example.com") {
+		t.Errorf("本地建议应含具体域名：%s", localH)
+	}
+	if strings.Contains(safeH, "api.example.com") || !strings.Contains(safeH, "解析不了某个外部域名") {
+		t.Errorf("可上传建议不应暴露具体域名：%s", safeH)
 	}
 }
 
@@ -365,6 +372,8 @@ func TestStartupFailureHidesEnvSecrets(t *testing.T) {
 		switch req.URL.Path {
 		case "/containers/json":
 			io.WriteString(w, `[]`)
+		case "/volumes":
+			io.WriteString(w, `{"Volumes":[]}`)
 		case "/containers/new-web/json":
 			io.WriteString(w, `{"Id":"new-web","Name":"/web","State":{"Status":"exited","ExitCode":1}}`)
 		case "/containers/new-web/logs":
@@ -462,5 +471,75 @@ func TestStartupFailureBusinessTextStrippedFromUpload(t *testing.T) {
 	}
 	if !strings.Contains(uploaded, "容器 app 启动后马上退出了（退出码 1）") {
 		t.Fatalf("上传脱敏日志应保留脱敏后的故障原因：\n%s", uploaded)
+	}
+}
+
+// 端到端核验全部三条隐私绕过路径均已封堵：
+//  1. DNS 解析失败时，容器输出里的内网域名只出现在本地终端与本地日志，绝不进入可上传日志与 Screen.Failure().Reason；
+//  2. Screen.Failure().Reason（会发给配对旧机）不含容器业务 stdout；
+//  3. volumeIO.clear 辅助容器失败日志只写进 LocalBlock，不进入 error 与可上传日志。
+func TestPrivacyBoundariesAcrossHintCrossHostAndHelper(t *testing.T) {
+	root := t.TempDir()
+	rd := &logging.Redactor{}
+	log, err := logging.Open(filepath.Join(root, "logs"), "in", rd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var screenOut bytes.Buffer
+	sc := ui.New(&screenOut, false, log)
+
+	logs := "INFO order-tenant=acme-corp customer=张伟\nFailed to resolve 'db-primary.prod.acme.internal'\n"
+	fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+		switch {
+		case req.URL.Path == "/containers/new-app/logs":
+			io.WriteString(w, logs)
+		case req.URL.Path == "/containers/create":
+			io.WriteString(w, `{"Id":"clr-helper"}`)
+		case req.URL.Path == "/containers/clr-helper/start":
+			w.WriteHeader(204)
+		case req.URL.Path == "/containers/clr-helper/wait":
+			io.WriteString(w, `{"StatusCode":1}`)
+		case req.URL.Path == "/containers/clr-helper/logs":
+			io.WriteString(w, "rm: cannot remove '/dockhop-data/acme-shop/customers-2026.xlsx': Permission denied\n")
+		case req.Method == http.MethodDelete:
+			w.WriteHeader(204)
+		default:
+			return false
+		}
+		return true
+	})
+	dc := fake.Client()
+	r := testRun(t, Deps{Docker: dc, Screen: sc, Log: log, Redactor: rd, Home: root}, Options{})
+	notReadyErr := r.notReady(context.Background(), &citem{m: bundle.Container{Name: "app"}, newID: "new-app"}, "容器 app 启动后马上退出了（退出码 1）", "")
+	sc.StepFailed(notReadyErr)
+
+	// 跨机状态通知依赖 Screen.Failure().Reason：绝不能含容器业务文本或内网域名。
+	if f := sc.Failure(); f == nil {
+		t.Fatal("Screen.Failure 不应为空")
+	} else if strings.Contains(f.Reason, "acme-corp") || strings.Contains(f.Reason, "db-primary.prod.acme.internal") {
+		t.Fatalf("Failure.Reason（跨机状态载体）泄露了容器输出或内网域名：%q", f.Reason)
+	}
+
+	// 本地终端结果摘要仍应展示具体内网域名和末行方便本机排障。
+	sc.PrintReport(ui.Report{Title: "迁入结果", Result: "失败", LogPath: log.Path()})
+	if !strings.Contains(screenOut.String(), "db-primary.prod.acme.internal") || !strings.Contains(screenOut.String(), "Failed to resolve") {
+		t.Fatalf("本地终端摘要应保留排障细节：\n%s", screenOut.String())
+	}
+
+	// helper 清卷失败：业务文件名只进 LocalBlock，不进 error。
+	vio := &volumeIO{dc: dc, image: "alpine", helperBin: "/unused", localBlock: log.LocalBlock}
+	clearErr := vio.clear(context.Background(), "shop-data")
+	if clearErr == nil || strings.Contains(clearErr.Error(), "customers-2026.xlsx") {
+		t.Fatalf("helper 错误文本泄露了业务文件名：%v", clearErr)
+	}
+	log.Printf("辅助错误：%v", clearErr)
+	log.Finish(logging.Failed, true)
+
+	raw, _ := os.ReadFile(log.Path())
+	uploaded := logging.SanitizeForUpload(string(raw), rd, logging.UploadPrivacy{})
+	for _, secret := range []string{"acme-corp", "张伟", "db-primary.prod.acme.internal", "customers-2026.xlsx"} {
+		if strings.Contains(uploaded, secret) {
+			t.Errorf("上传脱敏日志泄露了 %q：\n%s", secret, uploaded)
+		}
 	}
 }
