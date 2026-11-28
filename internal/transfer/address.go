@@ -63,20 +63,59 @@ func isPublic(ip net.IP) bool {
 }
 
 func externalIPv4(ctx context.Context) net.IP {
-	client := &http.Client{Timeout: 3 * time.Second}
-	for _, u := range []string{"https://api.ipify.org", "https://ipv4.icanhazip.com", "https://ifconfig.me/ip"} {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if err != nil {
-			continue
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			continue
-		}
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64))
-		resp.Body.Close()
-		if ip := net.ParseIP(strings.TrimSpace(string(b))); ip != nil && ip.To4() != nil && isPublic(ip) {
-			return ip
+	return queryExternalIPv4(ctx, []string{
+		"https://api.ipify.org",
+		"https://ipv4.icanhazip.com",
+		"https://4.ipw.cn",
+		"https://ifconfig.me/ip",
+	}, 4*time.Second)
+}
+
+// queryExternalIPv4 并发向多个公网 IP 服务查询本机公网 IPv4，取最先返回的有效公网地址。
+// 明确禁用代理（Proxy: nil）并强制 IPv4 拨号，避免把 HTTP_PROXY 代理出口 IP 写进迁移链接。
+func queryExternalIPv4(ctx context.Context, urls []string, timeout time.Duration) net.IP {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	dialer := &net.Dialer{Timeout: timeout}
+	tr := &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "tcp4", addr)
+		},
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr}
+	ch := make(chan net.IP, len(urls))
+	for _, u := range urls {
+		go func(url string) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+			if err != nil {
+				ch <- nil
+				return
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				ch <- nil
+				return
+			}
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 64))
+			resp.Body.Close()
+			ip := net.ParseIP(strings.TrimSpace(string(b)))
+			if ip != nil && ip.To4() != nil && isPublic(ip) {
+				ch <- ip
+				return
+			}
+			ch <- nil
+		}(u)
+	}
+	for range urls {
+		select {
+		case ip := <-ch:
+			if ip != nil {
+				return ip
+			}
+		case <-ctx.Done():
+			return nil
 		}
 	}
 	return nil

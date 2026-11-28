@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -389,5 +390,92 @@ func TestServerImagesAndTotalProgress(t *testing.T) {
 		if resp.StatusCode != http.StatusNotFound {
 			t.Errorf("没登记的镜像文件 %q 应返回 404：%d", name, resp.StatusCode)
 		}
+	}
+}
+
+// 探测公网 IP 时必须绕过 HTTP_PROXY（不能把代理出口 IP 写进链接），并并发请求多个地址取最先返回的。
+func TestQueryExternalIPv4IgnoresProxyAndRaces(t *testing.T) {
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "198.51.100.99\n")
+	}))
+	defer proxySrv.Close()
+	t.Setenv("HTTP_PROXY", proxySrv.URL)
+	t.Setenv("HTTPS_PROXY", proxySrv.URL)
+
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(5 * time.Second):
+		case <-r.Context().Done():
+		}
+	}))
+	defer slow.Close()
+	fast := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "203.0.113.7\n")
+	}))
+	defer fast.Close()
+
+	start := time.Now()
+	ip := queryExternalIPv4(context.Background(), []string{slow.URL, fast.URL}, 2*time.Second)
+	if ip == nil || ip.String() != "203.0.113.7" {
+		t.Fatalf("应绕过代理并取到 203.0.113.7，实际 %v", ip)
+	}
+	if time.Since(start) > time.Second {
+		t.Errorf("并发探测不应等慢地址超时：%s", time.Since(start))
+	}
+}
+
+// 下载大文件时每次断线只要有实际进展，失败计数就要清零（否则长距离传输累计断过 Retries 次就放弃）；
+// 中途连接卡死不发数据时也要超时断开并从断点续传，不能无限挂死。
+func TestDownloadResetsRetriesOnProgressAndAbortsStall(t *testing.T) {
+	payload := bytes.Repeat([]byte("dockhop-"), 1024) // 8KB
+	var mu sync.Mutex
+	attempt := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		attempt++
+		cur := attempt
+		mu.Unlock()
+		start := 0
+		if rng := r.Header.Get("Range"); rng != "" {
+			fmt.Sscanf(rng, "bytes=%d-", &start)
+		}
+		if start >= len(payload) {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", len(payload)))
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, len(payload)-1, len(payload)))
+		w.Header().Set("Content-Length", fmt.Sprint(len(payload)-start))
+		w.WriteHeader(http.StatusPartialContent)
+		flusher, _ := w.(http.Flusher)
+		chunk := min(2048, len(payload)-start)
+		if cur == 1 {
+			// 第 1 次发 1KB 后无限卡住，测试读卡死超时能否自动断开续传。
+			w.Write(payload[start : start+chunk])
+			flusher.Flush()
+			<-r.Context().Done()
+			return
+		}
+		// 后续每次发 1KB 就直接断连（共需 8 次 > Retries=2），测试有进展时失败计数清零。
+		w.Write(payload[start : start+chunk])
+		flusher.Flush()
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				conn.Close()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	c := &Client{http: srv.Client(), Retries: 2, ReadTimeout: 150 * time.Millisecond, logf: t.Logf}
+	dst := filepath.Join(t.TempDir(), "bundle")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := c.Download(ctx, Part{URL: srv.URL, Size: int64(len(payload))}, dst, nil); err != nil {
+		t.Fatalf("有进展的断线和单次卡死应能续传完成：%v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("下载内容不一致：%d 字节 %v", len(got), err)
 	}
 }

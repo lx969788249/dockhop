@@ -1,6 +1,7 @@
 package transfer
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -19,9 +20,11 @@ import (
 type Client struct {
 	link crypto.Link
 	http *http.Client
-	// Retries 是下载中断后自动续传的次数。
+	// Retries 是没有进展时下载中断自动续传的最大连续次数；有进展时清零。
 	Retries int
-	logf    func(string, ...any)
+	// ReadTimeout 是下载期间一直收不到任何字节时的卡死超时（为 0 时默认 60 秒）。
+	ReadTimeout time.Duration
+	logf        func(string, ...any)
 }
 
 // NewClient 创建下载客户端。connectTimeout 是连接旧服务器的超时时间：连不上时要很快说明
@@ -146,10 +149,14 @@ type Part struct {
 var errSize = errors.New("旧服务器发来的文件大小和迁移计划里记的不一样")
 
 // Download 把旧服务器上的一个文件（迁移包或镜像文件）下载到 path。path 已经有一部分时
-// 从断点继续；中途断开会自动续传，最多 Retries 次。progress 收到这个文件已经下载的字节数
-// 和它的大小。
+// 从断点继续；中途断开会自动续传，连续没有进展超过 Retries 次才放弃（只要有字节推进就清零计数）。
+// progress 收到这个文件已经下载的字节数和它的大小。
 func (c *Client) Download(ctx context.Context, part Part, path string, progress func(done, total int64)) error {
 	failures := 0
+	var prevDone int64
+	if st, err := os.Stat(path); err == nil {
+		prevDone = st.Size()
+	}
 	for {
 		done, total, err := c.downloadOnce(ctx, part, path, progress)
 		if err == nil && done == total {
@@ -166,6 +173,10 @@ func (c *Client) Download(ctx context.Context, part Part, path string, progress 
 		if errors.As(err, &ce) && done == 0 {
 			return err // 一开始就连不上：马上说明原因
 		}
+		if done > prevDone {
+			prevDone = done
+			failures = 0
+		}
 		failures++
 		if failures > c.Retries {
 			if err == nil {
@@ -173,11 +184,12 @@ func (c *Client) Download(ctx context.Context, part Part, path string, progress 
 			}
 			return fmt.Errorf("下载多次中断，已放弃：%w", err)
 		}
-		c.logf("下载中断（已下载 %d 字节）：%v，%d 秒后从断点继续", done, err, failures)
+		wait := min(failures, 10)
+		c.logf("下载中断（已下载 %d 字节）：%v，%d 秒后从断点继续", done, err, wait)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(time.Duration(min(failures, 10)) * time.Second):
+		case <-time.After(time.Duration(wait) * time.Second):
 		}
 	}
 }
@@ -192,7 +204,10 @@ func (c *Client) downloadOnce(ctx context.Context, part Part, path string, progr
 	if err != nil {
 		return 0, 0, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, part.URL, nil)
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stall := cmp.Or(c.ReadTimeout, 60*time.Second)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, part.URL, nil)
 	if err != nil {
 		return have, 0, err
 	}
@@ -253,6 +268,9 @@ func (c *Client) downloadOnce(ctx context.Context, part Part, path string, progr
 	if progress != nil {
 		progress(have, total)
 	}
+	// 长时间收不到任何数据时主动断开，交给外层从断点重连（防止 NAT/防火墙静默丢连接后永久卡死）。
+	timer := time.AfterFunc(stall, cancel)
+	defer timer.Stop()
 	buf := make([]byte, 256<<10)
 	for {
 		n, rerr := resp.Body.Read(buf)
@@ -260,6 +278,7 @@ func (c *Client) downloadOnce(ctx context.Context, part Part, path string, progr
 			return have, total, errSize
 		}
 		if n > 0 {
+			timer.Reset(stall)
 			if _, err := f.Write(buf[:n]); err != nil {
 				return have, total, err // 写盘失败（磁盘满等），续传也没用
 			}
@@ -272,6 +291,9 @@ func (c *Client) downloadOnce(ctx context.Context, part Part, path string, progr
 			return have, total, nil
 		}
 		if rerr != nil {
+			if ctx.Err() == nil && reqCtx.Err() != nil {
+				return have, total, fmt.Errorf("连接卡住（%s没有收到数据）", stall)
+			}
 			return have, total, rerr
 		}
 	}
