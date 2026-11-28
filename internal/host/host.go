@@ -96,6 +96,32 @@ func DiskOf(path string) (Disk, error) {
 	return Disk{Path: p, Total: uint64(st.Blocks) * bs, Free: uint64(st.Bavail) * bs, Dev: uint64(fi.Dev)}, nil
 }
 
+// CheckWritable 检查当前进程能否写入 path（path 还不存在时检查它最近的已存在父目录）。
+// root 用户直接返回 nil。
+func CheckWritable(path string) error {
+	if os.Geteuid() == 0 {
+		return nil
+	}
+	p, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	for {
+		if _, err := os.Lstat(p); err == nil {
+			break
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			break
+		}
+		p = parent
+	}
+	if err := unix.Access(p, unix.W_OK); err != nil {
+		return fmt.Errorf("没有权限写入 %s：%w", p, err)
+	}
+	return nil
+}
+
 // IsMountPoint 表示 path 本身是不是挂载点（单独挂载的磁盘、绑定挂载的目录等）。挂载点不能改名、
 // 不能删除，只能改它里面的内容。path 的上级目录里有软链接时按真实路径找；path 本身是软链接时
 // 不算（改名改的是软链接）。读不到挂载信息时返回错误，不猜：猜错了会选错替换的办法。

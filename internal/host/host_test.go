@@ -96,6 +96,22 @@ func TestIsUserHome(t *testing.T) {
 	}
 }
 
+func TestCheckWritable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root 对所有目录都有写权限")
+	}
+	dir := t.TempDir()
+	if err := CheckWritable(filepath.Join(dir, "new-sub", "file")); err != nil {
+		t.Errorf("可写父目录下不存在的路径应通过：%v", err)
+	}
+	ro := filepath.Join(dir, "ro")
+	os.MkdirAll(ro, 0o555)
+	t.Cleanup(func() { os.Chmod(ro, 0o755) })
+	if err := CheckWritable(filepath.Join(ro, "child")); err == nil {
+		t.Error("只读父目录下的路径应返回不可写错误")
+	}
+}
+
 func TestInfo(t *testing.T) {
 	if OSName() == "" || Kernel() == "" {
 		t.Fatal("系统信息不应为空")

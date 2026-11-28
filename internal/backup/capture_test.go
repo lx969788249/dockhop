@@ -127,8 +127,8 @@ func TestHostTarFollowsLinkedRoots(t *testing.T) {
 	if got, want := names(hostTar{ctx: context.Background(), roots: []string{env}, base: "/", logf: t.Logf}), strings.TrimPrefix(env, "/")+" 0"; got != want {
 		t.Errorf("项目外的文件打包了：%s，应为 %s", got, want)
 	}
-	if size, _ := treeSize(context.Background(), []string{project}, []string{db}, 0); size != int64(len("services: {}\n")+len("x=1\n")) {
-		t.Errorf("项目目录的大小：%d", size)
+	if size, _, err := treeSize(context.Background(), []string{project}, []string{db}, 0); err != nil || size != int64(len("services: {}\n")+len("x=1\n")) {
+		t.Errorf("项目目录的大小：%d %v", size, err)
 	}
 }
 
@@ -163,8 +163,8 @@ func TestHostTarKeepsLinksXattrsHoles(t *testing.T) {
 		t.Fatal(lost, err)
 	}
 	files.Check(t, dst)
-	if size, _ := treeSize(context.Background(), []string{src}, nil, 0); files.Holes() && size > hosttest.MaxData {
-		t.Errorf("估算的大小应只算一份硬链接、只算稀疏文件里有数据的部分：%d", size)
+	if size, _, err := treeSize(context.Background(), []string{src}, nil, 0); err != nil || (files.Holes() && size > hosttest.MaxData) {
+		t.Errorf("估算的大小应只算一份硬链接、只算稀疏文件里有数据的部分：%d %v", size, err)
 	}
 }
 
@@ -267,6 +267,21 @@ func TestHostTarSkipsVanishedChild(t *testing.T) {
 		t.Error("根目录本身不存在时应报错")
 	}
 	tw.Close()
+}
+
+// 非 root 用户运行迁出时，挂载目录或项目目录里有读不到的文件，要在停机前的统计阶段就报错停下，
+// 不能吞掉权限错误、停掉容器之后才在打包时失败。
+func TestTreeSizeDetectsPermissionError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root 读得了任何文件")
+	}
+	root := t.TempDir()
+	secret := filepath.Join(root, "secret.db")
+	os.WriteFile(secret, []byte("data"), 0)
+	t.Cleanup(func() { os.Chmod(secret, 0o600) })
+	if _, _, err := treeSize(context.Background(), []string{root}, nil, 0); err == nil {
+		t.Fatal("读不到的文件应在统计阶段就返回权限错误")
+	}
 }
 
 // 打包容器里改动过的文件：接口按每个路径的上级目录给出相对路径，改成相对于根目录（目录名带 /，硬链接的目标

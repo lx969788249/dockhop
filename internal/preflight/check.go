@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -395,6 +396,7 @@ func Evaluate(plan *bundle.Plan, t *Target, d *Decisions, o Options) *Result {
 	existingVolumeIssues(plan, t, d, usedVolumes, addIssue)
 	existingBindIssues(plan, t, usedBinds, addIssue)
 	projectIssues(w, t, o.Home, addIssue)
+	permissionIssues(w, t, addIssue)
 	networkIssues(plan, t, d, containers, match, addIssue)
 	portIssues(t, d, containers, match, addIssue)
 	digestIssues(t, d, containers, addIssue)
@@ -636,6 +638,39 @@ func projectPaths(p bundle.PlanProject, binds []string) []string {
 		}
 	}
 	return out
+}
+
+// permissionIssues 在下载和改动之前检查当前用户对要写入的宿主机路径有没有写权限，避免非 root（例如只在
+// docker 组里）用户下载完、动手写入到一半才因 permission denied 失败；非 root 恢复挂载目录时也提醒无法保留原属主。
+func permissionIssues(w Writes, t *Target, addIssue func(Issue)) {
+	if t.Writable != nil {
+		var paths []string
+		for _, b := range w.Binds {
+			paths = append(paths, b, filepath.Dir(b))
+		}
+		for _, p := range w.Projects {
+			for _, path := range projectPaths(p, w.Binds) {
+				paths = append(paths, path, filepath.Dir(path))
+			}
+		}
+		seen := map[string]bool{}
+		for _, p := range paths {
+			if p == "" || seen[p] {
+				continue
+			}
+			seen[p] = true
+			if err := t.Writable(p); err != nil {
+				addIssue(Issue{Level: Stop, Kind: "permission",
+					Title: fmt.Sprintf("当前用户没有权限写入 %s（%v）", p, err),
+					Hint:  "请用 root（sudo）重新运行迁入"})
+				break // 一处不可写就已经需要 root，不刷屏
+			}
+		}
+	}
+	if t.NonRoot && len(w.Binds) > 0 {
+		addIssue(Issue{Level: Info, Kind: "non_root",
+			Title: "当前不是 root 用户，恢复挂载目录时无法保留原文件的属主（UID/GID），数据库等容器可能因权限不足无法启动；建议改用 root（sudo）运行"})
+	}
 }
 
 // digestIssues 找出按摘要固定了版本、又没选用迁移包里的镜像，新服务器却连不上镜像仓库按摘要补齐的。

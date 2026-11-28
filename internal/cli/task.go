@@ -92,7 +92,7 @@ func explainDockerError(err error) (string, string) {
 	msg := err.Error()
 	switch {
 	case strings.Contains(msg, "permission denied"):
-		return "当前用户没有访问 Docker 的权限", "请用 root 运行，或把当前用户加入 docker 组后重新登录"
+		return "当前用户没有访问 Docker 的权限", "请用 root（sudo）运行 DockHop；迁移宿主机挂载目录和文件权限也需要 root"
 	case errors.Is(err, docker.ErrNotRunning):
 		return "连不上 Docker：" + msg, "确认已经安装 Docker 并且正在运行：systemctl start docker"
 	default:

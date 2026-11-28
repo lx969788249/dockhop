@@ -121,6 +121,31 @@ func TestEvaluatePorts(t *testing.T) {
 	}
 }
 
+// 非 root 用户迁入宿主机目录或项目文件时：没有写入权限应在预检阶段就停下（不下载、不动手）；
+// 有写入权限但非 root 时也要提醒无法保留原文件属主（UID/GID）。
+func TestEvaluatePermissions(t *testing.T) {
+	p := testPlan()
+	p.Containers[0].Binds = []string{"/opt/app/data"}
+	p.Binds = []bundle.PlanBind{{Path: "/opt/app/data", Bytes: 1024}}
+	p.Projects = []bundle.PlanProject{{Name: "site", Services: []string{"app"}, WorkingDir: "/opt/site"}}
+
+	tg := testTarget()
+	tg.NonRoot = true
+	tg.Writable = func(path string) error {
+		if strings.HasPrefix(path, "/opt") {
+			return os.ErrPermission
+		}
+		return nil
+	}
+	r := Evaluate(p, tg, &Decisions{}, Options{})
+	if i := find(r, "permission"); i == nil || i.Level != Stop || !strings.Contains(i.Hint, "root") {
+		t.Fatalf("没有写入权限时应在预检停下并提示用 root：%+v", r.Issues)
+	}
+	if i := find(r, "non_root"); i == nil || i.Level != Info {
+		t.Fatalf("非 root 恢复挂载目录时应提示无法保留属主：%+v", r.Issues)
+	}
+}
+
 func TestEvaluateHostIP(t *testing.T) {
 	p := testPlan()
 	p.Containers[0].Ports[0].HostIP = "10.9.9.9"

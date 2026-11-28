@@ -384,7 +384,10 @@ func mergeBinds(ctx context.Context, paths []*bindInfo, ownExcludes []string, sc
 		b.dir = st.IsDir()
 		b.id = fmt.Sprintf("b%03d", len(binds)+1)
 		screen.Note("统计目录大小 · " + ui.ShortPath(b.path))
-		b.bytes, _ = treeSize(ctx, []string{b.path}, ownExcludes, 0)
+		b.bytes, _, err = treeSize(ctx, []string{b.path}, ownExcludes, 0)
+		if err != nil {
+			return nil, permFailure(err)
+		}
 		binds = append(binds, b)
 	}
 	return binds, nil
@@ -416,11 +419,17 @@ func collectProject(ctx context.Context, tool *compose.Tool, u *unit, binds []*b
 		sizeExcludes := slices.Concat(p.excludes, ownExcludes)
 		if spec.IsSystemPath(dir) || host.IsUserHome(dir) {
 			if err := collectSharedProjectFiles(ctx, p, cp, dir, sizeExcludes, screen); err != nil {
+				var f *ui.Failure
+				if errors.As(err, &f) {
+					return nil, err
+				}
 				return nil, stop(err)
 			}
 		} else {
 			screen.Note("统计项目目录 · " + ui.ShortPath(u.workingDir))
-			p.dirBytes, p.skipped = treeSize(ctx, []string{u.workingDir}, sizeExcludes, bigFileLimit)
+			if p.dirBytes, p.skipped, err = treeSize(ctx, []string{u.workingDir}, sizeExcludes, bigFileLimit); err != nil {
+				return nil, permFailure(err)
+			}
 		}
 	}
 	if p.inBind {
@@ -445,7 +454,9 @@ func collectProject(ctx context.Context, tool *compose.Tool, u *unit, binds []*b
 		}
 		p.outside = append(p.outside, r)
 	}
-	p.outBytes, _ = treeSize(ctx, p.outside, nil, 0) // 和打包时一样是一份（见 hostRoots）
+	if p.outBytes, _, err = treeSize(ctx, p.outside, nil, 0); err != nil { // 和打包时一样是一份（见 hostRoots）
+		return nil, permFailure(err)
+	}
 	if len(unknown) > 0 {
 		screen.Warn("Compose 项目 %s 的配置里有带变量的路径（%s），没法确定是哪个文件，不会一起迁移；迁入后请确认新服务器上有这些文件",
 			u.project, ui.Names(unknown))
@@ -481,7 +492,10 @@ func collectSharedProjectFiles(ctx context.Context, p *projectInfo, cp compose.P
 		p.dirFiles = append(p.dirFiles, f)
 	}
 	screen.Note("统计项目文件 · " + ui.ShortPath(p.u.workingDir))
-	p.dirBytes, p.skipped = treeSize(ctx, p.dirFiles, excludes, bigFileLimit)
+	var err error
+	if p.dirBytes, p.skipped, err = treeSize(ctx, p.dirFiles, excludes, bigFileLimit); err != nil {
+		return permFailure(err)
+	}
 	extra := ""
 	if skippedSelf {
 		extra = "（build: . 不打包整个目录，已构建好的镜像会直接迁过去）"
@@ -664,26 +678,37 @@ func approveRoot(pol rootPolicy, path, project string) (real string, system bool
 	return real, false, nil
 }
 
+// permFailure 是停机前的统计阶段发现权限不足时的错误：不停止容器，直接提示用 root 重试。
+func permFailure(err error) error {
+	return &ui.Failure{Reason: "当前用户没有权限读取要迁移的文件（还没有停止任何容器）", Err: err, Hint: "请用 root（sudo）重新运行迁出"}
+}
+
 // treeSize 统计打包成一份的这几处（目录或文件）迁过去要占的磁盘，和打包时一样：root 本身是软链接时统计
 // 它指向的内容（见 walkRoot）；同一个文件的几个名字（硬链接）只算一次；有空洞的文件只算有数据的部分（见
 // host.DataSize），不然迁入前检查会以为磁盘不够。excludes 里的路径不统计（按原来的写法或者真实路径）；
-// bigLimit 大于 0 时，超过它的文件不统计并返回它们的路径。
-func treeSize(ctx context.Context, roots []string, excludes []string, bigLimit int64) (int64, []string) {
-	s := &sizer{ctx: ctx, excludes: excludes, bigLimit: bigLimit, seen: map[host.FileID]bool{}}
+// bigLimit 大于 0 时，超过它的文件不统计并返回它们的路径。遇到没有权限读取的目录或文件时立即返回错误，
+// 避免在停机打包阶段才失败。
+func treeSize(ctx context.Context, roots []string, excludes []string, bigLimit int64) (int64, []string, error) {
+	s := &sizer{ctx: ctx, excludes: excludes, bigLimit: bigLimit, checkRead: os.Geteuid() != 0, seen: map[host.FileID]bool{}}
 	for _, root := range roots {
 		_ = walkRoot(root, s.add)
+		if s.permErr != nil {
+			return 0, nil, s.permErr
+		}
 	}
-	return s.total, s.skipped
+	return s.total, s.skipped, nil
 }
 
 // sizer 是 treeSize 统计到哪里了。
 type sizer struct {
-	ctx      context.Context
-	excludes []string
-	bigLimit int64
-	seen     map[host.FileID]bool // 已经算过的有几个名字的文件
-	total    int64
-	skipped  []string
+	ctx       context.Context
+	excludes  []string
+	bigLimit  int64
+	checkRead bool
+	seen      map[host.FileID]bool // 已经算过的有几个名字的文件
+	total     int64
+	skipped   []string
+	permErr   error
 }
 
 func (s *sizer) add(p, real string, d fs.DirEntry, err error) error {
@@ -691,6 +716,10 @@ func (s *sizer) add(p, real string, d fs.DirEntry, err error) error {
 		return filepath.SkipAll // 按了 Ctrl+C：不用统计完，调用的地方接着会发现
 	}
 	if err != nil {
+		if errors.Is(err, fs.ErrPermission) {
+			s.permErr = fmt.Errorf("无法读取 %s：%w", p, err)
+			return filepath.SkipAll
+		}
 		return nil
 	}
 	for _, e := range s.excludes {
@@ -711,6 +740,17 @@ func (s *sizer) add(p, real string, d fs.DirEntry, err error) error {
 	if s.bigLimit > 0 && info.Size() > s.bigLimit {
 		s.skipped = append(s.skipped, p)
 		return nil
+	}
+	if s.checkRead {
+		f, err := os.Open(real)
+		if err != nil {
+			if errors.Is(err, fs.ErrPermission) {
+				s.permErr = fmt.Errorf("无法读取 %s：%w", p, err)
+				return filepath.SkipAll
+			}
+			return nil
+		}
+		f.Close()
 	}
 	if id, ok := host.HardLinked(info); ok {
 		if s.seen[id] {

@@ -24,6 +24,7 @@ type Target struct {
 	HasCompose    bool
 	Compose       string // 新服务器上 Compose 的版本
 	Local         bool
+	NonRoot       bool
 	Containers    map[string]TargetContainer
 	Volumes       map[string]*docker.Volume
 	Networks      map[string]TargetNetwork
@@ -36,6 +37,7 @@ type Target struct {
 	Link          func(path string) string            // path 本身是软链接时是它指向的地方，否则为空
 	MountsUnder   func(path string) ([]string, error) // 挂在 path 里面的挂载点（见 host.MountsUnder）
 	Disk          func(path string) (host.Disk, error)
+	Writable      func(path string) error // 检查当前进程能否写入 path（或最近的已存在父目录）
 	VolumeBytes   func(name string) int64 // 已有的数据卷占了多少空间，不知道时为 -1
 	Pullable      func(ref string) bool
 }
@@ -107,7 +109,7 @@ func Collect(ctx context.Context, dc *docker.Client, compose string) (*Target, e
 	}
 	t := &Target{
 		Arch: info.Architecture, DockerVersion: info.ServerVersion, DockerRoot: info.DockerRootDir,
-		MemTotal: info.MemTotal, HasCompose: compose != "", Compose: compose, Local: dc.Local(),
+		MemTotal: info.MemTotal, HasCompose: compose != "", Compose: compose, Local: dc.Local(), NonRoot: os.Geteuid() != 0,
 		Runtimes: map[string]bool{}, VolumePlugins: map[string]bool{},
 		Containers: map[string]TargetContainer{},
 		Volumes:    map[string]*docker.Volume{}, Networks: map[string]TargetNetwork{},
@@ -116,6 +118,7 @@ func Collect(ctx context.Context, dc *docker.Client, compose string) (*Target, e
 		Link:        func(p string) string { dest, _ := os.Readlink(p); return dest },
 		MountsUnder: host.MountsUnder,
 		Disk:        host.DiskOf,
+		Writable:    host.CheckWritable,
 		VolumeBytes: volumeBytes(ctx, dc),
 	}
 	if t.DockerRoot == "" {
