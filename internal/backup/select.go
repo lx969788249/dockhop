@@ -55,20 +55,36 @@ func (u *unit) label() string {
 	return u.project
 }
 
-// tags 是菜单里写在名字后面 [ ] 里的补充说明：没在运行的写状态，项目写容器数。
+// tags 是菜单里写在名字后面 [ ] 里的补充说明：没在运行或异常的写状态，项目写容器数和异常状态。
 func (u *unit) tags() []string {
 	if u.project != "" {
+		var tags []string
 		if len(u.items) > 1 {
-			return []string{fmt.Sprintf("%d 个容器", len(u.items))}
+			tags = append(tags, fmt.Sprintf("%d 个容器", len(u.items)))
 		}
-		return nil
+		var restarting, unhealthy bool
+		for _, it := range u.items {
+			restarting = restarting || it.c.State.Status == "restarting"
+			unhealthy = unhealthy || (it.c.State.Health != nil && it.c.State.Health.Status == "unhealthy")
+		}
+		if restarting {
+			tags = append(tags, "有容器正在重启")
+		}
+		if unhealthy {
+			tags = append(tags, "有容器不健康")
+		}
+		return tags
 	}
 	var tags []string
 	switch c := u.items[0].c; {
 	case c.State.Paused:
 		tags = append(tags, "暂停")
+	case c.State.Status == "restarting":
+		tags = append(tags, "正在重启")
 	case !c.State.Running:
 		tags = append(tags, "已停止")
+	case c.State.Health != nil && c.State.Health.Status == "unhealthy":
+		tags = append(tags, "不健康")
 	}
 	if u.panel {
 		tags = append(tags, "面板自身，回车时不包含")

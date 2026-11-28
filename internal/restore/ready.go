@@ -41,13 +41,17 @@ func (r *run) waitReady(ctx context.Context, it *citem) error {
 		since = time.Now()
 	}
 	hc := c.Config.Healthcheck
-	hasCheck := hc != nil && len(hc.Test) > 0 && hc.Test[0] != "NONE"
+	ignoreHealth := sourceUnhealthy(it)
+	hasCheck := hc != nil && len(hc.Test) > 0 && hc.Test[0] != "NONE" && !ignoreHealth
 	wait := cmp.Or(r.Test.HealthWait, minHealthWait)
 	limit, grace, what := wait, cmp.Or(r.Test.StartupGrace, startupGrace), "确认运行"
 	if hasCheck {
 		limit, what = healthTimeout(wait, hc.StartPeriod, hc.Interval, hc.Timeout, hc.Retries), "健康检查"
 	}
 	limit += it.extra
+	if ignoreHealth && hc != nil && len(hc.Test) > 0 && hc.Test[0] != "NONE" {
+		r.Screen.Warn("容器 %s 在旧服务器上本来就不健康（unhealthy），只确认它在新服务器上稳定运行，不等健康检查通过", name)
+	}
 	if hasCheck {
 		r.Log.Printf("等容器 %s 就绪：健康检查%s，最多等 %s", name, checkRule(hc.StartPeriod, hc.Interval, hc.Timeout, hc.Retries), ui.Elapsed(limit))
 	} else {
@@ -57,7 +61,7 @@ func (r *run) waitReady(ctx context.Context, it *citem) error {
 	for {
 		w.see(c)
 		elapsed := time.Since(since)
-		switch p := phaseOf(c); {
+		switch p := phaseFor(c, ignoreHealth); {
 		case p == phaseStopped:
 			how := "启动后退出了"
 			if elapsed < 10*time.Second {
@@ -249,12 +253,13 @@ func (r *migrate) confirmReady(ctx context.Context) error {
 				return ctx.Err()
 			}
 			var fail error
+			p := phaseFor(c, sourceUnhealthy(it))
 			switch {
 			case err != nil:
 				fail = r.notReady(ctx, it, fmt.Sprintf("容器 %s 就绪之后读不到了：%v", it.m.Name, err), "")
-			case phaseOf(c) == phaseStopped:
+			case p == phaseStopped:
 				fail = r.notReady(ctx, it, "容器 "+it.m.Name+" 就绪之后又停了（"+exitInfo(c)+"）", exitedHint(c))
-			case phaseOf(c) == phaseWaiting:
+			case p == phaseWaiting:
 				// 在重启、不健康：和等它就绪时一样接着等，从现在重新算时间。可能只是重启了一下。
 				it.startedAt = time.Time{}
 				if fail = r.waitReady(ctx, it); fail != nil && ctx.Err() != nil {
@@ -296,11 +301,17 @@ const (
 	phaseWaiting
 )
 
-func phaseOf(c *docker.Container) phase {
+func sourceUnhealthy(it *citem) bool {
+	return it.c != nil && it.c.State.Health != nil && it.c.State.Health.Status == "unhealthy"
+}
+
+func phaseOf(c *docker.Container) phase { return phaseFor(c, false) }
+
+func phaseFor(c *docker.Container, ignoreHealth bool) phase {
 	switch s := c.State.Status; {
 	case s == "exited" || s == "dead":
 		return phaseStopped
-	case s == "paused", s == "running" && (c.State.Health == nil || c.State.Health.Status != "unhealthy"):
+	case s == "paused", s == "running" && (ignoreHealth || c.State.Health == nil || c.State.Health.Status != "unhealthy"):
 		return phaseUp
 	}
 	return phaseWaiting

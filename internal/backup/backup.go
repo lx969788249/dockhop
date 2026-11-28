@@ -185,6 +185,14 @@ func (r *run) steps(ctx context.Context) error {
 		return err
 	}
 	for _, it := range col.sel.items {
+		switch {
+		case it.c.State.Status == "restarting":
+			s.Warn("容器 %s 在这台服务器上正在反复重启，迁到新服务器后很可能仍无法正常启动", it.name())
+		case it.c.State.Health != nil && it.c.State.Health.Status == "unhealthy":
+			s.Warn("容器 %s 在这台服务器上当前状态是不健康（unhealthy），迁入时只确认它稳定运行、不等健康检查通过", it.name())
+		}
+	}
+	for _, it := range col.sel.items {
 		if size := col.layerBytes[it]; size > largeLayer {
 			s.Warn("容器 %s 里没挂载出来的改动有 %s，会在停机期间一起打包，停机时间会因此变长；"+
 				"如果是日志、缓存、崩溃转储这类没用的文件，可以先删掉再迁出",

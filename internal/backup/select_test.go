@@ -3,6 +3,7 @@ package backup
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -174,5 +175,23 @@ func TestBuildInventoryMergesComposeFilesAndEnvFiles(t *testing.T) {
 	def := byProj["def"]
 	if def == nil || len(def.envFiles) != 0 {
 		t.Errorf("只有默认 .env 时不需要额外记 envFiles：%+v", def)
+	}
+}
+
+// 源服务器上本来就处于“不健康”或“正在重启”的容器，菜单里要标出来提醒用户。
+func TestUnitTagsShowUnhealthyAndRestarting(t *testing.T) {
+	var unhealthy, restarting docker.Container
+	_ = json.Unmarshal([]byte(`{"Name":"/api","State":{"Status":"running","Running":true,"Health":{"Status":"unhealthy"}}}`), &unhealthy)
+	_ = json.Unmarshal([]byte(`{"Name":"/worker","State":{"Status":"restarting","Running":true}}`), &restarting)
+
+	if got := strings.Join((&unit{items: []*item{{c: &unhealthy}}}).tags(), ","); got != "不健康" {
+		t.Errorf("不健康的独立容器标签：%q", got)
+	}
+	if got := strings.Join((&unit{items: []*item{{c: &restarting}}}).tags(), ","); got != "正在重启" {
+		t.Errorf("正在重启的独立容器标签：%q", got)
+	}
+	proj := &unit{project: "app", items: []*item{{c: &unhealthy}, {c: &restarting}}}
+	if got := strings.Join(proj.tags(), ","); !strings.Contains(got, "有容器正在重启") || !strings.Contains(got, "有容器不健康") {
+		t.Errorf("Compose 项目标签应标出异常状态：%q", got)
 	}
 }

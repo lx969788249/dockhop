@@ -129,6 +129,31 @@ func TestWaitReadyStableRunning(t *testing.T) {
 	}
 }
 
+// 容器在旧服务器上本来就是 unhealthy（例如镜像自带失效的 HEALTHCHECK），新服务器上只要稳定运行
+// 就算就绪并提醒用户，不再苦等健康检查通过把整次迁入拖失败；但如果容器退出了照旧算失败。
+func TestWaitReadySourceAlreadyUnhealthy(t *testing.T) {
+	started := time.Now().Add(-10 * time.Second).UTC().Format(time.RFC3339Nano)
+	unhealthyNew := `{"Id":"new-app","Name":"/app","State":{"Status":"running","Running":true,"StartedAt":"` + started + `","Health":{"Status":"unhealthy","FailingStreak":5}},` +
+		`"Config":{"Healthcheck":{"Test":["CMD","false"],"Interval":1000000000,"Timeout":1000000000,"Retries":1}}}`
+	_, out, r := fakeContainer(t, "", unhealthyNew, unhealthyNew)
+	r.Test.HealthWait = time.Second
+	var src docker.Container
+	_ = json.Unmarshal([]byte(`{"Name":"/app","State":{"Status":"running","Running":true,"Health":{"Status":"unhealthy"}}}`), &src)
+	it := &citem{m: bundle.Container{Name: "app"}, c: &src, newID: "new-app"}
+	if err := r.waitReady(context.Background(), it); err != nil {
+		t.Fatalf("旧服务器本来就不健康、新服务器稳定运行时应放行：%v", err)
+	}
+	if !strings.Contains(out.String(), "在旧服务器上本来就不健康") {
+		t.Errorf("应提醒用户该容器在旧服务器上本来就不健康：\n%s", out.String())
+	}
+	// 提交前复查（confirmReady）也不能把旧服务器本来就不健康、仍在运行的容器当成失败。
+	g := &group{id: "g", items: []*citem{it}}
+	r.sc.groups = []*group{g}
+	if err := r.confirmReady(context.Background()); err != nil || g.reason != "" {
+		t.Fatalf("confirmReady 不应把本来就不健康且仍在运行的容器判失败：%v %q", err, g.reason)
+	}
+}
+
 // 没有健康检查的容器稳定运行几秒就算就绪，之后还可能停掉。决定提交之前把就绪了的容器再查一遍：
 // 停了、在重启、不健康了的，它所在的组按没能启动处理；还在运行的不受影响。
 func TestConfirmReady(t *testing.T) {
