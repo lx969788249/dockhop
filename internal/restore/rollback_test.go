@@ -1299,6 +1299,48 @@ func TestEveryOpHandled(t *testing.T) {
 			t.Error(p)
 		}
 	}
+	// 所有记录都必须在 splitPartial 里有明确归属，不丢不乱。
+	var tagged []Entry
+	for _, e := range entries {
+		e.Group = "1"
+		tagged = append(tagged, e)
+	}
+	undoEntries, kept := splitPartial(tagged, []string{"1"})
+	for _, e := range tagged {
+		switch opRules[e.Op].partial {
+		case byGroup:
+			if !slices.ContainsFunc(kept, func(x Entry) bool { return x.Op == e.Op }) {
+				t.Errorf("byGroup 记录 %s 在保留组时应进入 kept", e.Op)
+			}
+		case alwaysUndo:
+			if !slices.ContainsFunc(undoEntries, func(x Entry) bool { return x.Op == e.Op }) {
+				t.Errorf("alwaysUndo 记录 %s 应进入 undo", e.Op)
+			}
+		case noSide:
+			if slices.ContainsFunc(kept, func(x Entry) bool { return x.Op == e.Op }) ||
+				slices.ContainsFunc(undoEntries, func(x Entry) bool { return x.Op == e.Op }) {
+				t.Errorf("noSide 记录 %s 不应进入任何一边", e.Op)
+			}
+		}
+	}
+}
+
+// 事务日志读回时同样必须重跑字段与路径校验：缺必填字段、相对路径或指向根目录 / 的危险记录
+// 必须按 ErrJournalDamaged 拒绝，绝不能放进自动回滚。
+func TestReadJournalRejectsInvalidAndRootPath(t *testing.T) {
+	cases := []string{
+		`{"op":"stage","path":"/"}` + "\n",
+		`{"op":"bind","path":"relative/dir","backup":"relative/.old"}` + "\n",
+		`{"op":"rename","name":"web"}` + "\n", // 缺少 ID 和 Backup
+		`{"op":"file","path":"/"}` + "\n",
+	}
+	for _, line := range cases {
+		dir := t.TempDir()
+		os.WriteFile(journalPath(dir), []byte(`{"op":"start","pid":1}`+"\n"+line), 0o600)
+		if _, err := readJournal(dir); !errors.Is(err, ErrJournalDamaged) {
+			t.Errorf("危险或非法日志行 %q 应返回 ErrJournalDamaged，实际：%v", strings.TrimSpace(line), err)
+		}
+	}
 }
 
 // 回滚只删这次迁入建的容器，按建好时记下的 ID 删。按名字删会删错：建的时候名字已经被别的容器占着
@@ -1402,5 +1444,160 @@ func TestCreateContainerRecordsID(t *testing.T) {
 				t.Errorf("日志：%q", got)
 			}
 		})
+	}
+}
+
+// 目标机原本没有同名 Docker 卷，但 local 绑定卷（o=bind, device=/dir）指向的目录已经存在文件：
+// 恢复数据卷前必须先建卷、备份原目录并清空替换，回滚时先还原备份再删除新建的卷，且重复回滚幂等。
+func TestRestoreAndRollbackLocalBindVolumeExistingDir(t *testing.T) {
+	dir := t.TempDir()
+	backing := filepath.Join(dir, "existing-data")
+	os.MkdirAll(backing, 0o755)
+	os.WriteFile(filepath.Join(backing, "target-only.txt"), []byte("TARGET-ONLY"), 0o644)
+
+	var mu sync.Mutex
+	volExists := false
+	cleared, restoredTar, removedVol := 0, 0, 0
+	// 生成一份包含原目录内容的合法 tar 作为 saveVolume 读出的备份。
+	makeTar := func(file, body string) []byte {
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		tw.WriteHeader(&tar.Header{Name: "dockhop-data/", Typeflag: tar.TypeDir, Mode: 0o755})
+		tw.WriteHeader(&tar.Header{Name: "dockhop-data/" + file, Typeflag: tar.TypeReg, Size: int64(len(body)), Mode: 0o644})
+		tw.Write([]byte(body))
+		tw.Close()
+		return buf.Bytes()
+	}
+	origTar := makeTar("target-only.txt", "TARGET-ONLY")
+	srcTar := makeTar("source.txt", "SOURCE-SNAPSHOT")
+
+	fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		p := req.URL.Path
+		switch {
+		case req.Method == http.MethodGet && p == "/volumes/bindvol":
+			if !volExists {
+				http.Error(w, `{"message":"no such volume"}`, 404)
+			} else {
+				io.WriteString(w, `{"Name":"bindvol","Driver":"local"}`)
+			}
+		case req.Method == http.MethodPost && p == "/volumes/create":
+			volExists = true
+			io.WriteString(w, `{"Name":"bindvol","Driver":"local"}`)
+		case req.Method == http.MethodDelete && p == "/volumes/bindvol":
+			volExists = false
+			removedVol++
+			w.WriteHeader(204)
+		case req.Method == http.MethodPost && p == "/containers/create":
+			io.WriteString(w, `{"Id":"helper"}`)
+		case req.Method == http.MethodGet && p == "/containers/helper/archive":
+			w.Write(origTar)
+		case req.Method == http.MethodPut && p == "/containers/helper/archive":
+			b, _ := io.ReadAll(req.Body)
+			if bytes.Contains(b, []byte("TARGET-ONLY")) {
+				restoredTar++
+			}
+			w.WriteHeader(200)
+		case req.Method == http.MethodPost && p == "/containers/helper/start":
+			cleared++
+			w.WriteHeader(204)
+		case req.Method == http.MethodPost && p == "/containers/helper/wait":
+			io.WriteString(w, `{"StatusCode":0}`)
+		case req.Method == http.MethodDelete && p == "/containers/helper":
+			w.WriteHeader(204)
+		default:
+			return false
+		}
+		return true
+	})
+
+	dc := fake.Client()
+	home := t.TempDir()
+	dataDir := filepath.Join(home, "data")
+	os.MkdirAll(filepath.Join(dataDir, "volumes", "bindvol"), 0o700)
+	metaJSON := fmt.Sprintf(`{"Name":"bindvol","Driver":"local","Options":{"type":"none","o":"bind","device":%q}}`, backing)
+	os.WriteFile(filepath.Join(dataDir, "volumes", "bindvol.json"), []byte(metaJSON), 0o600)
+	os.WriteFile(filepath.Join(dataDir, "volumes", "bindvol", "part-000001"), srcTar, 0o600)
+
+	mg := testMigrate(t, Deps{Docker: dc, Home: home}, Options{})
+	mg.j = testJournal(t)
+	mg.vio = &volumeIO{dc: dc, image: "alpine", helperBin: "/unused"}
+	mg.undo.vio = mg.vio
+	mg.pkg.dataDir = dataDir
+	mg.pkg.m = &bundle.Manifest{Volumes: []bundle.Volume{{Name: "bindvol", Driver: "local", Parts: 1, Bytes: int64(len(srcTar))}}}
+	mg.sc.items = []*citem{{m: bundle.Container{Name: "app"}}}
+	mg.chk.plan = &bundle.Plan{
+		Containers: []bundle.PlanContainer{{Name: "app", Volumes: []string{"bindvol"}}},
+		Volumes:    []bundle.PlanVolume{{Name: "bindvol", Driver: "local", Opts: map[string]string{"type": "none", "o": "bind", "device": backing}}},
+	}
+
+	if err := mg.restoreData(context.Background()); err != nil {
+		t.Fatalf("restoreData 失败：%v", err)
+	}
+	if cleared != 1 {
+		t.Fatalf("已有底层目录的新建绑定卷写入前必须先清空，cleared=%d", cleared)
+	}
+	entries, err := readJournal(mg.j.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 连续回滚两次：第一次放回原目录备份并删卷，第二次幂等跳过。
+	for i := 1; i <= 2; i++ {
+		if problems := mg.undo.rollback(context.Background(), entries); len(problems) > 0 {
+			t.Fatalf("第 %d 次回滚不应报错：%v", i, problems)
+		}
+	}
+	if restoredTar != 1 || removedVol != 1 || volExists {
+		t.Fatalf("应还原一次备份并删除新建卷：restoredTar=%d removedVol=%d volExists=%v", restoredTar, removedVol, volExists)
+	}
+}
+
+// 崩溃后管理员用原名启动了应急容器（ID 从未出现在本次事务的 opCreated 里）：
+// 回滚（含 opRename 与已记录 opCreated 的 opComposeUp/opComposeOld）绝不能删掉应急容器，必须保留它并报告问题。
+func TestRollbackPreservesEmergencyContainer(t *testing.T) {
+	var deleted []string
+	fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+		p := req.URL.Path
+		switch {
+		case req.Method == http.MethodGet && p == "/containers/web.dockhop-backup-1/json":
+			io.WriteString(w, `{"Id":"old-web","Name":"/web.dockhop-backup-1","State":{"Running":false}}`)
+		case req.Method == http.MethodGet && p == "/containers/web/json":
+			io.WriteString(w, `{"Id":"emergency-web","Name":"/web","Image":"sha256:hotfix","State":{"Running":true}}`)
+		case req.Method == http.MethodGet && p == "/containers/old-app/json":
+			http.Error(w, `{"message":"no such container"}`, 404)
+		case req.Method == http.MethodGet && p == "/containers/stack-app-1/json":
+			io.WriteString(w, `{"Id":"emergency-app","Name":"/stack-app-1","Image":"sha256:hotfix","State":{"Running":false}}`)
+		case req.Method == http.MethodGet && p == "/containers/migrated-app/json":
+			http.Error(w, `{"message":"no such container"}`, 404)
+		case req.Method == http.MethodDelete:
+			deleted = append(deleted, p)
+			w.WriteHeader(204)
+		case p == "/networks":
+			io.WriteString(w, `[]`)
+		default:
+			return false
+		}
+		return true
+	})
+	dc := fake.Client()
+	var out bytes.Buffer
+	u := testUndo(t, dc, ui.New(&out, false, nil))
+	entries := []Entry{
+		{Op: opRename, Name: "web", ID: "old-web", Backup: "web.dockhop-backup-1"},
+		{Op: opComposeOld, Name: "stack", Old: []OldContainer{{ID: "old-app", Name: "stack-app-1", State: "running",
+			Raw: json.RawMessage(`{"Id":"old-app","Name":"/stack-app-1","Image":"sha256:orig","Config":{"Image":"alpine"},"HostConfig":{}}`)}}},
+		{Op: opComposeUp, Name: "stack"},
+		{Op: opCreated, Name: "stack-app-1", ID: "migrated-app", Names: []string{"stack"}},
+	}
+	problems := u.rollback(context.Background(), entries)
+	for _, d := range deleted {
+		if strings.Contains(d, "emergency") {
+			t.Fatalf("回滚误删了应急容器：%v", deleted)
+		}
+	}
+	joined := strings.Join(problems, "；")
+	if !strings.Contains(joined, "旧容器 web") || !strings.Contains(joined, "原来的容器 stack-app-1") {
+		t.Fatalf("遇到应急占位容器应报告问题并保留备份：%v", problems)
 	}
 }

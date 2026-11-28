@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"errors"
@@ -14,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lx969788249/dockhop/internal/bundle"
+	"github.com/lx969788249/dockhop/internal/crypto"
 	"github.com/lx969788249/dockhop/internal/docker"
 	"github.com/lx969788249/dockhop/internal/docker/dockertest"
 	"github.com/lx969788249/dockhop/internal/transfer"
@@ -203,5 +206,95 @@ func TestFailPoint(t *testing.T) {
 
 	if StepPoint(0) != "" || StepPoint(5) != "out:images" {
 		t.Errorf("StepPoint 异常：0=%q 5=%q", StepPoint(0), StepPoint(5))
+	}
+}
+
+// 导出镜像期间若标签改指向另一个镜像（或导出的 tar 内 manifest.json 与清单记录的 ImageID 不一致），
+// 必须拒绝生成迁移包，不能把错误版本冒充原版本发出去。
+func TestExportImagesRejectsRetag(t *testing.T) {
+	const idA = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const idB = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	makeSaveTar := func(cfgID string) []byte {
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		manifest := fmt.Sprintf(`[{"Config":"%s.json","RepoTags":["app:stable"],"Layers":[]}]`, strings.TrimPrefix(cfgID, "sha256:"))
+		tw.WriteHeader(&tar.Header{Name: "manifest.json", Typeflag: tar.TypeReg, Size: int64(len(manifest)), Mode: 0o644})
+		tw.Write([]byte(manifest))
+		tw.Close()
+		return buf.Bytes()
+	}
+
+	for _, tc := range []struct {
+		name      string
+		inspectID string
+		tarID     string
+		wantErr   bool
+	}{
+		{"正常一致", idA, idA, false},
+		{"导出前标签已漂移", idB, idB, true},
+		{"导出归档实际内容与清单不符", idA, idB, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+				switch req.URL.Path {
+				case "/images/app:stable/json", "/images/" + idA + "/json":
+					fmt.Fprintf(w, `{"Id":%q}`, tc.inspectID)
+				case "/images/get":
+					w.Write(makeSaveTar(tc.tarID))
+				default:
+					return false
+				}
+				return true
+			})
+			link, _ := crypto.NewLink("1.2.3.4", 8080)
+			r := testRun(t, Deps{Docker: fake.Client()}, Options{})
+			r.workdir = t.TempDir()
+			_, _, err := r.exportImages(context.Background(), link, map[string]string{"app:stable": idA}, 100)
+			if tc.wantErr && err == nil {
+				t.Fatal("镜像版本不一致时必须失败")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("一致的镜像不应失败：%v", err)
+			}
+		})
+	}
+}
+
+// 打包数据卷时若归档流在成员边界提前截断或返回 ErrUnexpectedEOF，packVolumeStream 必须当场报错。
+func TestPackVolumeStreamRejectsTruncatedTar(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	tw.WriteHeader(&tar.Header{Name: "dockhop-data/", Typeflag: tar.TypeDir, Mode: 0o755})
+	tw.WriteHeader(&tar.Header{Name: "dockhop-data/a.txt", Typeflag: tar.TypeReg, Size: 5, Mode: 0o644})
+	tw.Write([]byte("hello"))
+	tw.WriteHeader(&tar.Header{Name: "dockhop-data/b.txt", Typeflag: tar.TypeReg, Size: 5, Mode: 0o644})
+	tw.Write([]byte("world"))
+	tw.Close()
+	full := buf.Bytes()
+
+	for _, tc := range []struct {
+		name    string
+		stream  io.Reader
+		wantErr bool
+	}{
+		{"完整归档", bytes.NewReader(full), false},
+		{"成员边界截断（干净 EOF）", bytes.NewReader(full[:1536]), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			link, _ := crypto.NewLink("1.2.3.4", 8080)
+			var out bytes.Buffer
+			bw, err := bundle.NewWriter(&out, link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := testRun(t, Deps{}, Options{})
+			_, _, err = r.packVolumeStream(bw, &volumeInfo{name: "data"}, tc.stream)
+			if tc.wantErr && err == nil {
+				t.Fatal("残缺卷归档必须报错")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("完整卷归档不应报错：%v", err)
+			}
+		})
 	}
 }

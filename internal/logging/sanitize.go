@@ -14,6 +14,7 @@ const (
 	MaxUploadBytes  = 64 * 1024
 	uploadHeadBytes = 12 * 1024
 	omitNotice      = "\n...（日志过长，中间已省略）...\n"
+	localOmitNotice = "[已省略本地日志片段（容器或健康检查输出，仅保留在本地日志）]"
 )
 
 // UploadPrivacy 是上传脱敏日志前额外隐藏的本机和连接信息。
@@ -62,11 +63,13 @@ var genericWords = map[string]bool{
 	"root": true, "127.0.0.1": true, "0.0.0.0": true, "::1": true,
 }
 
-// SanitizeForUpload 在把错误日志上传给开发者之前，彻底隐藏服务器隐私信息并控制大小。
-// 在 Redactor 隐藏密码、密钥的基础上，额外隐藏迁移链接、公私网 IP、本机主机名、邮箱、
-// 家目录用户名、私钥块和常见令牌；保留版本号、时间戳、127.0.0.1 / 0.0.0.0 / :: / ::1 和报错过程。
+// SanitizeForUpload 在把错误日志上传给开发者之前，彻底剥离仅限本地的容器/健康检查自由文本、
+// 隐藏服务器隐私信息并控制大小。在 Redactor 隐藏密码、密钥的基础上，额外隐藏迁移链接、
+// 公私网 IP、本机主机名、邮箱、家目录用户名、私钥块和常见令牌；保留版本号、时间戳、
+// 127.0.0.1 / 0.0.0.0 / :: / ::1 和报错过程。
 func SanitizeForUpload(raw string, r *Redactor, p UploadPrivacy) string {
-	s := r.Redact(raw)
+	s := stripLocalBlocks(raw)
+	s = r.Redact(s)
 	for _, pat := range uploadPatterns {
 		s = pat.re.ReplaceAllString(s, pat.repl)
 	}
@@ -74,6 +77,31 @@ func SanitizeForUpload(raw string, r *Redactor, p UploadPrivacy) string {
 	s = maskIPv6(s)
 	s = maskIPv4(s)
 	return clipUpload(s, MaxUploadBytes)
+}
+
+// stripLocalBlocks 移除所有由 LocalBlock/LocalPrintf 写入的本地专用片段。
+// 若遇到未闭合的开始标记（例如写日志中途被强杀），从该标记起直到文件末尾一并移除，绝不放行。
+func stripLocalBlocks(s string) string {
+	if !strings.Contains(s, localBegin) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for {
+		start := strings.Index(s, localBegin)
+		if start < 0 {
+			b.WriteString(s)
+			return b.String()
+		}
+		b.WriteString(s[:start])
+		b.WriteString(localOmitNotice)
+		rest := s[start+len(localBegin):]
+		end := strings.Index(rest, localEnd)
+		if end < 0 {
+			return b.String()
+		}
+		s = rest[end+len(localEnd):]
+	}
 }
 
 type literalMask struct {

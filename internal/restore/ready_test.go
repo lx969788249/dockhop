@@ -51,13 +51,22 @@ func TestWaitReadyFollowsHealthcheck(t *testing.T) {
 	text := logText(t, r)
 	for _, w := range []string{
 		"健康检查（启动后 30 秒内不算，之后每 30 秒查一次（每次最多 5 秒），连续 5 次没通过算不健康），最多等 3 分 55 秒",
-		"容器 app 健康检查没通过（退出码 7）：curl: (7) Failed to connect to localhost port 8090",
-		"容器 app 健康检查没通过（退出码 22）：curl: (22) The requested URL returned error: 503",
+		"容器 app 健康检查没通过（退出码 7）",
+		"容器 app 健康检查输出（退出码 7）：curl: (7) Failed to connect to localhost port 8090",
+		"容器 app 健康检查没通过（退出码 22）",
+		"容器 app 健康检查输出（退出码 22）：curl: (22) The requested URL returned error: 503",
 		"容器 app：不健康", "容器 app 健康检查通过", "容器 app 就绪：健康检查通过",
 	} {
 		if !strings.Contains(text, w) {
-			t.Errorf("日志里缺少「%s」：\n%s", w, text)
+			t.Errorf("本地日志里缺少「%s」：\n%s", w, text)
 		}
+	}
+	uploaded := logging.SanitizeForUpload(text, r.Redactor, logging.UploadPrivacy{})
+	if !strings.Contains(uploaded, "容器 app 健康检查没通过（退出码 7）") {
+		t.Errorf("上传脱敏日志应保留退出码事件：\n%s", uploaded)
+	}
+	if strings.Contains(uploaded, "Failed to connect") || strings.Contains(uploaded, "returned error: 503") {
+		t.Errorf("上传脱敏日志绝不能包含健康检查自由输出：\n%s", uploaded)
 	}
 	if strings.Count(text, "Failed to connect") != 1 {
 		t.Errorf("同一次健康检查只记一次：\n%s", text)
@@ -213,9 +222,12 @@ func TestPhaseOf(t *testing.T) {
 		if err := json.Unmarshal([]byte(`{"State":`+c.state+`}`), &ct); err != nil {
 			t.Fatal(err)
 		}
-		if got := phaseOf(&ct); got != c.want {
+		if got := phaseFor(&ct, false); got != c.want {
 			t.Errorf("%s：%d，应为 %d", c.state, got, c.want)
 		}
+	}
+	if got := phaseFor(nil, false); got != phaseStopped {
+		t.Errorf("nil 容器应判为 phaseStopped，实际 %d", got)
 	}
 }
 
@@ -388,5 +400,67 @@ func TestStartupFailureHidesEnvSecrets(t *testing.T) {
 	logText, _ := os.ReadFile(log.Path())
 	if strings.Contains(readyErr.Error(), "only-for-test") || strings.Contains(string(logText), "only-for-test") {
 		t.Fatalf("连接串没有隐藏：报错 %q\n日志 %s", readyErr, logText)
+	}
+}
+
+// 提交前复查（confirmReady）读不到容器时（404 被删除，或连续 3 次 500 报错），
+// 绝不能解引用 nil panic 绕过回滚，必须平稳记录该组失败。
+func TestConfirmReadyInspectErrorsDoNotPanic(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{"容器已删除404", http.StatusNotFound},
+		{"Docker连续报错500", http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+				if strings.HasSuffix(req.URL.Path, "/containers/new-app/json") {
+					http.Error(w, `{"message":"boom"}`, tc.status)
+					return true
+				}
+				return false
+			})
+			_, _, r := fakeContainer(t, "", "{}")
+			r.Docker = fake.Client()
+			src := &docker.Container{}
+			src.State.Running = true
+			g := &group{id: "g", items: []*citem{{m: bundle.Container{Name: "app"}, c: src, newID: "new-app", ready: true}}}
+			r.sc.groups = []*group{g}
+			if err := r.confirmReady(context.Background()); err != nil {
+				t.Fatalf("不应返回顶层中止错误：%v", err)
+			}
+			if !strings.Contains(g.reason, "就绪之后读不到了") {
+				t.Fatalf("应把该组记为读不到容器失败，实际：%q", g.reason)
+			}
+		})
+	}
+}
+
+// 容器启动失败时打印的普通业务文本（不含任何密码或 IP），在本地终端和本地日志中可见，
+// 经 StepFailed 记录后，SanitizeForUpload 必须彻底剥离这些容器业务文本。
+func TestStartupFailureBusinessTextStrippedFromUpload(t *testing.T) {
+	const biz = "order=SO-20261128-88731 customer=张伟 纸飞机订单备注"
+	_, out, r := fakeContainer(t, "FATAL "+biz,
+		`{"Id":"new-app","Name":"/app","RestartCount":0,"State":{"Status":"exited","ExitCode":1}}`)
+	r.Screen.SetLogger(r.Log)
+	err := r.waitReady(context.Background(), &citem{m: bundle.Container{Name: "app"}, newID: "new-app", startedAt: time.Now()})
+	if err == nil {
+		t.Fatal("容器退出应失败")
+	}
+	r.Screen.StepFailed(err)
+	if !strings.Contains(out.String(), biz) {
+		t.Fatalf("本地终端应保留最后一行容器输出方便用户排查：\n%s", out.String())
+	}
+	raw := logText(t, r)
+	if !strings.Contains(raw, biz) {
+		t.Fatalf("本地日志应完整保留容器输出：\n%s", raw)
+	}
+	uploaded := logging.SanitizeForUpload(raw, r.Redactor, logging.UploadPrivacy{})
+	if strings.Contains(uploaded, "SO-20261128-88731") || strings.Contains(uploaded, "张伟") || strings.Contains(uploaded, "纸飞机订单备注") {
+		t.Fatalf("上传脱敏日志绝不能包含容器业务文本：\n%s", uploaded)
+	}
+	if !strings.Contains(uploaded, "容器 app 启动后马上退出了（退出码 1）") {
+		t.Fatalf("上传脱敏日志应保留脱敏后的故障原因：\n%s", uploaded)
 	}
 }

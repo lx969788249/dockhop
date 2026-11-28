@@ -14,9 +14,10 @@ import (
 	"time"
 )
 
-// Tool 是一个可用的 Compose 命令。
+// Tool 是一个可用的 Compose 命令。host 固定它连接的 Docker 引擎地址，避免被外部 Docker CLI context 带偏。
 type Tool struct {
 	cmd     []string // 例如 ["docker", "compose"] 或 ["docker-compose"]
+	host    string
 	Version string
 }
 
@@ -24,16 +25,17 @@ type Tool struct {
 var ErrNotFound = errors.New("没有找到 docker compose")
 
 // Detect 找出服务器上的 Compose：优先用 docker compose 插件，其次是独立的 docker-compose。
-func Detect(ctx context.Context) (*Tool, error) {
+// host 是 Go Docker 客户端实际连接的引擎地址；非空时会通过 DOCKER_HOST 固定到同一引擎并清除 DOCKER_CONTEXT。
+func Detect(ctx context.Context, host string) (*Tool, error) {
 	for _, cmd := range [][]string{{"docker", "compose"}, {"docker-compose"}} {
 		if _, err := exec.LookPath(cmd[0]); err != nil {
 			continue
 		}
-		out, err := run(ctx, "", append(append([]string{}, cmd...), "version", "--short"))
+		out, err := run(ctx, "", host, append(append([]string{}, cmd...), "version", "--short"))
 		if err != nil {
 			continue
 		}
-		return &Tool{cmd: cmd, Version: strings.TrimPrefix(strings.TrimSpace(out), "v")}, nil
+		return &Tool{cmd: cmd, host: host, Version: strings.TrimPrefix(strings.TrimSpace(out), "v")}, nil
 	}
 	return nil, ErrNotFound
 }
@@ -45,7 +47,7 @@ func (t *Tool) Legacy() bool { return strings.HasPrefix(t.Version, "1.") }
 // 一模一样），配置里写了 pull_policy: always 的服务也不能被换成仓库里的新版本，连不上镜像
 // 仓库时更不能因此失败。这个选项会盖过配置里的 pull_policy；Compose 太老、没有它时返回空。
 func (t *Tool) PullMissing(ctx context.Context) []string {
-	out, err := run(ctx, "", append(append([]string{}, t.cmd...), "up", "--help"))
+	out, err := run(ctx, "", t.host, append(append([]string{}, t.cmd...), "up", "--help"))
 	if err != nil || !strings.Contains(out, "--pull") {
 		return nil
 	}
@@ -129,7 +131,7 @@ func (t *Tool) Services(ctx context.Context, p Project) (map[string]Service, err
 	if t.Legacy() {
 		return nil, nil
 	}
-	out, err := run(ctx, p.WorkingDir, t.args(p, false, "--profile", "*", "config", "--format", "json"))
+	out, err := run(ctx, p.WorkingDir, t.host, t.args(p, false, "--profile", "*", "config", "--format", "json"))
 	if err != nil {
 		return nil, err
 	}
@@ -151,6 +153,7 @@ func (t *Tool) Exec(ctx context.Context, p Project, logf func(string, ...any), a
 	logf("$ %s", strings.Join(argv, " "))
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = p.WorkingDir
+	pinHost(cmd, t.host)
 	out, err := cmd.CombinedOutput()
 	text := strings.TrimSpace(string(out))
 	if text != "" {
@@ -185,11 +188,12 @@ func keyLines(text string) string {
 	return strings.Join(out, "\n")
 }
 
-func run(ctx context.Context, dir string, argv []string) (string, error) {
+func run(ctx context.Context, dir, host string, argv []string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
+	pinHost(cmd, host)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -201,4 +205,20 @@ func run(ctx context.Context, dir string, argv []string) (string, error) {
 		return "", fmt.Errorf("%s：%s", strings.Join(argv[:min(len(argv), 2)], " "), msg)
 	}
 	return stdout.String(), nil
+}
+
+// pinHost 把子进程的 DOCKER_HOST 固定为 host 并清除 DOCKER_CONTEXT，避免活动 Docker CLI context
+// 让 Compose 连到另一个引擎，也避免 DOCKER_HOST 与 DOCKER_CONTEXT 同时存在时报错。
+func pinHost(cmd *exec.Cmd, host string) {
+	if host == "" {
+		return
+	}
+	var env []string
+	for _, kv := range cmd.Environ() {
+		if strings.HasPrefix(kv, "DOCKER_HOST=") || strings.HasPrefix(kv, "DOCKER_CONTEXT=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = append(env, "DOCKER_HOST="+host)
 }

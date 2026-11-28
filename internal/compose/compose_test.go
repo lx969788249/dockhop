@@ -1,6 +1,7 @@
 package compose
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -277,5 +278,46 @@ services:
 	want := ".env compose.yml prod.env sub"
 	if strings.Join(rel, " ") != want {
 		t.Errorf("ProjectFiles：\n实际 %s\n期望 %s", strings.Join(rel, " "), want)
+	}
+}
+
+// Detect 固定 DOCKER_HOST 并清除 DOCKER_CONTEXT，确保外部 docker compose 命令和 Go 客户端连向同一个引擎。
+func TestDetectPinsDockerHostAndStripsContext(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	os.MkdirAll(bin, 0o700)
+	envLog := filepath.Join(dir, "env.log")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("DOCKER_CONTEXT", "remote-ctx")
+	t.Setenv("DOCKER_HOST", "tcp://wrong:2375")
+	t.Setenv("FAKE_ENV_LOG", envLog)
+	os.WriteFile(filepath.Join(bin, "docker"), []byte(`#!/bin/sh
+printf 'HOST=%s CTX=%s ARGS=%s\n' "$DOCKER_HOST" "$DOCKER_CONTEXT" "$*" >> "$FAKE_ENV_LOG"
+case " $* " in
+ *" version "*) echo 2.38.0 ;;
+ *" config "*) echo '{"services":{"web":{"image":"alpine"}}}' ;;
+esac
+`), 0o700)
+
+	const wantHost = "unix:///tmp/pinned-docker.sock"
+	tool, err := Detect(context.Background(), wantHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tool.Services(context.Background(), Project{Name: "p", WorkingDir: dir}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tool.Exec(context.Background(), Project{Name: "p", WorkingDir: dir}, func(string, ...any) {}, "up", "--no-start"); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(envLog)
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) < 3 {
+		t.Fatalf("应记录 Detect/Services/Exec 三次调用：%s", raw)
+	}
+	for _, line := range lines {
+		if !strings.HasPrefix(line, "HOST="+wantHost+" CTX= ") {
+			t.Errorf("每次 compose 调用都必须固定 DOCKER_HOST 且清空 DOCKER_CONTEXT，实际：%q", line)
+		}
 	}
 }

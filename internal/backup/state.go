@@ -154,6 +154,12 @@ func restoreStates(ctx context.Context, dc *docker.Client, list []StoppedContain
 				failed = append(failed, c.Name)
 				continue
 			}
+			// 确认容器没有在 Docker 接受启动请求后立刻崩溃退出。
+			if after, _, ierr := dc.InspectContainer(ctx, c.ID); ierr == nil && !after.State.Running && after.State.Status != "restarting" {
+				screen.Detail("启动 %s 后容器立刻退出了（状态 %s，退出码 %d）", c.Name, after.State.Status, after.State.ExitCode)
+				failed = append(failed, c.Name)
+				continue
+			}
 		}
 		if c.State == "paused" && !ct.State.Paused {
 			if err := dc.PauseContainer(ctx, c.ID); err != nil {

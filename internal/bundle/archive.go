@@ -72,6 +72,44 @@ func ScanArchive(r io.Reader, roots ...string) error { return scan(r, roots, tru
 // （容器里改动的路径：打包时可能已经被删掉，也可能本身就是软链接）。
 func ScanChanges(r io.Reader, roots ...string) error { return scan(r, roots, false) }
 
+// tarEOFChecker 跟踪 tar 底层读取的字节数和最后 512 字节：Go 的 tar.NewReader 在成员边界提前
+// 遇到 io.EOF 时也会安静地返回 io.EOF，靠它核验流确实读到了至少一个全零结束块，避免截断归档蒙混过关。
+type tarEOFChecker struct {
+	r       io.Reader
+	n       int64
+	tail    [512]byte
+	tailLen int
+}
+
+func (c *tarEOFChecker) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 {
+		c.n += int64(n)
+		if n >= len(c.tail) {
+			copy(c.tail[:], p[n-len(c.tail):n])
+			c.tailLen = len(c.tail)
+		} else {
+			keep := min(c.tailLen, len(c.tail)-n)
+			copy(c.tail[:keep], c.tail[c.tailLen-keep:c.tailLen])
+			copy(c.tail[keep:], p[:n])
+			c.tailLen = keep + n
+		}
+	}
+	return n, err
+}
+
+func (c *tarEOFChecker) endedWithZeroBlock(afterData int64) bool {
+	if c.n-afterData < 512 || c.tailLen < 512 {
+		return false
+	}
+	for _, b := range c.tail {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func scan(r io.Reader, roots []string, rootsMustExist bool) error {
 	roots = append([]string(nil), roots...)
 	for i, root := range roots {
@@ -79,15 +117,21 @@ func scan(r io.Reader, roots []string, rootsMustExist bool) error {
 	}
 	kinds := map[string]byte{}
 	links := map[string]string{}
-	tr := tar.NewReader(r)
+	trk := &tarEOFChecker{r: r}
+	tr := tar.NewReader(trk)
+	var afterData int64
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
+			if !trk.endedWithZeroBlock(afterData) {
+				return fmt.Errorf("%w：归档提前结束（缺少 tar 结束标记）", ErrUnsafe)
+			}
 			break
 		}
 		if err != nil {
 			return fmt.Errorf("%w：数据读不了（%v）", ErrUnsafe, err)
 		}
+		afterData = trk.n + ((h.Size + 511) / 512 * 512)
 		name, err := memberPath(h.Name)
 		if err != nil {
 			return err

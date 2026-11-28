@@ -63,7 +63,15 @@ func (r *run) check(ctx context.Context, chk *checked, tool *compose.Tool) (stri
 			if tool != nil {
 				v = tool.Version
 			}
-			return preflight.Collect(ctx, r.Docker, v)
+			t, err := preflight.Collect(ctx, r.Docker, v)
+			if err == nil {
+				seen := make(map[string]string, len(t.Containers))
+				for name, tc := range t.Containers {
+					seen[name] = tc.ID
+				}
+				chk.checkedContainers = seen
+			}
+			return t, err
 		}}
 	res, err := runner.Run(chk.plan, &chk.d, preflight.Options{Existing: r.opts.Existing, BaseDir: r.workBase(chk), Home: r.Home, LocalWork: localWork})
 	if err != nil {
@@ -93,7 +101,9 @@ func localWork(w preflight.Writes, t *preflight.Target) []string {
 		what = append(what, "放 Compose 项目文件")
 	}
 	for _, v := range w.Volumes {
-		if mustClear(v, t.Volumes[v] != nil) {
+		dev := w.VolumeDevices[v]
+		hasDev := dev != "" && t.Exists != nil && t.Exists(dev)
+		if mustClear(v, t.Volumes[v] != nil || hasDev) {
 			what = append(what, "替换已有的数据卷")
 			break
 		}

@@ -28,6 +28,8 @@ jobs:
         run: |
           go test -race ./...
           go test -tags testpoint ./internal/testpoint
+      - name: Worker 测试
+        run: node --test worker/index.test.mjs
       - name: 脚本检查
         run: |
           go install mvdan.cc/sh/v3/cmd/shfmt@v3.10.0
@@ -96,3 +98,28 @@ jobs:
             /dist/dockhop-linux-amd64 version &&
             /dist/dockhop-linux-amd64 --help >/dev/null &&
             { /dist/dockhop-linux-amd64 out </dev/null 2>&1; true; } | grep -q "连不上 Docker"'
+
+  # 验证 arm64 与 32 位 armv7 静态发布二进制真实可执行（覆盖 README 支持矩阵，防止 32 位 int 截断或架构异常）。
+  arches:
+    needs: check
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, platform: linux/arm64 }
+          - { arch: armv7, platform: linux/arm/v7 }
+    name: arch (${{ matrix.arch }})
+    steps:
+      - uses: docker/setup-qemu-action@v3
+      - uses: actions/download-artifact@v5
+        with:
+          name: dist
+          path: dist
+      - name: 冒烟运行 ${{ matrix.arch }}
+        run: |
+          chmod +x "dist/dockhop-linux-${{ matrix.arch }}"
+          docker run --rm --platform "${{ matrix.platform }}" -v "$PWD/dist:/dist" alpine:3.20 sh -c '
+            /dist/dockhop-linux-'"${{ matrix.arch }}"' version &&
+            /dist/dockhop-linux-'"${{ matrix.arch }}"' --help >/dev/null &&
+            { /dist/dockhop-linux-'"${{ matrix.arch }}"' out </dev/null 2>&1; true; } | grep -q "连不上 Docker"'

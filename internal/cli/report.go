@@ -37,14 +37,6 @@ func offerLogUpload(t *task, runErr error, mode, point, linkHost, linkToken stri
 	if err != nil || len(raw) == 0 {
 		return
 	}
-	t.screen.Println("")
-	t.screen.Println("是否同意将脱敏后的错误日志上传给开发者，帮助改进 DockHop？")
-	t.screen.Println("说明：上传前会自动隐藏密码、密钥、Token、IP 地址、迁移链接、主机名和邮箱等服务器隐私信息，")
-	t.screen.Println("      仅保留系统/Docker 版本、迁移步骤与报错详情（不会上传容器内业务数据）。")
-	ok, err := t.prompt.Confirm("同意上传脱敏日志吗？", false)
-	if err != nil || !ok {
-		return
-	}
 	hostname, _ := os.Hostname()
 	homeDir := ""
 	if !t.ownHome {
@@ -56,6 +48,14 @@ func offerLogUpload(t *task, runErr error, mode, point, linkHost, linkToken stri
 		LinkToken: linkToken,
 		HomeDir:   homeDir,
 	})
+	t.screen.Println("")
+	t.screen.Println("是否同意将脱敏后的错误日志上传给开发者，帮助改进 DockHop？")
+	t.screen.Println("说明：上传前会自动剥离容器输出与健康检查输出（不会上传容器内业务数据），并隐藏密码、密钥、Token、IP、迁移链接、主机名和邮箱等隐私信息，")
+	t.screen.Println("      仅保留系统/Docker 版本、迁移步骤与报错摘要（约 " + ui.HumanBytes(int64(len(sanitized))) + "；完整日志仅留在本地：" + logPath + "）。")
+	ok, err := t.prompt.Confirm("同意上传脱敏日志吗？", false)
+	if err != nil || !ok {
+		return
+	}
 	body, err := json.Marshal(reportPayload{
 		Mode:     mode,
 		Point:    point,

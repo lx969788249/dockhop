@@ -25,7 +25,9 @@ package restore
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"path/filepath"
+	"runtime/debug"
 	"time"
 
 	"github.com/lx969788249/dockhop/internal/bundle"
@@ -97,10 +99,11 @@ type progress struct {
 
 // checked 是迁入前检查的结果（第 2 步）。
 type checked struct {
-	plan   *bundle.Plan
-	d      preflight.Decisions    // 检查时的选择；定迁入范围时（decide）补上按新服务器现在的样子跳过的
-	done   []string               // 同一个链接上次已经迁入、这次跳过的服务
-	images map[string]imageSource // 镜像文件 → 镜像从哪里来（见 images.go）
+	plan              *bundle.Plan
+	d                 preflight.Decisions    // 检查时的选择；定迁入范围时（decide）补上按新服务器现在的样子跳过的
+	done              []string               // 同一个链接上次已经迁入、这次跳过的服务
+	images            map[string]imageSource // 镜像文件 → 镜像从哪里来（见 images.go）
+	checkedContainers map[string]string      // 迁入前检查结束时新服务器上已有容器：名字 → ID（用于拦截下载期间新出现的同名容器）
 }
 
 // bundleFiles 是下载、解开的迁移包（第 3 步）。下载到一半出错时也据此清理、写结果摘要。
@@ -172,7 +175,7 @@ func Run(ctx context.Context, d Deps, o Options) error {
 	helper.Clean(ctx, d.Docker, lockPath(d.Home))
 	r.dropStale()
 
-	err = r.steps(ctx)
+	err = r.runSteps(ctx)
 	r.Screen.StepFailed(err)
 	end := r.ending(ctx, err)
 	switch {
@@ -213,6 +216,17 @@ func (r *run) cleanup(success bool) {
 	removeHelper(r.Home)
 }
 
+// runSteps 执行 steps，兜住意外 panic 并转成失败错误，确保外层的回滚、清理和结果摘要绝不会被跳过。
+func (r *run) runSteps(ctx context.Context) (err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			r.Log.Printf("迁入过程发生未预料的内部错误（panic）：%v\n%s", v, debug.Stack())
+			err = &ui.Failure{Reason: fmt.Sprintf("程序发生未预料的内部错误（%v）", v), Hint: "已触发安全回滚，请保留日志文件并反馈给开发者"}
+		}
+	}()
+	return r.steps(ctx)
+}
+
 // steps 按屏幕上的六个步骤依次执行各个环节。检查都在改动之前做完（begin 之前），之后对新服务器
 // 的每一处改动都在事务里。
 func (r *run) steps(ctx context.Context) error {
@@ -224,7 +238,7 @@ func (r *run) steps(ctx context.Context) error {
 	}
 	summary := "Docker " + info.ServerVersion
 	var tool *compose.Tool
-	if t, err := compose.Detect(ctx); err == nil {
+	if t, err := compose.Detect(ctx, r.Docker.Host()); err == nil {
 		tool = t
 		summary += " · Compose " + t.Version
 	}

@@ -174,6 +174,10 @@ func (c *Client) AtLeast(v string) bool { return CompareVersions(c.api, v) >= 0 
 // Local 表示 Docker 是否在本机。宿主机目录只能在本机直接读写。
 func (c *Client) Local() bool { return c.local }
 
+// Host 返回客户端实际连接的 Docker 地址（如 unix:///var/run/docker.sock 或 tcp://...），
+// 供外部 docker compose 命令固定到同一个引擎，避免受活动 Docker CLI context 干扰。
+func (c *Client) Host() string { return c.host }
+
 // CompareVersions 比较“1.41”这样的版本号。
 func CompareVersions(a, b string) int {
 	pa, pb := strings.Split(a, "."), strings.Split(b, ".")

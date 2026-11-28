@@ -160,12 +160,18 @@ func (c *collected) hostRoots() []hostRoot {
 	return out
 }
 
-// hostPaths 是打包时要读的宿主机上的地方（实际位置），见 hostRoots。
+// hostPaths 是打包时要读的宿主机上的地方（实际位置），见 hostRoots；同时包含所有 local 绑定卷
+// 的底层宿主机目录，确保通过直接 bind 挂载同一目录的容器也会被识别为共用写入者。
 func (c *collected) hostPaths() []string {
 	var out []string
 	for _, r := range c.hostRoots() {
 		for _, p := range r.paths {
 			out = append(out, host.RealPath(p))
+		}
+	}
+	for _, v := range c.volumes {
+		if dev := spec.LocalBindDevice(v.driver, v.opts); dev != "" {
+			out = append(out, host.RealPath(dev))
 		}
 	}
 	return out
@@ -290,7 +296,8 @@ func collect(ctx context.Context, dc *docker.Client, tool *compose.Tool, inv *in
 		out.projects = append(out.projects, p)
 	}
 
-	shared, err := sharers(inv, sel.items, out.volumeNames(), out.hostPaths(), screen)
+	volList, _ := dc.Volumes(ctx)
+	shared, err := sharers(inv, sel.items, out.volumeNames(), out.hostPaths(), spec.LocalBindPaths(volList), screen)
 	if err != nil {
 		return nil, err
 	}
@@ -515,7 +522,7 @@ func collectSharedProjectFiles(ctx context.Context, p *projectInfo, cp compose.P
 // 数据前后对不上；借用要停止的容器的网络、进程空间的（如 VPN 的 sidecar），被借用的容器一停它们就断了，
 // 重启后也不会自己接回去，所以一起临时停止、再一起恢复。Swarm 服务的容器一停就会被重新创建，停不住，
 // 遇到时停下。
-func sharers(inv *inventory, sel []*item, vols map[string]bool, paths []string, screen *ui.Screen) ([]*item, error) {
+func sharers(inv *inventory, sel []*item, vols map[string]bool, paths []string, volPaths map[string]string, screen *ui.Screen) ([]*item, error) {
 	stopping := map[*item]bool{}
 	for _, it := range sel {
 		stopping[it] = true
@@ -533,7 +540,7 @@ func sharers(inv *inventory, sel []*item, vols map[string]bool, paths []string, 
 		return nil
 	}
 	for _, it := range inv.all {
-		if stopping[it] || !it.c.State.Running || !spec.WritesData(it.c, vols, paths) {
+		if stopping[it] || !it.c.State.Running || !spec.WritesData(it.c, vols, paths, volPaths) {
 			continue
 		}
 		if err := share(it); err != nil {
@@ -601,7 +608,8 @@ func (r *run) recheck(ctx context.Context, col *collected) error {
 			sel = append(sel, cur)
 		}
 	}
-	shared, err := sharers(now, sel, col.volumeNames(), col.hostPaths(), s)
+	volList, _ := r.Docker.Volumes(ctx)
+	shared, err := sharers(now, sel, col.volumeNames(), col.hostPaths(), spec.LocalBindPaths(volList), s)
 	if err != nil {
 		return err
 	}

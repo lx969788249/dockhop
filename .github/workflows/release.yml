@@ -16,13 +16,25 @@ on:
       notes:
         description: 更新说明：第一行是一句话摘要，空一行之后是几条简短的说明
         required: true
+      skip_ci_check:
+        description: 仅紧急恢复用：跳过同 SHA 的 ci/apps 全绿门禁检查
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
     env:
       VERSION: ${{ inputs.version }}
       TAG: v${{ inputs.version }}
@@ -45,6 +57,20 @@ jobs:
             echo "$TAG 已经有了" >&2
             exit 1
           fi
+      - name: 检查同 SHA 的 ci 与 apps 验收已通过
+        if: ${{ !inputs.skip_ci_check }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SHA=$(git rev-parse HEAD)
+          for wf in ci.yml apps.yml; do
+            ok=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${wf}/runs?head_sha=${SHA}&per_page=20" \
+              --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success")] | length')
+            if [[ "$ok" -eq 0 ]]; then
+              echo "拒绝发布：${SHA} 尚未通过 ${wf} 验收，请等该提交的 ci 与 apps 全部变绿后再发布" >&2
+              exit 1
+            fi
+          done
       - name: 检查 Go 是不是最新的补丁版本
         # 发布的程序用 go.mod 定的 Go 编译。它不是官方现在维护的最新补丁版本时不发布：以前一直用 1.26.0，
         # 后面九个带安全修复的补丁版（TLS、HTTP、tar、证书）都没进发布的程序。
@@ -55,16 +81,40 @@ jobs:
             echo "发布用的 Go 是 $have，官方现在维护的是 $(echo $latest)：先把 go.mod 里的 go 升到其中最新的补丁版本" >&2
             exit 1
           fi
-      - name: 测试
-        run: go test ./...
-      - name: 编译
-        run: scripts/build.sh "$VERSION" dist
+      - name: 测试（含 -race 与 Worker）
+        run: |
+          go test -race ./...
+          node --test worker/index.test.mjs
+      - name: 编译与产物检查
+        run: |
+          scripts/build.sh "$VERSION" dist
+          if grep -l DOCKHOP_TEST_ dist/dockhop-*; then
+            echo "发布二进制里不能包含 DOCKHOP_TEST_ 测试钩子" >&2
+            exit 1
+          fi
       - name: 测试 run.sh
         run: scripts/test-run-sh.sh dist
-      - name: 提交 run.sh、打标签
+      - name: 原子发布（草稿 Release → 推 main → 正式公开）
         env:
           NOTES: ${{ inputs.notes }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          TAG_PUSHED=0
+          DRAFT_CREATED=0
+          PUBLISHED=0
+          cleanup() {
+            if [[ "$PUBLISHED" -eq 1 ]]; then
+              return
+            fi
+            if [[ "$DRAFT_CREATED" -eq 1 ]]; then
+              gh release delete "$TAG" --yes || true
+            fi
+            if [[ "$TAG_PUSHED" -eq 1 ]]; then
+              git push origin ":refs/tags/$TAG" || true
+            fi
+          }
+          trap cleanup EXIT
+
           cp dist/run.sh run.sh
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -72,16 +122,32 @@ jobs:
           printf '%s\n' "$NOTES" >"$RUNNER_TEMP/message"
           git tag -a "$TAG" -F "$RUNNER_TEMP/message"
           git push origin "refs/tags/$TAG"
-      - name: 创建 Release
+          TAG_PUSHED=1
+
+          # 说明里空一行之后的部分放到发布页上，后面接着 GitHub 生成的“完整改动”链接。
+          git tag -l --format='%(contents:body)' "$TAG" >"$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" dist/dockhop-linux-* dist/SHA256SUMS dist/run.sh --verify-tag --draft \
+            --title "DockHop $VERSION" --notes-file "$RUNNER_TEMP/notes.md" --generate-notes
+          DRAFT_CREATED=1
+
+          git push origin HEAD:main
+          gh release edit "$TAG" --draft=false
+          PUBLISHED=1
+      - name: 发布后校验产物与 run.sh 校验值
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # 说明里空一行之后的部分放到发布页上，后面接着 GitHub 生成的“完整改动”链接。
-          git tag -l --format='%(contents:body)' "$TAG" >"$RUNNER_TEMP/notes.md"
-          gh release create "$TAG" dist/dockhop-linux-* dist/SHA256SUMS dist/run.sh --verify-tag \
-            --title "DockHop $VERSION" --notes-file "$RUNNER_TEMP/notes.md" --generate-notes
-      - name: 更新 main 上的 run.sh
-        run: git push origin HEAD:main
+          is_draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+          if [[ "$is_draft" != "false" ]]; then
+            echo "Release 仍处于草稿状态" >&2
+            exit 1
+          fi
+          for f in dockhop-linux-amd64 dockhop-linux-arm64 dockhop-linux-armv7 SHA256SUMS run.sh; do
+            gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx "$f"
+          done
+          while read -r sum name; do
+            grep -q "$sum" run.sh || { echo "run.sh 缺少 $name 的校验值 $sum" >&2; exit 1; }
+          done < dist/SHA256SUMS
 
   # 同步失败不影响上面已经完成的 GitHub 发布，run.sh 会改从 GitHub 下载；可以在 Actions 里重跑这一步。
   gitee:

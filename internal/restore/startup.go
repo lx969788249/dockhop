@@ -135,8 +135,8 @@ func (r *migrate) waitBefore(ctx context.Context, u *unit) error {
 		case d.ready || ctx.Err() != nil:
 			return err
 		default:
-			r.Log.Printf("%s没有就绪（%v）；这个依赖是从配置里认出来的，可能认错了，先接着启动%s，最后再等它一次",
-				d.on.label, err, u.label)
+			r.Log.Printf("%s没有就绪（%s）；这个依赖是从配置里认出来的，可能认错了，先接着启动%s，最后再等它一次",
+				d.on.label, ui.SafeError(err), u.label)
 			d.on.again()
 		}
 	}
@@ -295,7 +295,7 @@ func (r *migrate) waitServiceDeps(ctx context.Context, u *unit, svc string, star
 			if ctx.Err() != nil {
 				return err
 			}
-			r.Log.Printf("服务 %s 没有就绪（%v）；这个依赖是从配置里认出来的，可能认错了，先接着启动 %s，最后再等它一次", dep, err, svc)
+			r.Log.Printf("服务 %s 没有就绪（%s）；这个依赖是从配置里认出来的，可能认错了，先接着启动 %s，最后再等它一次", dep, ui.SafeError(err), svc)
 			waited[dep] = true
 			for _, it := range replicas(u.items, dep) {
 				if !it.ready {

@@ -22,6 +22,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -95,7 +96,7 @@ func Run(ctx context.Context, d Deps, o Options) error {
 	helper.Clean(ctx, d.Docker, lockPath(d.Home))
 	dropStale(d.Home)
 
-	err = r.steps(ctx)
+	err = r.runSteps(ctx)
 	r.Screen.StepFailed(err)
 	r.cleanup()
 	end := r.ending(ctx, err)
@@ -119,6 +120,17 @@ func dropStale(home string) {
 	}
 }
 
+// runSteps 执行 steps，兜住意外 panic 并转成失败错误，确保外层的 cleanup（恢复已停下的源容器、删临时文件）绝不会被跳过。
+func (r *run) runSteps(ctx context.Context) (err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			r.Log.Printf("迁出过程发生未预料的内部错误（panic）：%v\n%s", v, debug.Stack())
+			err = &ui.Failure{Reason: fmt.Sprintf("程序发生未预料的内部错误（%v）", v), Hint: "已尝试恢复停下的容器，请保留日志文件并反馈给开发者"}
+		}
+	}()
+	return r.steps(ctx)
+}
+
 // steps 按屏幕上的六个步骤依次执行各个环节。停机之前的检查和确认都在打包（第 4 步）之前做完。
 func (r *run) steps(ctx context.Context) error {
 	s, dc := r.Screen, r.Docker
@@ -128,7 +140,7 @@ func (r *run) steps(ctx context.Context) error {
 	if err != nil {
 		return &ui.Failure{Reason: "读取 Docker 信息失败", Err: err}
 	}
-	tool, terr := compose.Detect(ctx)
+	tool, terr := compose.Detect(ctx, dc.Host())
 	envSummary := "Docker " + info.ServerVersion
 	if terr == nil {
 		r.composeVersion = tool.Version

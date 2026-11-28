@@ -27,7 +27,7 @@ import (
 var errLinked = errors.New("要写的地方是软链接")
 
 func (r *migrate) restoreData(ctx context.Context) error {
-	s, dc := r.Screen, r.Docker
+	s := r.Screen
 	vols, binds := dataTargets(r.sc.writes(r.chk))
 	nv, nb := 0, 0
 	for _, v := range r.pkg.m.Volumes {
@@ -37,63 +37,9 @@ func (r *migrate) restoreData(ctx context.Context) error {
 			}
 			continue
 		}
-		var meta struct {
-			Driver  string            `json:"Driver"`
-			Options map[string]string `json:"Options"`
-			Labels  map[string]string `json:"Labels"`
-		}
-		if b, err := os.ReadFile(filepath.Join(r.pkg.dataDir, "volumes", v.Name+".json")); err == nil {
-			_ = json.Unmarshal(b, &meta)
-		}
-		r.in("v:" + v.Name)
-		cur, err := dc.InspectVolume(ctx, v.Name)
-		existed := err == nil
-		if err != nil && !docker.IsNotFound(err) {
-			return &ui.Failure{Reason: "读取数据卷 " + v.Name + " 失败", Err: err}
-		}
-		entry := Entry{Op: opVolume, Name: v.Name, Existed: existed}
-		if existed {
-			if volumeDriver(cur.Driver) != volumeDriver(meta.Driver) || !maps.Equal(cur.Options, meta.Options) {
-				return &ui.Failure{Reason: "新服务器上已有同名、但存储方式不同的数据卷 " + v.Name + "，拒绝覆盖",
-					Hint: "确认新服务器上的这个卷可以删除后，执行 docker volume rm " + v.Name + " 再重试"}
-			}
-			// 先把新服务器上原有的数据备份到回滚资料里。
-			entry.Backup = r.j.file("volume")
-			s.Note("备份新服务器上原有的数据卷 · " + v.Name)
-			if err := r.saveVolume(ctx, v.Name, entry.Backup); err != nil {
-				return &ui.Failure{Reason: "没能先备份新服务器上原有的数据卷 " + v.Name, Err: err, Hint: "执行 df -h 检查磁盘空间"}
-			}
-		}
-		if err := r.j.add(entry); err != nil {
+		if err := r.restoreVolume(ctx, v); err != nil {
 			return err
 		}
-		if !existed {
-			if dev := spec.LocalBindDevice(meta.Driver, meta.Options); dev != "" {
-				if err := r.mkdirAll(dev, 0o755); err != nil {
-					return &ui.Failure{Reason: "数据卷 " + v.Name + " 绑定的目录 " + dev + " 创建失败", Err: err}
-				}
-			}
-			if err := dc.CreateVolume(ctx, v.Name, meta.Driver, meta.Options, meta.Labels); err != nil {
-				return &ui.Failure{Reason: "数据卷 " + v.Name + " 创建失败", Err: err, Hint: "不是 local 驱动的卷，需要先在新服务器安装对应的卷插件"}
-			}
-		}
-		rc := bundle.OpenStream(r.pkg.dataDir, "volumes/"+v.Name, v.Parts)
-		p := s.StartProgress("卷 "+v.Name, v.Bytes, "")
-		var werr error
-		if mustClear(v.Name, existed) {
-			werr = r.volumes(ctx).replace(ctx, v.Name, io.TeeReader(rc, p))
-		} else {
-			werr = r.volumes(ctx).write(ctx, v.Name, io.TeeReader(rc, p))
-		}
-		rc.Close()
-		p.Done(werr)
-		if werr == nil && r.Test.Fails("volume:"+v.Name) {
-			werr = errors.New("（测试）模拟写入失败")
-		}
-		if werr != nil {
-			return &ui.Failure{Reason: "数据卷 " + v.Name + " 写入失败", Err: werr, Hint: "执行 df -h 检查磁盘空间"}
-		}
-		_ = os.RemoveAll(filepath.Join(r.pkg.dataDir, "volumes", v.Name))
 		nv++
 	}
 	for _, b := range r.pkg.m.Binds {
@@ -143,6 +89,95 @@ func volumeDriver(d string) string {
 		return "local"
 	}
 	return d
+}
+
+// restoreVolume 恢复单个有名字的数据卷。当目标机上尚无同名卷但 local 绑定卷指向的宿主机目录
+// 已存在时，同样视为已有底层存储：先建卷并完整备份原目录内容再清空替换，回滚时先放回原文件再删卷。
+func (r *migrate) restoreVolume(ctx context.Context, v bundle.Volume) error {
+	s, dc := r.Screen, r.Docker
+	var meta struct {
+		Driver  string            `json:"Driver"`
+		Options map[string]string `json:"Options"`
+		Labels  map[string]string `json:"Labels"`
+	}
+	if b, err := os.ReadFile(filepath.Join(r.pkg.dataDir, "volumes", v.Name+".json")); err == nil {
+		_ = json.Unmarshal(b, &meta)
+	}
+	r.in("v:" + v.Name)
+	cur, err := dc.InspectVolume(ctx, v.Name)
+	existed := err == nil
+	if err != nil && !docker.IsNotFound(err) {
+		return &ui.Failure{Reason: "读取数据卷 " + v.Name + " 失败", Err: err}
+	}
+	dev := spec.LocalBindDevice(meta.Driver, meta.Options)
+	devExisted := false
+	if !existed && dev != "" {
+		if dest, lerr := os.Readlink(dev); lerr == nil {
+			return &ui.Failure{Kind: errLinked, Reason: preflight.LinkedBind(dev, dest)}
+		}
+		_, lstatErr := os.Lstat(dev)
+		devExisted = lstatErr == nil
+	}
+	if err := r.prepareVolume(ctx, v.Name, cur, meta.Driver, meta.Options, meta.Labels, existed, dev, devExisted); err != nil {
+		return err
+	}
+	rc := bundle.OpenStream(r.pkg.dataDir, "volumes/"+v.Name, v.Parts)
+	p := s.StartProgress("卷 "+v.Name, v.Bytes, "")
+	var werr error
+	if mustClear(v.Name, existed || devExisted) {
+		werr = r.volumes(ctx).replace(ctx, v.Name, io.TeeReader(rc, p))
+	} else {
+		werr = r.volumes(ctx).write(ctx, v.Name, io.TeeReader(rc, p))
+	}
+	rc.Close()
+	p.Done(werr)
+	if werr == nil && r.Test.Fails("volume:"+v.Name) {
+		werr = errors.New("（测试）模拟写入失败")
+	}
+	if werr != nil {
+		return &ui.Failure{Reason: "数据卷 " + v.Name + " 写入失败", Err: werr, Hint: "执行 df -h 检查磁盘空间"}
+	}
+	_ = os.RemoveAll(filepath.Join(r.pkg.dataDir, "volumes", v.Name))
+	return nil
+}
+
+func (r *migrate) prepareVolume(ctx context.Context, name string, cur *docker.Volume, driver string, opts, labels map[string]string, existed bool, dev string, devExisted bool) error {
+	s, dc := r.Screen, r.Docker
+	entry := Entry{Op: opVolume, Name: name, Existed: existed}
+	if existed {
+		if volumeDriver(cur.Driver) != volumeDriver(driver) || !maps.Equal(cur.Options, opts) {
+			return &ui.Failure{Reason: "新服务器上已有同名、但存储方式不同的数据卷 " + name + "，拒绝覆盖",
+				Hint: "确认新服务器上的这个卷可以删除后，执行 docker volume rm " + name + " 再重试"}
+		}
+		entry.Backup = r.j.file("volume")
+		s.Note("备份新服务器上原有的数据卷 · " + name)
+		if err := r.saveVolume(ctx, name, entry.Backup); err != nil {
+			return &ui.Failure{Reason: "没能先备份新服务器上原有的数据卷 " + name, Err: err, Hint: "执行 df -h 检查磁盘空间"}
+		}
+	}
+	if err := r.j.add(entry); err != nil {
+		return err
+	}
+	if existed {
+		return nil
+	}
+	if dev != "" && !devExisted {
+		if err := r.mkdirAll(dev, 0o755); err != nil {
+			return &ui.Failure{Reason: "数据卷 " + name + " 绑定的目录 " + dev + " 创建失败", Err: err}
+		}
+	}
+	if err := dc.CreateVolume(ctx, name, driver, opts, labels); err != nil {
+		return &ui.Failure{Reason: "数据卷 " + name + " 创建失败", Err: err, Hint: "不是 local 驱动的卷，需要先在新服务器安装对应的卷插件"}
+	}
+	if !devExisted {
+		return nil
+	}
+	backup := r.j.file("volume")
+	s.Note("备份数据卷绑定的已有目录 · " + name)
+	if err := r.saveVolume(ctx, name, backup); err != nil {
+		return &ui.Failure{Reason: "没能先备份数据卷 " + name + " 绑定的已有目录 " + dev, Err: err, Hint: "执行 df -h 检查磁盘空间"}
+	}
+	return r.j.add(Entry{Op: opVolume, Name: name, Existed: false, Backup: backup})
 }
 
 func (r *migrate) saveVolume(ctx context.Context, name, path string) error {

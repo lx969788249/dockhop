@@ -1,0 +1,39 @@
+name: monitor
+
+# 每日线上合成监控：验证一行命令入口 https://dockhop.run、统计接口与下载校验链路真实可用。
+# 失败时 GitHub Actions 自动邮件/站内告警，不等待用户报障。
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 探活统计与健康检查接口
+        run: |
+          count=$(curl -fsSL --retry 3 https://dockhop.run/count)
+          [[ "$count" =~ ^[0-9]+$ ]] || { echo "/count 返回异常：$count" >&2; exit 1; }
+          stats=$(curl -fsSL --retry 3 https://dockhop.run/stats)
+          grep -q "成功：" <<<"$stats" || { echo "/stats 返回异常：$stats" >&2; exit 1; }
+          code=$(curl -sS -o /dev/null -w '%{http_code}' https://dockhop.run/health)
+          if [[ "$code" -ge 500 ]]; then
+            echo "/health 返回服务端异常：$code" >&2
+            exit 1
+          fi
+          echo "count=$count health=$code"
+          echo "$stats"
+      - name: 端到端验证一行命令下载与校验
+        run: |
+          script="$RUNNER_TEMP/run.sh"
+          curl -fsSL --retry 3 https://dockhop.run -o "$script"
+          head -n 20 "$script" | grep -q '^VERSION="[0-9]\+\.[0-9]\+\.[0-9]\+"$'
+          version=$(sed -n 's/^VERSION="\([^"]*\)"$/\1/p' "$script")
+          out=$(bash "$script" version)
+          echo "$out"
+          grep -q "$version" <<<"$out"

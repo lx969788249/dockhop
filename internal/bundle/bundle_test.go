@@ -214,3 +214,32 @@ func TestOpenStreamFewFiles(t *testing.T) {
 		t.Fatalf("应报告缺少分段：%v", err)
 	}
 }
+
+type brokenStream struct {
+	data []byte
+	pos  int
+	err  error
+}
+
+func (b *brokenStream) Read(p []byte) (int, error) {
+	if b.pos < len(b.data) {
+		n := copy(p, b.data[b.pos:])
+		b.pos += n
+		return n, nil
+	}
+	return 0, b.err
+}
+
+// 上游流中途异常断开返回 io.ErrUnexpectedEOF 时，AddStream 绝不能和合法短尾混淆而当成成功。
+func TestAddStreamRejectsUnexpectedEOF(t *testing.T) {
+	link, _ := crypto.NewLink("1.2.3.4", 8080)
+	var sealed bytes.Buffer
+	w, err := NewWriter(&sealed, link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = w.AddStream("volumes/cut", &brokenStream{data: []byte("partial-tar-data"), err: io.ErrUnexpectedEOF})
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("上游返回 ErrUnexpectedEOF 时必须报错，实际：%v", err)
+	}
+}

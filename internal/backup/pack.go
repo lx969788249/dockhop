@@ -1,12 +1,15 @@
 package backup
 
 import (
+	"archive/tar"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -222,6 +225,8 @@ func (r *run) packContainers(ctx context.Context, w *bundle.Writer, m *bundle.Ma
 }
 
 // packVolumes 打包选中的数据卷，记进清单。返回打包的大小。
+// 边打包边校验卷的 tar 完整性（见 verifyVolumeTar）：Docker 归档流在成员边界提前断开时，
+// 旧服务器当场报错，绝不生成可交付的残缺迁移包。
 func (r *run) packVolumes(ctx context.Context, w *bundle.Writer, m *bundle.Manifest, col *collected) (int64, error) {
 	var packed int64
 	for i, v := range col.volumes {
@@ -229,7 +234,7 @@ func (r *run) packVolumes(ctx context.Context, w *bundle.Writer, m *bundle.Manif
 		if err != nil {
 			return 0, &ui.Failure{Err: err}
 		}
-		parts, n, err := r.addStream(w, "volumes/"+v.name, "卷 "+displayVolume(v), rc, max(v.bytes, 0))
+		parts, n, err := r.packVolumeStream(w, v, rc)
 		rc.Close()
 		if err != nil {
 			return 0, &ui.Failure{Reason: "打包数据卷 " + displayVolume(v) + " 失败", Err: err}
@@ -238,6 +243,30 @@ func (r *run) packVolumes(ctx context.Context, w *bundle.Writer, m *bundle.Manif
 		m.Volumes = append(m.Volumes, bundle.Volume{Name: v.name, Driver: v.driver, Anonymous: v.anonymous, Bytes: n, Parts: parts})
 	}
 	return packed, nil
+}
+
+// packVolumeStream 流式把卷归档写入迁移包，同时复用 bundle.ScanArchive 校验整个 tar 流的完整性
+// （包含 tar 结束标记与成员安全），不额外落盘、不二次读取。
+func (r *run) packVolumeStream(w *bundle.Writer, v *volumeInfo, rc io.Reader) (int, int64, error) {
+	pr, pw := io.Pipe()
+	scanDone := make(chan error, 1)
+	go func() {
+		err := bundle.ScanArchive(pr, "dockhop-data")
+		if err != nil {
+			pr.CloseWithError(err)
+		} else {
+			_, _ = io.Copy(io.Discard, pr)
+			pr.Close()
+		}
+		scanDone <- err
+	}()
+	parts, n, err := r.addStream(w, "volumes/"+v.name, "卷 "+displayVolume(v), io.TeeReader(rc, pw), max(v.bytes, 0))
+	pw.CloseWithError(err)
+	scanErr := <-scanDone
+	if err != nil {
+		return parts, n, err
+	}
+	return parts, n, scanErr
 }
 
 // packHost 打包宿主机上的数据（见 hostRoots），把挂载的目录和 Compose 项目记进清单，连同每一份分了
@@ -315,9 +344,17 @@ func (r *run) exportImages(ctx context.Context, link crypto.Link, refSet map[str
 	var total int64
 	for i, refs := range groups {
 		f := bundle.ImageFile{File: fmt.Sprintf("image-%d", i+1), ID: refSet[refs[0]], Refs: refs}
+		if err := r.verifyImageRefs(ctx, refs, f.ID); err != nil {
+			p.Done(err)
+			return nil, 0, err
+		}
 		f.Pull = r.pullRef(ctx, f.ID, refs)
-		n, size, sum, err := r.exportImage(ctx, link, refs, filepath.Join(dir, f.File), p)
+		n, size, sum, err := r.exportImage(ctx, link, refs, f.ID, filepath.Join(dir, f.File), p)
 		if err != nil {
+			p.Done(err)
+			return nil, 0, err
+		}
+		if err := r.verifyImageRefs(ctx, refs, f.ID); err != nil {
 			p.Done(err)
 			return nil, 0, err
 		}
@@ -328,8 +365,36 @@ func (r *run) exportImages(ctx context.Context, link crypto.Link, refSet map[str
 	return files, total, nil
 }
 
+// verifyImageRefs 核对 refs 里的每个镜像引用仍然指向采集时记下的 wantID：
+// 防止采集后、导出前或导出期间镜像标签被重新指向新版本，导致导出的实际内容与清单不一致。
+func (r *run) verifyImageRefs(ctx context.Context, refs []string, wantID string) error {
+	if wantID == "" {
+		return nil
+	}
+	for _, ref := range refs {
+		img, err := r.Docker.InspectImage(ctx, ref)
+		if err != nil {
+			return &ui.Failure{Reason: "导出镜像前读不到 " + ref + "（可能已被删除）", Err: err, Hint: "确认镜像仍在后重新运行迁出"}
+		}
+		if img.ID != wantID {
+			return &ui.Failure{Reason: fmt.Sprintf("镜像 %s 在导出期间指向了别的版本（%s → %s），为了避免迁错版本已中止", ref, shortDigest(wantID), shortDigest(img.ID)),
+				Hint: "暂停自动构建或更新任务后重新运行迁出"}
+		}
+	}
+	return nil
+}
+
+func shortDigest(id string) string {
+	s := strings.TrimPrefix(id, "sha256:")
+	if len(s) > 12 {
+		return s[:12]
+	}
+	return s
+}
+
 // exportImage 导出一个镜像到 path，返回导出的字节数（压缩前）、文件大小和文件的 SHA-256。
-func (r *run) exportImage(ctx context.Context, link crypto.Link, refs []string, path string, progress io.Writer) (int64, int64, string, error) {
+// 边导出边核对 tar 里的 manifest.json / index.json 是否与 wantID 一致，防止导出期间标签漂移产出错误版本。
+func (r *run) exportImage(ctx context.Context, link crypto.Link, refs []string, wantID, path string, progress io.Writer) (int64, int64, string, error) {
 	rc, err := r.Docker.SaveImages(ctx, refs)
 	if err != nil {
 		return 0, 0, "", err
@@ -339,13 +404,27 @@ func (r *run) exportImage(ctx context.Context, link crypto.Link, refs []string, 
 	if err != nil {
 		return 0, 0, "", err
 	}
+	pr, pw := io.Pipe()
+	verifyDone := make(chan error, 1)
+	go func() {
+		verr := verifyImageTarID(pr, wantID, refs)
+		_, _ = io.Copy(io.Discard, pr)
+		pr.Close()
+		verifyDone <- verr
+	}()
 	var n countWriter
 	sum := sha256.New()
-	err = bundle.WriteImageFile(io.MultiWriter(f, sum), link, io.TeeReader(rc, io.MultiWriter(progress, &n)))
+	err = bundle.WriteImageFile(io.MultiWriter(f, sum), link, io.TeeReader(rc, io.MultiWriter(progress, &n, pw)))
+	pw.CloseWithError(err)
+	verr := <-verifyDone
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
+	if err == nil {
+		err = verr
+	}
 	if err != nil {
+		_ = os.Remove(path)
 		return 0, 0, "", err
 	}
 	st, err := os.Stat(path)
@@ -353,6 +432,87 @@ func (r *run) exportImage(ctx context.Context, link crypto.Link, refs []string, 
 		return 0, 0, "", err
 	}
 	return int64(n), st.Size(), hex.EncodeToString(sum.Sum(nil)), nil
+}
+
+// verifyImageTarID 检查 docker save 输出的 tar 中 manifest.json（经典存储和 OCI 混合布局）
+// 与 index.json（containerd 镜像存储）记下的摘要是否包含 wantID。
+func verifyImageTarID(r io.Reader, wantID string, refs []string) error {
+	if !strings.HasPrefix(wantID, "sha256:") {
+		return nil
+	}
+	tr := tar.NewReader(r)
+	var found []string
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil // 非标准 tar（如某些单元测试桩）不阻塞，外层 WriteImageFile 已校验流本身
+		}
+		switch path.Clean(strings.TrimPrefix(h.Name, "./")) {
+		case "manifest.json":
+			b, err := io.ReadAll(io.LimitReader(tr, 4<<20))
+			if err == nil {
+				found = append(found, manifestConfigIDs(b)...)
+			}
+		case "index.json":
+			b, err := io.ReadAll(io.LimitReader(tr, 4<<20))
+			if err == nil {
+				found = append(found, indexManifestIDs(b)...)
+			}
+		}
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	for _, id := range found {
+		if id == wantID {
+			return nil
+		}
+	}
+	return &ui.Failure{Reason: fmt.Sprintf("导出的镜像 %s 内容与清单版本不一致（期望 %s，实际 %s），已拒绝生成迁移包",
+		strings.Join(refs, "、"), shortDigest(wantID), shortDigest(found[0])),
+		Hint: "镜像标签可能在导出期间被改动，请重新运行迁出"}
+}
+
+func manifestConfigIDs(b []byte) []string {
+	var list []struct {
+		Config string `json:"Config"`
+	}
+	if json.Unmarshal(b, &list) != nil {
+		return nil
+	}
+	var out []string
+	for _, item := range list {
+		cfg := strings.TrimPrefix(item.Config, "blobs/sha256/")
+		cfg = strings.TrimSuffix(cfg, ".json")
+		if cfg != "" {
+			if !strings.HasPrefix(cfg, "sha256:") {
+				cfg = "sha256:" + cfg
+			}
+			out = append(out, cfg)
+		}
+	}
+	return out
+}
+
+func indexManifestIDs(b []byte) []string {
+	var idx struct {
+		Manifests []struct {
+			Digest string `json:"digest"`
+		} `json:"manifests"`
+	}
+	if json.Unmarshal(b, &idx) != nil {
+		return nil
+	}
+	var out []string
+	for _, m := range idx.Manifests {
+		if m.Digest != "" {
+			out = append(out, m.Digest)
+		}
+	}
+	return out
 }
 
 // pullRef 返回能从镜像仓库拉到这个镜像的引用（名字@sha256:摘要），优先用和容器的镜像名

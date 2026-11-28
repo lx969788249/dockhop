@@ -56,7 +56,10 @@ type ContainerSummary struct {
 // Name 返回不带开头斜杠的容器名。
 func (s ContainerSummary) Name() string {
 	if len(s.Names) == 0 {
-		return s.ID[:12]
+		if len(s.ID) > 12 {
+			return s.ID[:12]
+		}
+		return s.ID
 	}
 	n := s.Names[0]
 	if len(n) > 0 && n[0] == '/' {
@@ -109,6 +112,7 @@ type VolumeSummary struct {
 	Name       string            `json:"Name"`
 	Driver     string            `json:"Driver"`
 	Mountpoint string            `json:"Mountpoint"`
+	Options    map[string]string `json:"Options"`
 	Labels     map[string]string `json:"Labels"`
 }
 

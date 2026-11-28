@@ -1,6 +1,8 @@
 package restore
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -68,8 +70,16 @@ func innerName(path, kind string) string {
 	return filepath.Join(path, ".dockhop-"+kind+"-"+runID)
 }
 
-// runID 区分不同次的迁入，临时文件名里用到。
-var runID = fmt.Sprintf("%d", os.Getpid())
+// runID 区分不同次的迁入，临时文件名里用到。使用随机字节避免被同机普通用户预测。
+var runID = newRunID()
+
+func newRunID() string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("%d", os.Getpid())
+}
 
 // mkdirAll 逐级创建目录，新建的每一级都记进日志（回滚时删掉空的）。
 func (r *migrate) mkdirAll(dir string, mode os.FileMode) error {

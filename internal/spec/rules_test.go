@@ -145,11 +145,23 @@ func TestWritesAndUsesData(t *testing.T) {
 		{"只读地挂着上级目录", nil, []string{"/opt/apps/blog"}, false, true},
 		{"不相干", map[string]bool{"other": true}, []string{"/data/x"}, false, false},
 	} {
-		if got := WritesData(&c, x.vols, x.paths); got != x.writes {
+		if got := WritesData(&c, x.vols, x.paths, nil); got != x.writes {
 			t.Errorf("%s：WritesData = %v", x.name, got)
 		}
-		if got := UsesData(&c, x.vols, x.paths); got != x.using {
+		if got := UsesData(&c, x.vols, x.paths, nil); got != x.using {
 			t.Errorf("%s：UsesData = %v", x.name, got)
 		}
+	}
+
+	// 本地绑定卷（o=bind, device=/srv/shared）与直接 bind 挂载同一目录时，双向都要识别为共用数据。
+	volPaths := LocalBindPaths([]docker.VolumeSummary{{
+		Name: "bind-vol", Driver: "local", Options: map[string]string{"type": "none", "o": "bind", "device": "/srv/shared"},
+	}})
+	viaBindVol := docker.Container{Mounts: []docker.Mount{{Type: "volume", Name: "bind-vol", RW: true}}}
+	if !WritesData(&viaBindVol, nil, []string{"/srv/shared/sub"}, volPaths) {
+		t.Error("容器通过 local 绑定卷挂载与目标目录重叠时，WritesData 应返回 true")
+	}
+	if !UsesData(&viaBindVol, nil, []string{"/srv/shared"}, volPaths) {
+		t.Error("容器通过 local 绑定卷挂载与目标目录重叠时，UsesData 应返回 true")
 	}
 }

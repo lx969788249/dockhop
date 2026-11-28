@@ -420,6 +420,13 @@ func (r *migrate) createProject(ctx context.Context, u *unit) error {
 		}
 		for i, it := range old {
 			it.newID = created[i].ID
+			name := created[i].Name()
+			if name == "" {
+				name = it.m.Name
+			}
+			if err := r.j.add(Entry{Op: opCreated, Name: name, ID: it.newID, Names: []string{p.Name}}); err != nil {
+				return err
+			}
 		}
 	}
 	for _, it := range members {

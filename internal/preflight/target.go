@@ -49,6 +49,7 @@ type DockerPort struct {
 
 // TargetContainer 是新服务器上已有的一个容器。
 type TargetContainer struct {
+	ID      string
 	Project string
 	State   string
 	Volumes []string // 用到的数据卷
@@ -156,7 +157,7 @@ func (t *Target) readContainers(ctx context.Context, dc *docker.Client) error {
 		return err
 	}
 	for _, c := range list {
-		tc := TargetContainer{Project: c.Labels["com.docker.compose.project"], State: c.State}
+		tc := TargetContainer{ID: c.ID, Project: c.Labels["com.docker.compose.project"], State: c.State}
 		for _, m := range c.Mounts {
 			switch m.Type {
 			case "volume":

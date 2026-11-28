@@ -55,6 +55,9 @@ func (r *run) decide(ctx context.Context, chk *checked, pkg *bundleFiles) (*scop
 	// 要迁入的内容：去掉检查时选择跳过的，--existing skip 时新服务器上已经有对应的，以及要用的名字被
 	// 保留下来的已有容器占着的（见 preflight.Counterparts）。
 	match := r.counterparts(chk, existing)
+	if err := r.checkChangedSincePreflight(chk, existing, match); err != nil {
+		return nil, err
+	}
 	// held 说明 Compose 项目 project 为什么不迁入：它里面的容器要用的名字被保留下来的已有容器占着；
 	// 不是这样时为空。
 	held := func(project string) string {
@@ -161,6 +164,31 @@ func (r *run) counterparts(chk *checked, existing []docker.ContainerSummary) pre
 	return preflight.CounterpartsOf(chk.plan.Containers, projects, &chk.d, r.opts.Existing)
 }
 
+// checkChangedSincePreflight 拦截在迁入前检查结束到下载完成这段窗口内新出现或被重建的同名容器：
+// 检查时用户从未确认过替换它们（或它们的新端口/卷/配置从未经过检查），绝不静默纳入替换范围。
+func (r *run) checkChangedSincePreflight(chk *checked, existing []docker.ContainerSummary, match preflight.Counterparts) error {
+	if chk == nil || chk.checkedContainers == nil || r.opts.Existing == "fail" {
+		return nil
+	}
+	var changed []string
+	for _, c := range existing {
+		name := c.Name()
+		if !match.Replaced(name) {
+			continue
+		}
+		if prevID, ok := chk.checkedContainers[name]; !ok || (prevID != "" && prevID != c.ID) {
+			changed = append(changed, name)
+		}
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+	slices.Sort(changed)
+	return &ui.Failure{Kind: errChanged,
+		Reason: "新服务器上的容器 " + strings.Join(slices.Compact(changed), "、") + " 在检查之后有了变化，为了安全没有动已有的服务和数据",
+		Hint:   "重新运行迁入，会按新服务器现在的样子重新检查"}
+}
+
 // findWriters 找出新服务器上和要写入的数据（数据卷、挂载目录、Compose 项目的文件）共用的已有容器：
 //   - 保留下来的已有服务（检查时选择了保留，或者 --existing skip）：不能覆盖它的数据。
 //     检查时已经处理过，这里按新服务器现在的情况再确认一次；
@@ -171,6 +199,8 @@ func (r *run) findWriters(ctx context.Context, chk *checked, sc *scope, existing
 	match := r.counterparts(chk, existing)
 	volumes, dirs := writeSet(sc.writes(chk))
 	paths := realPaths(dirs)
+	volList, _ := r.Docker.Volumes(ctx)
+	volPaths := spec.LocalBindPaths(volList)
 	self, _ := os.Hostname()
 	var writers, others []writer
 	for _, c := range existing {
@@ -189,7 +219,7 @@ func (r *run) findWriters(ctx context.Context, chk *checked, sc *scope, existing
 		case err != nil:
 			return nil, &ui.Failure{Reason: "读不到新服务器上的容器 " + name + "，没法确认它有没有在用要写入的数据（还没有改动已有的服务和数据）", Err: err,
 				Hint: "确认 Docker 运行正常后重新运行"}
-		case !spec.UsesData(full, volumes, paths):
+		case !spec.UsesData(full, volumes, paths, volPaths):
 			others = append(others, writer{summary: c, full: full})
 			continue
 		case kept:
@@ -375,6 +405,11 @@ func writeSet(w preflight.Writes) (map[string]bool, []writeTarget) {
 	var dirs []writeTarget
 	for _, b := range binds {
 		dirs = append(dirs, writeTarget{"b:" + b, b})
+	}
+	for _, v := range w.Volumes {
+		if dev := w.VolumeDevices[v]; dev != "" && !spec.IsSystemPath(dev) {
+			dirs = append(dirs, writeTarget{"v:" + v, dev})
+		}
 	}
 	for _, p := range w.Projects {
 		for _, path := range append([]string{p.WorkingDir}, p.Outside...) {

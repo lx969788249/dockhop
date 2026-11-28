@@ -175,7 +175,10 @@ func (w *watch) see(c *docker.Container) {
 		if p.ExitCode == 0 {
 			log("容器 %s 健康检查通过", w.name)
 		} else {
-			log("容器 %s 健康检查没通过（退出码 %d）%s", w.name, p.ExitCode, out)
+			log("容器 %s 健康检查没通过（退出码 %d）", w.name, p.ExitCode)
+			if out != "" {
+				w.r.Log.LocalPrintf("容器 %s 健康检查输出（退出码 %d）%s", w.name, p.ExitCode, out)
+			}
 		}
 	}
 }
@@ -248,23 +251,9 @@ func (r *migrate) confirmReady(ctx context.Context) error {
 			if !it.starts() {
 				continue
 			}
-			c, err := r.inspectRetry(ctx, it.newID)
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			var fail error
-			p := phaseFor(c, sourceUnhealthy(it))
-			switch {
-			case err != nil:
-				fail = r.notReady(ctx, it, fmt.Sprintf("容器 %s 就绪之后读不到了：%v", it.m.Name, err), "")
-			case p == phaseStopped:
-				fail = r.notReady(ctx, it, "容器 "+it.m.Name+" 就绪之后又停了（"+exitInfo(c)+"）", exitedHint(c))
-			case p == phaseWaiting:
-				// 在重启、不健康：和等它就绪时一样接着等，从现在重新算时间。可能只是重启了一下。
-				it.startedAt = time.Time{}
-				if fail = r.waitReady(ctx, it); fail != nil && ctx.Err() != nil {
-					return ctx.Err()
-				}
+			fail, abort := r.confirmItem(ctx, it)
+			if abort != nil {
+				return abort
 			}
 			if fail != nil {
 				r.groupFailed(g, fail)
@@ -272,6 +261,28 @@ func (r *migrate) confirmReady(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (r *migrate) confirmItem(ctx context.Context, it *citem) (fail, abort error) {
+	c, err := r.inspectRetry(ctx, it.newID)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		return r.notReady(ctx, it, fmt.Sprintf("容器 %s 就绪之后读不到了：%v", it.m.Name, err), ""), nil
+	}
+	switch phaseFor(c, sourceUnhealthy(it)) {
+	case phaseStopped:
+		return r.notReady(ctx, it, "容器 "+it.m.Name+" 就绪之后又停了（"+exitInfo(c)+"）", exitedHint(c)), nil
+	case phaseWaiting:
+		// 在重启、不健康：和等它就绪时一样接着等，从现在重新算时间。可能只是重启了一下。
+		it.startedAt = time.Time{}
+		if fail = r.waitReady(ctx, it); fail != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return fail, nil
+	}
+	return nil, nil
 }
 
 // inspectRetry 读容器的状态，Docker 偶尔回不了话时隔一秒重试，最多三次。
@@ -305,9 +316,10 @@ func sourceUnhealthy(it *citem) bool {
 	return it.c != nil && it.c.State.Health != nil && it.c.State.Health.Status == "unhealthy"
 }
 
-func phaseOf(c *docker.Container) phase { return phaseFor(c, false) }
-
 func phaseFor(c *docker.Container, ignoreHealth bool) phase {
+	if c == nil {
+		return phaseStopped
+	}
 	switch s := c.State.Status; {
 	case s == "exited" || s == "dead":
 		return phaseStopped
@@ -317,21 +329,23 @@ func phaseFor(c *docker.Container, ignoreHealth bool) phase {
 	return phaseWaiting
 }
 
-// notReady 是容器没能就绪的报错。容器最后的输出写进日志，报错里接上最能说明问题的一行；
-// 按名字找不到别的服务时，在建议里说明可能的原因。报错会显示在屏幕和结果里，所以先隐藏秘密。
+// notReady 是容器没能就绪的报错。容器最后的输出作为仅限本机的日志段写进本地日志（上传脱敏日志时
+// 会整段剥离），报错里把最能说明问题的一行放在 Local 字段供本机终端展示；按名字找不到别的服务时，
+// 在建议里说明可能的原因。
 func (r *run) notReady(ctx context.Context, it *citem, reason, hint string) error {
 	logs := r.Redactor.Redact(r.Docker.ContainerLogs(ctx, it.newID, 100))
 	if logs == "" {
 		return &ui.Failure{Reason: reason, Hint: hint}
 	}
-	r.Log.Printf("容器 %s 最后的输出：\n%s", it.m.Name, logs)
+	r.Log.LocalBlock("容器 "+it.m.Name+" 最后的输出：", logs)
+	local := ""
 	if l := keyLine(logs); l != "" {
-		reason += "，最后的输出：" + l
+		local = "最后的输出：" + l
 	}
 	if hint == "" {
 		hint = unresolvedHint(it.m.Name, logs)
 	}
-	return &ui.Failure{Reason: reason, Hint: hint}
+	return &ui.Failure{Reason: reason, Local: local, Hint: hint}
 }
 
 // exitedHint 是原来在运行的容器迁过来之后自己退出了时的建议：退出码是 0 的，多半是做完就退出的一次性任务。

@@ -2,6 +2,19 @@
 
 现在是怎么设计的见 [design.md](design.md)，这里只记每个版本在设计上改了什么、为什么改。给用户看的更新说明在 GitHub 的发布页上（也写在 Git 的附注标签里）。
 
+## v1.3.2
+
+依据多方独立工程审查的逐项复核结果，从根源集中修复了 8 项可靠性/隐私/数据一致性缺陷并加固发布与线上观测体系。发布前结构体检（`internal/codecheck`）：934 个函数，认知复杂度中位 2 / 95% 19 / 99% 33 / 最大 64，最深嵌套 4 层，例外表仍仅保留原有 `spec Rebuild.Build`（零新增）。
+
+- 修复（P0）：提交前复查（`confirmReady`）在判断 `err != nil` 之前先解引用 `c` 调 `phaseFor(c, ...)`，遇到容器被删（404）或 Docker 连续报错会直接 nil 指针 panic 并跳过全部回滚与清理。现在拆出 `confirmItem` 先判错再判定阶段、移除冗余 `phaseOf` 并让 `phaseFor` 对 `nil` 安全；同时在 `restore.Run` 与 `backup.Run` 顶层增加 `runSteps` 的 `recover()` 兜底，确保任何意外 panic 都先安全回滚或恢复停机容器。
+- 修复（P0）：`bundle.Writer.AddStream` 用 `io.ReadFull` 会把上游异常断连抛出的 `io.ErrUnexpectedEOF` 与合法短尾混为一谈，且 `ScanArchive` 依赖的 `archive/tar` 在成员边界截断时也返回干净 `io.EOF`，可能导致静默产出残缺卷归档。现在 `AddStream` 改用 `readChunk` 严格区分真正的 `io.EOF`，`ScanArchive` 核验 tar 全零结束块，源端 `packVolumeStream` 边打包边流式校验卷归档完整性。
+- 修复（P0）：启动失败时写入本地日志的容器最后 100 行输出、最后一行 `keyLine` 和健康检查输出此前会随整份日志一起脱敏上传，其中的普通业务文本无法靠正则隐藏，与“不上传容器业务数据”的承诺冲突。现在在 `logging.Logger` 引入本地专用隔离段（`LocalBlock`/`LocalPrintf`，并转义防伪造标记穿透），`ui.Failure` 区分屏幕本地细节 `Local` 与常规日志 `SafeError()`，`SanitizeForUpload` 入口整段剥离容器与健康检查自由文本，只保留结构化故障原因与退出码；上传确认提示同步展示脱敏后体积与本地日志路径。
+- 修复（P1）：目标机尚无同名 Docker 卷但 `local` 绑定卷（`o=bind, device=/路径`）的底层目录已有文件时，迁入以前按 `Existed=false` 直接写入覆盖原文件且回滚不恢复，双向共用写入者检测也漏判绑定卷底层目录。现在统一在单一来源 `preflight.Writes.VolumeDevices` 和 `spec.LocalBindPaths` 建模：预检同样拦截软链接与嵌套挂载并提示已有文件，迁出/迁入双向识别与直接 bind 重叠的写入者；目标机新建绑定卷但底层目录已存在时先建卷备份原目录再清空替换，回滚逆序先放回原文件再删卷且可幂等重入。
+- 修复（P1）：修正 `host.Held` 在 `flock` 返回非 `EWOULDBLOCK` 错误时误返回 `false` 的逻辑反转；记录迁入前检查时的容器快照，拦截下载期间新出现或被重建的同名容器避免静默替换；Compose 创建容器后逐个记下精确 `opCreated`（顺手修复 `ContainerSummary.Name()` 短 ID 越界），回滚 `undoRename`/`undoOldCompose` 遇到非本次事务创建的应急占位容器时保留该容器与备份并报告问题。
+- 修复（P1）：暴露 `docker.Client.Host()` 并传入 `compose.Detect`，通过 `cmd.Environ()` 固定 `DOCKER_HOST` 并清除 `DOCKER_CONTEXT`，防止活动 Docker CLI context 让 `docker compose` 连到另一个引擎；源端导出镜像前后双重核验 `ImageID`，并边导出边流式校验 tar 内 `manifest.json`/`index.json` 摘要，防止导出期间标签漂移产出错误版本。
+- 加固与观测：`readJournal` 读回后重跑 `opRules` 校验并禁止删除根目录或相对路径；迁入临时名 `runID` 改用 `crypto/rand` 随机字节；下载服务增加 `MaxHeaderBytes`、最大并发连接数（64）与错误日志限速；源端停机超时触发退出码 137 / OOMKilled 时显式警告，源容器重启后二次 inspect 确认未立刻崩溃退出；`TestEveryOpHandled` 同步覆盖 `splitPartial` 路由断言。
+- 发布门禁与监控：CI 接入 `worker` 测试与 QEMU `arm64`/`armv7` 静态二进制冒烟测试；`release.yml` 增加并发锁、同 SHA `ci`+`apps` 全绿强制门禁、`-race` 与 Worker 测试、草稿 Release 原子发布（半途失败自动清理草稿与远端 tag）及发布后产物校验；新增每日合成监控工作流 `.github/workflows/monitor.yml`；Worker 增加原子 `batch` 写入、按天/版本近 7 天统计表、`/report` ANSI/OSC 控制字符剥离和只读 `/health` 探活接口。
+
 ## v1.3.1
 
 集中排查并修复了一批真实场景下的高发迁移失败根因（Compose 高级用法、SELinux、非 root 权限、网络分组与依赖排序、公网 IP 探测与跨国断点续传、磁盘估算、1Panel 与特殊挂载），升级 Go 至 1.27.4，并新增失败点分布统计与经用户同意的脱敏错误日志上传。发布前结构体检（`internal/codecheck`）：896 个函数，认知复杂度中位 2 / 95% 19 / 99% 38 / 最大 64，最深嵌套 4 层，例外表仍仅保留原有 `spec Rebuild.Build`（零新增）。

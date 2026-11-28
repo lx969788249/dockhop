@@ -185,3 +185,32 @@ func TestApplyMetaModTimeBestEffort(t *testing.T) {
 		t.Fatalf("修改时间设不上不应算失败：%v", err)
 	}
 }
+
+// 归档刚好在两个完整成员之间被截断（连 tar 结尾全零块都丢了），即使上游返回干净的 io.EOF，
+// ScanArchive 也必须拒绝，避免静默丢掉后面的文件。
+func TestScanArchiveRejectsTruncatedAtEntryBoundary(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, m := range []member{
+		{name: "dockhop-data/", typ: tar.TypeDir, mode: 0o755},
+		{name: "dockhop-data/a.txt", typ: tar.TypeReg, body: "first", mode: 0o644},
+		{name: "dockhop-data/b.txt", typ: tar.TypeReg, body: "second", mode: 0o644},
+	} {
+		h := &tar.Header{Name: m.name, Typeflag: m.typ, Mode: m.mode, Size: int64(len(m.body)), ModTime: time.Unix(1700000000, 0)}
+		if err := tw.WriteHeader(h); err != nil {
+			t.Fatal(err)
+		}
+		if m.typ == tar.TypeReg {
+			tw.Write([]byte(m.body))
+		}
+	}
+	tw.Close()
+	// 完整 tar：dir header (512) + a header (512) + a data (512) = 1536 字节刚好截断在 b 之前。
+	raw := buf.Bytes()
+	if err := ScanArchive(bytes.NewReader(raw), "dockhop-data"); err != nil {
+		t.Fatalf("完整归档应通过：%v", err)
+	}
+	if err := ScanArchive(bytes.NewReader(raw[:1536]), "dockhop-data"); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("成员边界截断的归档必须被拒绝：%v", err)
+	}
+}

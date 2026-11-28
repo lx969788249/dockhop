@@ -30,7 +30,7 @@ func TestWriteSetIncludesProjectFiles(t *testing.T) {
 		t.Fatalf("要写的地方：%v %v", vols, dirs)
 	}
 	c := &docker.Container{Mounts: []docker.Mount{{Type: "bind", Source: "/srv/blog/config"}}}
-	if !spec.UsesData(c, vols, realPaths(dirs)) {
+	if !spec.UsesData(c, vols, realPaths(dirs), nil) {
 		t.Error("挂载了项目目录里的子目录，也算在用要写入的数据")
 	}
 }
@@ -305,4 +305,30 @@ func decideAndPrepare(t *testing.T, bundled, existing [][2]string, d preflight.D
 		ops = append(ops, string(e.Op))
 	}
 	return mg, touched, ops, err
+}
+
+// 迁入前检查时新服务器上还没有同名容器，但在下载迁移包期间被管理员新建了一个：
+// 默认模式下绝不能静默把它纳入替换范围，必须在改动之前按 errChanged 停下。
+func TestDecideRejectsContainerAppearingDuringDownload(t *testing.T) {
+	fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+		if req.URL.Path == "/containers/json" {
+			io.WriteString(w, `[{"Id":"late-web","Names":["/web"],"State":"running"}]`)
+			return true
+		}
+		return false
+	})
+	home := t.TempDir()
+	data := filepath.Join(home, "unpacked")
+	os.MkdirAll(filepath.Join(data, "containers"), 0o700)
+	os.WriteFile(filepath.Join(data, "containers", "web.json"), []byte(`{"Id":"src-web","Name":"/web","Config":{"Image":"nginx"}}`), 0o600)
+
+	r := testRun(t, Deps{Docker: fake.Client(), Home: home}, Options{})
+	chk := &checked{
+		plan:              &bundle.Plan{Containers: []bundle.PlanContainer{{Name: "web"}}},
+		checkedContainers: map[string]string{}, // 迁入前检查时新服务器上是空的
+	}
+	pkg := &bundleFiles{dataDir: data, m: &bundle.Manifest{Containers: []bundle.Container{{Name: "web"}}}}
+	if _, err := r.decide(context.Background(), chk, pkg); !errors.Is(err, errChanged) || !strings.Contains(err.Error(), "web") {
+		t.Fatalf("下载期间新出现的同名容器应报 errChanged，实际：%v", err)
+	}
 }

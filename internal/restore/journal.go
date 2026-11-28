@@ -273,8 +273,32 @@ func readJournal(dir string) ([]Entry, error) {
 		if _, ok := opRules[e.Op]; !ok {
 			return nil, fmt.Errorf("%w（第 %d 行：%q）", ErrJournalNewer, n, e.Op)
 		}
-		out = append(out, upgrade(e))
+		origOp := e.Op
+		e = upgrade(e)
+		if !validReadEntry(e, origOp) || !safeJournalPaths(e) {
+			return nil, fmt.Errorf("%w（第 %d 行）", ErrJournalDamaged, n)
+		}
+		out = append(out, e)
 	}
+}
+
+// validReadEntry 读回日志后复核升级后的记录：复用写入时的 opRules 约束，仅对 v1.2.5 升级而来的
+// opContents 在备份目录已不存在时允许 Meta 为空（见 upgrade 注释）。
+func validReadEntry(e Entry, origOp Op) bool {
+	if origOp == opBind && e.Op == opContents && e.Meta == nil {
+		return hasPath(e) && filepath.Dir(e.Backup) == e.Path
+	}
+	return opRules[e.Op].check(e)
+}
+
+// safeJournalPaths 复核会删改宿主机路径的日志记录：路径必须是绝对路径且绝不能是根目录 /，
+// 防止损坏或被篡改的事务日志在自动恢复时造成误删。
+func safeJournalPaths(e Entry) bool {
+	switch e.Op {
+	case opStage, opBind, opContents, opFile, opLink, opMkdir:
+		return filepath.IsAbs(e.Path) && filepath.Clean(e.Path) != "/"
+	}
+	return true
 }
 
 // upgrade 把以前的版本写的记录换成现在的写法。读旧日志只在这里处理：v1.2.7 及以前把原地换内容

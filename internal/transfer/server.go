@@ -90,6 +90,13 @@ func Listen(port int) (net.Listener, int, error) {
 	return nil, 0, fmt.Errorf("端口 %d 往后的 50 个端口都被占用了（%v）", port, lastErr)
 }
 
+const (
+	maxServerConns   = 64
+	maxHeaderBytes   = 64 << 10
+	logBurstPerMin   = 20
+	logRepeatMinWait = time.Second
+)
+
 // NewServer 在 ln 上用 HTTPS 提供下载（证书见 crypto.Link.ServerTLS）。notify 收到下载进度
 // 和迁入结果，可以为 nil。
 func NewServer(ln net.Listener, link crypto.Link, bundlePath, planPath string, notify func(Event), logf func(string, ...any)) (*Server, error) {
@@ -107,7 +114,7 @@ func NewServer(ln net.Listener, link crypto.Link, bundlePath, planPath string, n
 	if err != nil {
 		return nil, err
 	}
-	ln = tls.NewListener(ln, cfg)
+	ln = tls.NewListener(limitListener(ln, maxServerConns), cfg)
 	prefix := "/" + link.Token + "/"
 	s := &Server{link: link, prefix: prefix, bundlePath: bundlePath, planPath: planPath, size: st.Size(), notify: notify, logf: logf, ln: ln,
 		contact: time.Now()}
@@ -117,18 +124,78 @@ func NewServer(ln net.Listener, link crypto.Link, bundlePath, planPath string, n
 	mux.HandleFunc(prefix+"plan", s.contacted(s.servePlan))
 	mux.HandleFunc(prefix+"status", s.contacted(s.receiveStatus))
 	mux.HandleFunc(prefix+"alive", s.contacted(alive))
-	s.srv = &http.Server{Handler: s.logged(mux), ReadHeaderTimeout: 30 * time.Second,
-		// 连接层面的错误（扫描端口的程序常常握手到一半就断开）只写进日志，不打到屏幕上。
-		ErrorLog: log.New(logWriter(logf), "", 0)}
+	s.srv = &http.Server{
+		Handler:           s.logged(mux),
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    maxHeaderBytes,
+		// 连接层面的错误（扫描端口的程序常常握手到一半就断开）限速写进日志，不打到屏幕上，也防写爆磁盘。
+		ErrorLog: log.New(&rateLimitedLog{logf: logf}, "", 0),
+	}
 	return s, nil
 }
 
-// logWriter 把下载服务自己的错误写进 DockHop 的日志。
-type logWriter func(string, ...any)
+// rateLimitedLog 把下载服务自己的错误限速写进日志，防止公网端口扫描在迁移窗口内灌满磁盘。
+type rateLimitedLog struct {
+	mu      sync.Mutex
+	logf    func(string, ...any)
+	window  time.Time
+	count   int
+	last    time.Time
+	dropped int
+}
 
-func (f logWriter) Write(p []byte) (int, error) {
-	f("下载服务：%s", strings.TrimSpace(string(p)))
+func (l *rateLimitedLog) Write(p []byte) (int, error) {
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if now.Sub(l.window) >= time.Minute {
+		l.window, l.count = now, 0
+	}
+	if l.count >= logBurstPerMin && now.Sub(l.last) < logRepeatMinWait {
+		l.dropped++
+		return len(p), nil
+	}
+	if l.dropped > 0 {
+		l.logf("下载服务：（此前 1 秒内省略了 %d 条重复连接错误）", l.dropped)
+		l.dropped = 0
+	}
+	l.count++
+	l.last = now
+	l.logf("下载服务：%s", strings.TrimSpace(string(p)))
 	return len(p), nil
+}
+
+// limitListener 限制同时打开的 TCP 连接数，防止未认证扫描耗尽文件描述符导致新服务器连不上。
+func limitListener(ln net.Listener, max int) net.Listener {
+	return &connLimitListener{Listener: ln, sem: make(chan struct{}, max)}
+}
+
+type connLimitListener struct {
+	net.Listener
+	sem chan struct{}
+}
+
+func (l *connLimitListener) Accept() (net.Conn, error) {
+	l.sem <- struct{}{}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.sem
+		return nil, err
+	}
+	return &limitedConn{Conn: c, release: func() { <-l.sem }}, nil
+}
+
+type limitedConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *limitedConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.release)
+	return err
 }
 
 // Serve 开始提供下载，直到 Shutdown。

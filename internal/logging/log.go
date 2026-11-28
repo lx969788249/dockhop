@@ -51,6 +51,13 @@ func (l *Logger) Path() string {
 	return l.path
 }
 
+// 本地专用日志片段的边界标记：包含容器 stdout/stderr、健康检查输出等任意业务自由文本。
+// 它们完整保存在用户本机日志里方便排障，上传脱敏日志前由 SanitizeForUpload 整段剥离。
+const (
+	localBegin = "<<< DOCKHOP LOCAL-ONLY BEGIN >>>"
+	localEnd   = "<<< DOCKHOP LOCAL-ONLY END >>>"
+)
+
 // Printf 追加一行带时间的日志。
 func (l *Logger) Printf(format string, args ...any) {
 	if l == nil || l.f == nil {
@@ -63,6 +70,42 @@ func (l *Logger) Printf(format string, args ...any) {
 	for _, line := range strings.Split(strings.TrimRight(msg, "\n"), "\n") {
 		fmt.Fprintf(l.f, "[%s] %s\n", ts, line)
 	}
+}
+
+// LocalPrintf 追加一条仅保留在本地日志的记录（如容器输出摘要、健康检查输出），
+// 上传脱敏日志前会被整段剥离，绝不会离开本机。
+func (l *Logger) LocalPrintf(format string, args ...any) {
+	l.LocalBlock("", fmt.Sprintf(format, args...))
+}
+
+// LocalBlock 写入一段仅保留在本地日志的多行内容（如容器最后 100 行输出），
+// 上传脱敏日志前会被整段剥离。写入前会转义内容里可能出现的边界标记，防止伪造截断。
+func (l *Logger) LocalBlock(header, text string) {
+	if l == nil || l.f == nil {
+		return
+	}
+	clean := func(s string) string {
+		s = l.redactor.Redact(s)
+		s = strings.ReplaceAll(s, localBegin, "[local-marker]")
+		return strings.ReplaceAll(s, localEnd, "[local-marker]")
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ts := l.now().Format("15:04:05")
+	fmt.Fprintln(l.f, localBegin)
+	if header != "" {
+		fmt.Fprintf(l.f, "[%s] %s\n", ts, clean(header))
+	}
+	if trimmed := strings.TrimRight(clean(text), "\n"); trimmed != "" {
+		for _, line := range strings.Split(trimmed, "\n") {
+			if header == "" {
+				fmt.Fprintf(l.f, "[%s] %s\n", ts, line)
+			} else {
+				fmt.Fprintln(l.f, line)
+			}
+		}
+	}
+	fmt.Fprintln(l.f, localEnd)
 }
 
 // Block 原样写入一段多行内容（如环境信息），同样会隐藏秘密。

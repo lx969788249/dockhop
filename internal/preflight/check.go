@@ -296,14 +296,15 @@ type Options struct {
 
 // Writes 是按眼下的选择，这次迁入要写到新服务器上的东西（见 WritesOf）。
 type Writes struct {
-	Binds    []string             // 宿主机上的目录和文件（迁移计划里记的真实路径）
-	Projects []bundle.PlanProject // 要放文件的 Compose 项目：项目目录和项目目录外的文件
-	Volumes  []string             // 数据卷，包括匿名卷；检查时选了保留已有的不算
+	Binds         []string             // 宿主机上的目录和文件（迁移计划里记的真实路径）
+	Projects      []bundle.PlanProject // 要放文件的 Compose 项目：项目目录和项目目录外的文件
+	Volumes       []string             // 数据卷，包括匿名卷；检查时选了保留已有的不算
+	VolumeDevices map[string]string    // 本地绑定卷（local 驱动且 o 含 bind）的卷名 → 底层宿主机目录
 }
 
-// WritesOf 是按迁移计划，要迁入的容器（migrating）会写到新服务器上的东西：它们挂载的目录和数据卷，
-// 它们所在的 Compose 项目，以及装着项目目录的挂载目录（项目文件放在它里面，随它一起放回去）。跳过的
-// 容器独占的不算。迁入前检查和迁入都按它，不各算各的。
+// WritesOf 是按迁移计划，要迁入的容器（migrating）会写到新服务器上的东西：它们挂载的目录和数据卷
+// （含本地绑定卷的底层宿主机目录）、它们所在的 Compose 项目，以及装着项目目录的挂载目录。跳过的容器
+// 独占的不算。迁入前检查和迁入都按它，不各算各的。
 func WritesOf(plan *bundle.Plan, d *Decisions, migrating []bundle.PlanContainer) Writes {
 	usedV, usedB, projects := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, c := range migrating {
@@ -337,6 +338,12 @@ func WritesOf(plan *bundle.Plan, d *Decisions, migrating []bundle.PlanContainer)
 	for _, v := range plan.Volumes {
 		if usedV[v.Name] && !d.KeepVolume(v.Name) {
 			w.Volumes = append(w.Volumes, v.Name)
+			if dev := spec.LocalBindDevice(v.Driver, v.Opts); dev != "" {
+				if w.VolumeDevices == nil {
+					w.VolumeDevices = map[string]string{}
+				}
+				w.VolumeDevices[v.Name] = dev
+			}
 		}
 	}
 	return w
@@ -572,22 +579,52 @@ func existingProjectIssues(plan *bundle.Plan, d *Decisions, o Options, match Cou
 }
 
 // existingVolumeIssues 找出新服务器上已有的同名数据卷：迁移过来的数据会替换它；存储方式和旧服务器不同的
-// 问一下。
+// 问一下。对于 local 绑定卷（o=bind），即使新服务器上没有同名卷，只要底层宿主机目录已是软链接、有内容或
+// 挂着别的磁盘，也要按宿主机目录规则检查。
 func existingVolumeIssues(plan *bundle.Plan, t *Target, d *Decisions, usedVolumes map[string]bool, addIssue func(Issue)) {
 	for _, v := range plan.Volumes {
 		if !usedVolumes[v.Name] || d.KeepVolume(v.Name) || spec.IsAnonymousVolume(v.Name) {
 			continue
 		}
 		cur, ok := t.Volumes[v.Name]
-		if !ok {
+		if ok {
+			if driverOf(cur.Driver) != driverOf(v.Driver) || !maps.Equal(cur.Options, v.Opts) {
+				addIssue(Issue{Level: Ask, Kind: "volume_mismatch", Volume: v.Name,
+					Title: "新服务器已有同名数据卷 " + v.Name + "，但它的存储方式和旧服务器不同"})
+			} else {
+				addIssue(Issue{Level: Info, Kind: "volume_replace", Volume: v.Name,
+					Title: "数据卷 " + v.Name + " 已存在，迁移过来的数据会替换它（失败时放回原来的）"})
+			}
 			continue
 		}
-		if driverOf(cur.Driver) != driverOf(v.Driver) || !maps.Equal(cur.Options, v.Opts) {
-			addIssue(Issue{Level: Ask, Kind: "volume_mismatch", Volume: v.Name,
-				Title: "新服务器已有同名数据卷 " + v.Name + "，但它的存储方式和旧服务器不同"})
-		} else {
-			addIssue(Issue{Level: Info, Kind: "volume_replace", Volume: v.Name,
-				Title: "数据卷 " + v.Name + " 已存在，迁移过来的数据会替换它（失败时放回原来的）"})
+		if dev := spec.LocalBindDevice(v.Driver, v.Opts); dev != "" {
+			checkLocalBindDir(v.Name, dev, t, addIssue)
+		}
+	}
+}
+
+func checkLocalBindDir(volName, dev string, t *Target, addIssue func(Issue)) {
+	if t.Link != nil {
+		if dest := t.Link(dev); dest != "" {
+			addIssue(Issue{Level: Stop, Kind: "bind_link", Volume: volName, Title: LinkedBind(dev, dest),
+				Hint: "用不着这个软链接就删掉它；想让数据放在它指向的地方，删掉软链接后把那个目录挂载（mount --bind）到 " + dev + "。处理好之后重新运行迁入"})
+			return
+		}
+	}
+	if t.HasContent != nil && t.HasContent(dev) {
+		addIssue(Issue{Level: Info, Kind: "volume_replace", Volume: volName,
+			Title: fmt.Sprintf("数据卷 %s 绑定的目录 %s 已有文件，迁移过来的数据会替换它（失败时放回原来的）", volName, dev)})
+	}
+	if t.MountsUnder != nil {
+		switch inner, err := t.MountsUnder(dev); {
+		case err != nil:
+			addIssue(Issue{Level: Stop, Kind: "nested_mount", Volume: volName,
+				Title: "没法确认目录 " + dev + " 里面有没有挂着别的磁盘：" + err.Error(),
+				Hint:  "确认 /proc 可以读取后重新检查"})
+		case len(inner) > 0:
+			addIssue(Issue{Level: Stop, Kind: "nested_mount", Volume: volName,
+				Title: fmt.Sprintf("数据卷 %s 绑定的目录 %s 里面还挂着 %s：迁入要清空替换该目录，会连带动到挂在里面的东西", volName, dev, strings.Join(inner, "、")),
+				Hint:  "先把它们卸载（umount），或者挂到这个目录外面，再重新检查"})
 		}
 	}
 }
@@ -712,19 +749,52 @@ func digestIssues(t *Target, d *Decisions, containers []bundle.PlanContainer, ad
 // keptDataIssues 找出要迁入的容器（containers）里和保留下来的已有服务共用数据的。保留的服务（检查时
 // 选择了保留，或者 --existing skip）不迁入，但共用数据的其他容器迁入时会写入它的卷和目录，等于没保住
 // 它的数据。保留的服务用到的数据按新服务器上它实际挂载的、加上旧服务器上同名服务挂载的算。
+type pathOwner struct{ path, who string }
+
+func volBindDevices(plan *bundle.Plan, t *Target) map[string]string {
+	devs := map[string]string{}
+	for _, v := range plan.Volumes {
+		if dev := spec.LocalBindDevice(v.Driver, v.Opts); dev != "" {
+			devs[v.Name] = dev
+		}
+	}
+	for name, v := range t.Volumes {
+		if dev := spec.LocalBindDevice(v.Driver, v.Options); dev != "" {
+			devs[name] = dev
+		}
+	}
+	return devs
+}
+
+func keptOverlap(binds []pathOwner, p string) string {
+	if spec.IsSystemPath(p) {
+		return ""
+	}
+	real := host.RealPath(p)
+	for _, k := range binds {
+		if spec.PathsOverlap(real, k.path) {
+			return k.who
+		}
+	}
+	return ""
+}
+
 func keptDataIssues(plan *bundle.Plan, t *Target, d *Decisions, containers []bundle.PlanContainer, match Counterparts, addIssue func(Issue)) {
-	type owner struct{ path, who string }
+	volDev := volBindDevices(plan, t)
 	keptVolumes := map[string]string{} // 卷名 → 谁在用
-	var keptBinds []owner
+	var keptBinds []pathOwner
 	use := func(who string, vols, binds []string) {
 		for _, v := range vols {
 			if !spec.IsAnonymousVolume(v) {
 				keptVolumes[v] = who
 			}
+			if dev := volDev[v]; dev != "" && !spec.IsSystemPath(dev) {
+				keptBinds = append(keptBinds, pathOwner{host.RealPath(dev), who})
+			}
 		}
 		for _, b := range binds {
 			if !spec.IsSystemPath(b) {
-				keptBinds = append(keptBinds, owner{host.RealPath(b), who})
+				keptBinds = append(keptBinds, pathOwner{host.RealPath(b), who})
 			}
 		}
 	}
@@ -738,28 +808,12 @@ func keptDataIssues(plan *bundle.Plan, t *Target, d *Decisions, containers []bun
 			use(unit, tc.Volumes, tc.Binds)
 		}
 	}
-	// shared 返回容器 c 要写入的数据里，保留的服务也在用的第一份。
-	shared := func(c bundle.PlanContainer) (who, what string) {
-		for _, v := range c.Volumes {
-			if w, ok := keptVolumes[v]; ok && !d.KeepVolume(v) {
-				return w, "数据卷 " + v
-			}
-		}
-		for _, b := range c.Binds {
-			for _, k := range keptBinds {
-				if !spec.IsSystemPath(b) && spec.PathsOverlap(host.RealPath(b), k.path) {
-					return k.who, "目录 " + b
-				}
-			}
-		}
-		return "", ""
-	}
 	reported := map[string]bool{}
 	for _, c := range containers {
 		if reported[unitName(c)] {
 			continue
 		}
-		who, what := shared(c)
+		who, what := sharedWithKept(c, d, volDev, keptVolumes, keptBinds)
 		if who == "" {
 			continue
 		}
@@ -768,6 +822,28 @@ func keptDataIssues(plan *bundle.Plan, t *Target, d *Decisions, containers []bun
 			Title: fmt.Sprintf("%s 和保留的%s 共用%s，迁入会覆盖%s 正在用的数据", unitName(c), who, what, who),
 			Hint:  "把共用数据的服务一起跳过，或者替换保留的服务"})
 	}
+}
+
+func sharedWithKept(c bundle.PlanContainer, d *Decisions, volDev, keptVolumes map[string]string, keptBinds []pathOwner) (who, what string) {
+	for _, v := range c.Volumes {
+		if d.KeepVolume(v) {
+			continue
+		}
+		if w, ok := keptVolumes[v]; ok {
+			return w, "数据卷 " + v
+		}
+		if dev := volDev[v]; dev != "" {
+			if w := keptOverlap(keptBinds, dev); w != "" {
+				return w, "数据卷 " + v + "（目录 " + dev + "）"
+			}
+		}
+	}
+	for _, b := range c.Binds {
+		if w := keptOverlap(keptBinds, b); w != "" {
+			return w, "目录 " + b
+		}
+	}
+	return "", ""
 }
 
 // unitName 是迁移时的单位：Compose 项目里的容器跟着项目走。

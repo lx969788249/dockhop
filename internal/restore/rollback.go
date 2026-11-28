@@ -67,23 +67,34 @@ func (u *undo) rollback(ctx context.Context, entries []Entry) []string {
 	return problems
 }
 
-// stopWriters 是回滚的第 1 遍：删除这次新建的容器，停下临时停过、又被启动了的容器。
-func (u *undo) stopWriters(ctx context.Context, entries []Entry, note func(string, ...any)) {
-	// 原有的容器（临时停下的、改名备份的、随 Compose 项目备份的），包括上次回滚已经重建的原有 Compose
-	// 容器（opRebuilt）：都不能当成这次新建的删掉。
-	oldIDs := map[string]bool{}
-	created := map[string]bool{} // 建好了、记下了 ID 的新容器（见 opCreated）
+// journalOwnership 从事务日志汇总三类容器归属，供第 1 遍和第 3 遍共同遵守：
+//   - oldIDs：新服务器上原有的容器（含上次回滚已重建的），绝不能当成新容器删掉；
+//   - createdIDs：本次事务确切创建并记下 ID 的容器（独立容器和 Compose 容器）；
+//   - createdByName：已经记下 opCreated 的独立容器名；
+//   - composeCreated：已经记下新建容器 ID 的 Compose 项目名（不再按项目标签盲删）。
+func journalOwnership(entries []Entry) (oldIDs, createdIDs, createdByName, composeCreated map[string]bool) {
+	oldIDs, createdIDs, createdByName, composeCreated = map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, e := range entries {
 		switch e.Op {
 		case opStop, opRename, opRebuilt:
 			oldIDs[e.ID] = true
 		case opCreated:
-			created[e.Name] = true
+			createdIDs[e.ID] = true
+			createdByName[e.Name] = true
+			if len(e.Names) > 0 && e.Names[0] != "" {
+				composeCreated[e.Names[0]] = true
+			}
 		}
 		for _, o := range e.Old {
 			oldIDs[o.ID] = true
 		}
 	}
+	return oldIDs, createdIDs, createdByName, composeCreated
+}
+
+// stopWriters 是回滚的第 1 遍：删除这次新建的容器，停下临时停过、又被启动了的容器。
+func (u *undo) stopWriters(ctx context.Context, entries []Entry, note func(string, ...any)) {
+	oldIDs, _, created, composeCreated := journalOwnership(entries)
 	u.screen.Note("删除这次新建的容器")
 	for i := len(entries) - 1; i >= 0; i-- {
 		e := entries[i]
@@ -102,7 +113,9 @@ func (u *undo) stopWriters(ctx context.Context, entries []Entry, note func(strin
 		case opComposeOld:
 			u.restopOldCompose(ctx, e, note)
 		case opComposeUp:
-			u.removeComposeUp(ctx, e, oldIDs, note)
+			if !composeCreated[e.Name] {
+				u.removeComposeUp(ctx, e, oldIDs, note)
+			}
 		case opStart, opRename, opOldImages, opVolume, opStage, opBind, opContents, opLink, opFile, opMkdir, opNetwork,
 			opImages, opTag, opRebuilt, opCommit, opPartialCommit:
 			// 这一遍不用管：数据在第 2 遍，原来的服务在第 3 遍，opRebuilt 在最前面已经看过
@@ -187,9 +200,18 @@ func (u *undo) bringBackOld(ctx context.Context, entries []Entry, start bool, no
 			rebuilt[e.Name] = e.ID
 		}
 	}
+	_, createdIDs, _, composeCreated := journalOwnership(entries)
+	oldProject := map[string]string{}
+	for _, e := range entries {
+		if e.Op == opComposeOld {
+			for _, o := range e.Old {
+				oldProject[o.Name] = e.Name
+			}
+		}
+	}
 	for i := len(entries) - 1; i >= 0; i-- {
 		if entries[i].Op == opRename {
-			u.undoRename(ctx, entries[i], note)
+			u.undoRename(ctx, entries[i], createdIDs, note)
 		}
 	}
 	type revive struct {
@@ -205,7 +227,8 @@ func (u *undo) bringBackOld(ctx context.Context, entries []Entry, start bool, no
 	}
 	for _, o := range dependencyOrder(olds, func(o OldContainer) string { return o.Name },
 		func(o OldContainer) []string { return depsOf(conf[o.Name]) }) {
-		if id := u.undoOldCompose(ctx, o, rebuilt[o.Name], images[o.ID], nameIn(oldNames), note); id != "" {
+		proj := oldProject[o.Name]
+		if id := u.undoOldCompose(ctx, o, rebuilt[o.Name], images[o.ID], nameIn(oldNames), createdIDs, composeCreated[proj], proj, note); id != "" {
 			revives = append(revives, revive{o.Name, id, o.State, depsOf(conf[o.Name])})
 		}
 	}
@@ -380,7 +403,8 @@ func (u *undo) removeHelper(ctx context.Context, e Entry, note func(string, ...a
 	}
 }
 
-// removeComposeUp 删除 Compose 项目这次新建的容器；原有的（oldIDs）留着，第 3 遍放回去。
+// removeComposeUp 兜底删除没来得及记下 opCreated 就中断的 Compose 项目容器；原有的（oldIDs）
+// 与记录时间之前已存在的容器不删。
 func (u *undo) removeComposeUp(ctx context.Context, e Entry, oldIDs map[string]bool, note func(string, ...any)) {
 	list, err := u.dc.ContainersByLabel(ctx, "com.docker.compose.project="+e.Name)
 	if err != nil {
@@ -390,6 +414,12 @@ func (u *undo) removeComposeUp(ctx context.Context, e Entry, oldIDs map[string]b
 	for _, c := range list {
 		if oldIDs[c.ID] {
 			continue
+		}
+		if !e.Time.IsZero() {
+			if full, _, ierr := u.dc.InspectContainer(ctx, c.ID); ierr == nil && !full.Created.IsZero() && !full.Created.After(e.Time) {
+				u.logf("回滚：Compose 容器 %s 在迁入启动项目之前就存在，不是这次建的，没有删除", c.Name())
+				continue
+			}
 		}
 		if err := u.dc.RemoveContainerAndVolumes(ctx, c.ID); err != nil && !docker.IsNotFound(err) {
 			note("Compose 项目 %s 的新容器 %s 没能删除：%v", e.Name, c.Name(), err)
@@ -420,51 +450,66 @@ func (u *undo) removeComposeNetworks(ctx context.Context, e Entry, note func(str
 func (u *undo) undoVolume(ctx context.Context, e Entry, note func(string, ...any)) {
 	_, err := u.dc.InspectVolume(ctx, e.Name)
 	exists := err == nil
-	if !e.Existed {
-		if exists {
-			if err := u.dc.RemoveVolume(ctx, e.Name); err != nil && !docker.IsNotFound(err) {
-				note("本次新建的数据卷 %s 没能删除：%v", e.Name, err)
+	if e.Backup != "" {
+		if !exists {
+			if !e.Existed {
+				if _, serr := os.Stat(e.Backup); errors.Is(serr, os.ErrNotExist) {
+					return // 新建的绑定卷已在上次回滚中放回原目录并删卷，幂等跳过
+				}
 			}
+			note("数据卷 %s 不见了，没法放回原来的数据", e.Name)
+			return
 		}
-		return
+		if !u.restoreVolumeBackup(ctx, e, note) {
+			return
+		}
 	}
-	if !exists {
-		note("数据卷 %s 不见了，没法放回原来的数据", e.Name)
-		return
+	if !e.Existed && exists {
+		if err := u.dc.RemoveVolume(ctx, e.Name); err != nil && !docker.IsNotFound(err) {
+			note("本次新建的数据卷 %s 没能删除：%v", e.Name, err)
+		}
 	}
+}
+
+func (u *undo) restoreVolumeBackup(ctx context.Context, e Entry, note func(string, ...any)) bool {
 	f, err := os.Open(e.Backup)
 	if errors.Is(err, os.ErrNotExist) {
-		return // 已经放回去了（之前撤销过）：放回之后备份就删了，日志里有这一条时备份一定已经存好
+		return true // 已经放回去了（之前撤销过）：放回之后备份就删了，日志里有这一条时备份一定已经存好
 	}
 	if err != nil {
 		note("数据卷 %s 的备份读不到：%v", e.Name, err)
-		return
+		return false
 	}
 	defer f.Close()
 	if err := bundle.ScanArchive(f, "dockhop-data"); err != nil {
 		note("数据卷 %s 的备份有问题：%v", e.Name, err)
-		return
+		return false
 	}
 	_, _ = f.Seek(0, 0)
 	if err := u.vio.replace(ctx, e.Name, f); err != nil {
 		note("数据卷 %s 没能放回原来的数据：%v", e.Name, err)
-		return
+		return false
 	}
 	// 放回之后删掉备份，和放回去的目录、文件一样：这次回滚做完、还没来得及删除回滚资料就被结束时，
 	// 下次再回滚不会把这之后（原来的服务已经重新启动）写进卷里的数据又改回去。
 	if err := os.Remove(e.Backup); err != nil {
 		u.logf("回滚：数据卷 %s 的备份没能删除：%v", e.Name, err)
 	}
+	return true
 }
 
 // undoRename 让改名备份的旧容器回到原来的名字、接回原来的网络（和固定 IP）。可以重复执行，
-// 不管上次做到哪一步：备份还在就改回原名；已经叫回原名的（记下了还没来得及改名，或者上次回滚
-// 改回原名后被中断）不用改。最后都按记下的网络补上，已经接上的跳过。
-func (u *undo) undoRename(ctx context.Context, e Entry, note func(string, ...any)) {
+// 不管上次做到哪一步：备份还在就改回原名；已经叫回原名的不用改。若原名被非本次事务创建的容器
+// （例如崩溃后管理员手工应急建的容器）占用，绝不删掉它，同时保留旧容器备份交由人工处理。
+func (u *undo) undoRename(ctx context.Context, e Entry, createdIDs map[string]bool, note func(string, ...any)) {
 	_, _, err := u.dc.InspectContainer(ctx, e.Backup)
 	switch {
 	case err == nil:
 		if c, _, err := u.dc.InspectContainer(ctx, e.Name); err == nil && c.ID != e.ID {
+			if !createdIDs[c.ID] {
+				note("旧容器 %s 的名字已被其他容器（%s）占用，为避免误删应急容器没有移除它；旧容器备份仍保留在 %s", e.Name, shortContainerID(c.ID), e.Backup)
+				return
+			}
 			_ = u.dc.RemoveContainerAndVolumes(ctx, c.ID)
 		}
 		if err := u.dc.RenameContainer(ctx, e.ID, e.Name); err != nil {
@@ -481,6 +526,26 @@ func (u *undo) undoRename(ctx context.Context, e Entry, note func(string, ...any
 		}
 	}
 	reconnect(ctx, u.dc, e.ID, e.Networks, note, e.Name)
+}
+
+func shortContainerID(id string) string {
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
+}
+
+func isForeignOccupant(c *docker.Container, hasCreated bool, proj, wantImage string) bool {
+	if hasCreated {
+		return true
+	}
+	if p := c.Config.Labels["com.docker.compose.project"]; p != "" && proj != "" && p != proj {
+		return true
+	}
+	if c.Image != "" && wantImage != "" && c.Image != wantImage {
+		return true
+	}
+	return false
 }
 
 // reconnect 按记录重新连上网络（包括固定 IP 和别名）。
@@ -525,7 +590,7 @@ func reconnect(ctx context.Context, dc *docker.Client, id string, raw json.RawMe
 // undoOldCompose 按记录原样重建新服务器上原有的 Compose 容器（不启动，启动见 rollback），
 // 返回它的 ID；没能重建时为空。rebuilt 是上次回滚重建它之后的 ID（见 opRebuilt）。nameOf 把配置里
 // 引用的旧 ID 换成名字。
-func (u *undo) undoOldCompose(ctx context.Context, o OldContainer, rebuilt, image string, nameOf func(string) string, note func(string, ...any)) string {
+func (u *undo) undoOldCompose(ctx context.Context, o OldContainer, rebuilt, image string, nameOf func(string) string, createdIDs map[string]bool, hasCreated bool, proj string, note func(string, ...any)) string {
 	// 还没被删除，或者上次回滚已经重建过（之后可能已经运行、写过东西）：只需恢复状态。
 	for _, ref := range []string{o.ID, rebuilt} {
 		if ref == "" {
@@ -535,11 +600,6 @@ func (u *undo) undoOldCompose(ctx context.Context, o OldContainer, rebuilt, imag
 			return c.ID
 		}
 	}
-	// 占着这个名字的是迁入的容器，或者上次回滚重建、没来得及记下的。删掉它不会删掉原来的匿名卷：
-	// 重建时按名字挂上它们（见 spec.Rebuild 的 KeepVolumes），Docker 不删按名字挂着的卷。
-	if c, _, err := u.dc.InspectContainer(ctx, o.Name); err == nil {
-		_ = u.dc.RemoveContainerAndVolumes(ctx, c.ID)
-	}
 	var src struct {
 		Image  string `json:"Image"`
 		Config struct {
@@ -547,6 +607,16 @@ func (u *undo) undoOldCompose(ctx context.Context, o OldContainer, rebuilt, imag
 		} `json:"Config"`
 	}
 	_ = json.Unmarshal(o.Raw, &src)
+	// 第 1 遍已经按 ID 删掉了本次迁入新建的容器；若原名仍被不属于本次事务的容器占用，
+	// 仅在“尚未记录 opCreated 且该容器不与原服务身份冲突（上次回滚重建但未落盘）”时才替换，
+	// 其余情况（例如崩溃后管理员手工创建的应急容器）绝不误删。
+	if c, _, err := u.dc.InspectContainer(ctx, o.Name); err == nil {
+		if !createdIDs[c.ID] && isForeignOccupant(c, hasCreated, proj, src.Image) {
+			note("原来的容器 %s 的名字已被其他容器（%s）占用，为避免误删没有移除它，请确认后手动处理", o.Name, shortContainerID(c.ID))
+			return ""
+		}
+		_ = u.dc.RemoveContainerAndVolumes(ctx, c.ID)
+	}
 	if image == "" {
 		// 没有改动、没存回滚镜像：用原来的镜像。标签还指向同一个镜像时用名字（看起来和原来
 		// 一样）；否则按 ID。containerd 存储里容器记的 ID 不一定能直接当镜像用，都不行时用名字。

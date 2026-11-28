@@ -19,14 +19,20 @@ import (
 	"github.com/lx969788249/dockhop/internal/ui"
 )
 
-// stoppedDocker 是容器都停着的假 Docker（见 dockertest）；返回的函数列出启动过哪些容器。
+// stoppedDocker 是容器最初停着、被启动后变为运行中的假 Docker；返回的函数列出启动过哪些容器。
 func stoppedDocker(t *testing.T) (*docker.Client, func() []string) {
 	t.Helper()
+	running := false
 	fake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
 		switch {
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
-			io.WriteString(w, `{"Id":"abc","Name":"/web","State":{"Status":"exited","Running":false}}`)
+			if running {
+				io.WriteString(w, `{"Id":"abc","Name":"/web","State":{"Status":"running","Running":true}}`)
+			} else {
+				io.WriteString(w, `{"Id":"abc","Name":"/web","State":{"Status":"exited","Running":false}}`)
+			}
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/start"):
+			running = true
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			http.NotFound(w, r)
@@ -232,5 +238,25 @@ func TestRecoverInterruptedKeepsBrokenRecord(t *testing.T) {
 	}
 	if len(started()) != 0 {
 		t.Errorf("不应启动任何容器：%v", started())
+	}
+}
+
+// Docker 接受 /start 后容器若立刻退出，restoreStates 不能误报“已恢复”并删除停机记录。
+func TestRestoreStatesDetectsImmediateExit(t *testing.T) {
+	fake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
+			io.WriteString(w, `{"Id":"abc","Name":"/web","State":{"Status":"exited","Running":false,"ExitCode":1}}`)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/start"):
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			return false
+		}
+		return true
+	})
+	var out bytes.Buffer
+	failed := restoreStates(context.Background(), fake.Client(), []StoppedContainer{{Name: "web", ID: "abc", State: "running"}}, ui.New(&out, false, nil))
+	if len(failed) != 1 || failed[0] != "web" {
+		t.Fatalf("启动后立刻退出的源容器应判为恢复失败，实际：%v", failed)
 	}
 }

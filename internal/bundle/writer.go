@@ -78,6 +78,8 @@ func (w *Writer) AddJSON(name string, v any) error {
 }
 
 // AddStream 把一条事先不知道长度的数据流分段写成 prefix/part-000001……，返回段数和总字节数。
+// 只有上游明确返回 io.EOF 才算正常结束；上游返回 io.ErrUnexpectedEOF（如连接中途断开）会原样报错，
+// 绝不会和合法的最后一段混为一谈。
 func (w *Writer) AddStream(prefix string, r io.Reader) (int, int64, error) {
 	if w.buf == nil {
 		w.buf = make([]byte, PartSize)
@@ -85,7 +87,7 @@ func (w *Writer) AddStream(prefix string, r io.Reader) (int, int64, error) {
 	parts := 0
 	var total int64
 	for {
-		n, err := io.ReadFull(r, w.buf)
+		n, err := readChunk(r, w.buf)
 		if n > 0 {
 			parts++
 			if herr := w.AddBytes(PartName(prefix, parts), w.buf[:n]); herr != nil {
@@ -93,15 +95,26 @@ func (w *Writer) AddStream(prefix string, r io.Reader) (int, int64, error) {
 			}
 			total += int64(n)
 		}
-		switch err {
-		case nil:
-			continue
-		case io.EOF, io.ErrUnexpectedEOF:
+		if err == io.EOF {
 			return parts, total, nil
-		default:
+		}
+		if err != nil {
 			return parts, total, err
 		}
 	}
+}
+
+// readChunk 尽量填满 buf；一旦上游返回错误（含 io.EOF 与 io.ErrUnexpectedEOF）立即原样返回。
+func readChunk(r io.Reader, buf []byte) (int, error) {
+	n := 0
+	for n < len(buf) {
+		m, err := r.Read(buf[n:])
+		n += m
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
 }
 
 // Close 写完迁移包：结束 tar、压缩和加密。

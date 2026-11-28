@@ -975,3 +975,52 @@ func TestEvaluateNestedMounts(t *testing.T) {
 		}
 	}
 }
+
+// 目标机没有同名 Docker 卷，但 local 绑定卷（o=bind, device=/srv/bindvol）的底层目录已是软链接、
+// 有既有文件、含嵌套挂载，或与保留容器的直接 bind 挂载重叠时，迁入前检查都要一并发现。
+func TestEvaluateLocalBindVolumeBackingDir(t *testing.T) {
+	p := testPlan()
+	p.Containers[0].Volumes = []string{"bindvol"}
+	p.Volumes = append(p.Volumes, bundle.PlanVolume{
+		Name: "bindvol", Driver: "local", Bytes: 1 << 20,
+		Opts: map[string]string{"type": "none", "o": "bind", "device": "/srv/bindvol"},
+	})
+
+	// 1) 已有内容：提示会替换（失败时放回原来的）
+	tg := testTarget()
+	tg.HasContent = func(path string) bool { return path == "/srv/bindvol" }
+	if i := find(Evaluate(p, tg, &Decisions{}, Options{}), "volume_replace"); i == nil || i.Level != Info || !strings.Contains(i.Title, "/srv/bindvol") {
+		t.Errorf("绑定卷底层目录已有文件时应提示会替换：%+v", i)
+	}
+
+	// 2) 底层目录是软链接：停下
+	tg = testTarget()
+	tg.Link = func(path string) string {
+		if path == "/srv/bindvol" {
+			return "/mnt/real"
+		}
+		return ""
+	}
+	if i := find(Evaluate(p, tg, &Decisions{}, Options{}), "bind_link"); i == nil || i.Level != Stop {
+		t.Errorf("绑定卷底层目录是软链接时应停下：%+v", i)
+	}
+
+	// 3) 底层目录里有嵌套挂载：停下
+	tg = testTarget()
+	tg.MountsUnder = func(path string) ([]string, error) {
+		if path == "/srv/bindvol" {
+			return []string{"/srv/bindvol/sub"}, nil
+		}
+		return nil, nil
+	}
+	if i := find(Evaluate(p, tg, &Decisions{}, Options{}), "nested_mount"); i == nil || i.Level != Stop {
+		t.Errorf("绑定卷底层目录含嵌套挂载时应停下：%+v", i)
+	}
+
+	// 4) 保留的已有容器直接 bind 挂载同一目录：应报 skip_with_data
+	tg = testTarget()
+	tg.Containers["old"] = TargetContainer{State: "running", Binds: []string{"/srv/bindvol"}}
+	if i := find(Evaluate(p, tg, &Decisions{SkipContainers: []string{"old"}}, Options{}), "skip_with_data"); i == nil || i.Level != Ask {
+		t.Errorf("绑定卷底层目录与保留容器的 bind 重叠时应报 skip_with_data：%+v", i)
+	}
+}

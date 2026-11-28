@@ -22,6 +22,11 @@ type Logger interface {
 	Printf(format string, args ...any)
 }
 
+// localLogger 是可选扩展：支持写入“仅留在本地日志、上传前整段剥离”的细节（如容器最后一行输出）。
+type localLogger interface {
+	LocalPrintf(format string, args ...any)
+}
+
 type nopLogger struct{}
 
 func (nopLogger) Printf(string, ...any) {}
@@ -29,6 +34,7 @@ func (nopLogger) Printf(string, ...any) {}
 // Failure 是一步没能做下去的原因。迁入、迁出的逻辑出错时返回它，不自己显示，由步骤那一层用 StepFailed 显示：
 //   - Reason 是给用户看的一句话；Err 是出错的细节（Docker、文件……的错误），显示时接在 Reason 后面，
 //     没有 Reason 时只显示它（它本身就是给用户看的话）；
+//   - Local 是仅限本机展示与本地日志的细节（例如容器最后一行 stdout/stderr），不会进入可上传的诊断日志；
 //   - Hint 是建议，写在结果摘要里；
 //   - Kind 是哪一种情况，不显示：要分情况处理的地方和测试按它判断（errors.Is）。
 //
@@ -36,20 +42,65 @@ func (nopLogger) Printf(string, ...any) {}
 type Failure struct {
 	Kind   error
 	Reason string
+	Local  string
 	Err    error
 	Hint   string
 }
 
-// Error 是显示出来的原因：Reason，出错的细节和它不一样时接在后面。
+// Error 是显示出来的原因：Reason（及 Err），有 Local 时接在后面供本地排查。
 func (f *Failure) Error() string {
+	var base string
 	switch {
 	case f.Err == nil || f.Err.Error() == f.Reason:
+		base = f.Reason
+	case f.Reason == "":
+		base = f.Err.Error()
+	default:
+		base = f.Reason + "：" + f.Err.Error()
+	}
+	if f.Local == "" {
+		return base
+	}
+	if base == "" {
+		return f.Local
+	}
+	return base + "，" + f.Local
+}
+
+// SafeError 是不含本地自由文本（Local）的报错原因，可安全记入常规诊断日志。
+func (f *Failure) SafeError() string {
+	switch {
+	case f.Err == nil || SafeError(f.Err) == f.Reason:
 		return f.Reason
 	case f.Reason == "":
-		return f.Err.Error()
+		return SafeError(f.Err)
 	default:
-		return f.Reason + "：" + f.Err.Error()
+		return f.Reason + "：" + SafeError(f.Err)
 	}
+}
+
+// SafeError 返回 err 不含 Local 自由文本的报错文字。
+func SafeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var f *Failure
+	if errors.As(err, &f) {
+		return f.SafeError()
+	}
+	return err.Error()
+}
+
+// LocalOf 返回 err 链里第一段仅限本地展示/日志的细节（如容器最后一行输出）。
+func LocalOf(err error) string {
+	var f *Failure
+	for errors.As(err, &f) {
+		if f.Local != "" {
+			return f.Local
+		}
+		err = f.Err
+	}
+	return ""
 }
 
 // Unwrap 让 errors.Is、errors.As 认得出类别和出错的原因。
@@ -373,10 +424,28 @@ func (s *Screen) StepFailed(err error) {
 		return
 	}
 	if s.ctx != nil && s.ctx.Err() != nil {
-		s.log.Printf("被打断：%s", err)
+		s.log.Printf("被打断：%s", SafeError(err))
 		return
 	}
-	s.Error(err.Error(), HintOf(err))
+	s.recordError(err.Error(), SafeError(err), LocalOf(err), HintOf(err))
+}
+
+// recordError 把失败原因显示在屏幕上，同时把不含容器自由文本的 safeReason 写入常规日志，
+// 仅限本机的 local 细节写入本地专用日志段。
+func (s *Screen) recordError(display, safeReason, local, hint string) {
+	s.logFailure(safeReason, hint)
+	if local != "" {
+		if ll, ok := s.log.(localLogger); ok {
+			ll.LocalPrintf("失败细节（仅本地）：%s", local)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failure == nil {
+		s.failure = &Failure{Reason: display, Hint: hint}
+	}
+	s.clearLine()
+	s.keep(s.color(red, "✗") + " " + display)
 }
 
 // HintOf 是 err 里的建议：第一个有建议的 *Failure 的（外层只把别的错误包成 *Failure、没给建议时，用它包着的）。

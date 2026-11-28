@@ -17,10 +17,31 @@ const REPO = "https://github.com/lx969788249/dockhop";
 
 const POINT_RE = /^(in|out):[a-z_]{1,24}$/;
 const PLATFORM_RE = /^[a-z0-9_/-]{1,32}$/;
+const VERSION_RE = /^[0-9A-Za-z._-]{1,24}$/;
 const MAX_REPORT_BODY = 96 * 1024;
 const MAX_REPORT_LOG = 64 * 1024;
 const MAX_REPORTS_KEEP = 500;
 const REPORT_TTL_DAYS = 30;
+const RECENT_DAYS = 7;
+
+// 剥离 ANSI/OSC 终端转义序列及 C0 控制字符（保留换行和制表符），防止维护者用 wrangler 查看 D1 日志时触发终端注入。
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const ANSI_ESC_RE = /\x1b[@-Z\\-_]/g;
+const CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+
+function stripControlChars(s) {
+  return s.replace(ANSI_OSC_RE, "").replace(ANSI_CSI_RE, "").replace(ANSI_ESC_RE, "").replace(CTRL_RE, "");
+}
+
+function clientVersion(ua) {
+  const v = ua.slice("DockHop/".length).trim().slice(0, 24);
+  return VERSION_RE.test(v) ? v : "unknown";
+}
+
+function utcDay(now = new Date()) {
+  return now.toISOString().slice(0, 10);
+}
 
 // 命令行工具：curl、wget、PowerShell 之类。其他（浏览器）一律跳到项目页。
 const isCLI = (ua) => /^(curl|wget|fetch|libfetch|httpie|python-requests|go-http-client|powershell)/i.test(ua) || ua === "";
@@ -48,6 +69,9 @@ export default {
     }
     if (url.pathname === "/stats") {
       return stats(env);
+    }
+    if (url.pathname === "/health") {
+      return health(env);
     }
     const cli = isCLI(request.headers.get("user-agent") ?? "");
     if (url.pathname !== "/" && url.pathname !== "/run.sh") {
@@ -112,12 +136,26 @@ async function allowClient(request, env) {
   return { ok: true, status: 200, ua };
 }
 
-// bump 把一个次数加 1（column 是 n：成功完成迁移的次数，或者 failed：迁移失败的次数）。出了问题
-// （例如免费额度用完）返回 503，程序不管结果。
+// bump 把成功次数加 1，并按天与版本汇总（原子 batch 写入；新表尚未迁移时自动降级到只更新 counter）。
 async function bump(request, env, column) {
   try {
-    if ((await allowClient(request, env)).ok) {
-      await env.DB.prepare(`UPDATE counter SET ${column} = ${column} + 1`).run();
+    const auth = await allowClient(request, env);
+    if (auth.ok) {
+      const updateCounter = env.DB.prepare(`UPDATE counter SET ${column} = ${column} + 1`);
+      const day = utcDay();
+      const version = clientVersion(auth.ua);
+      const updateDaily = env.DB.prepare(
+        "INSERT INTO daily_stats (day, version, n, failed) VALUES (?, ?, 1, 0) ON CONFLICT(day, version) DO UPDATE SET n = n + 1"
+      ).bind(day, version);
+      if (typeof env.DB.batch === "function") {
+        try {
+          await env.DB.batch([updateCounter, updateDaily]);
+        } catch {
+          await updateCounter.run();
+        }
+      } else {
+        await updateCounter.run();
+      }
     }
     return new Response(null, { status: 204 });
   } catch {
@@ -125,10 +163,11 @@ async function bump(request, env, column) {
   }
 }
 
-// recordFailed 记录一次失败，可选携带 JSON {"point":"in:start"}（兼容旧版空请求体）。
+// recordFailed 原子记录一次失败、错误点分布及按天/版本维度汇总（兼容旧版空请求体及未迁移 D1）。
 async function recordFailed(request, env) {
   try {
-    if (!(await allowClient(request, env)).ok) {
+    const auth = await allowClient(request, env);
+    if (!auth.ok) {
       return new Response(null, { status: 204 });
     }
     let point = "";
@@ -143,14 +182,43 @@ async function recordFailed(request, env) {
     } catch {
       // 旧版客户端发空请求体或非 JSON 时忽略，照常记总失败数
     }
-    await env.DB.prepare("UPDATE counter SET failed = failed + 1").run();
-    if (point) {
+    const day = utcDay();
+    const version = clientVersion(auth.ua);
+    const updateCounter = env.DB.prepare("UPDATE counter SET failed = failed + 1");
+    const updatePoint = point
+      ? env.DB.prepare("INSERT INTO failure_points (point, n) VALUES (?, 1) ON CONFLICT(point) DO UPDATE SET n = n + 1").bind(point)
+      : null;
+    const updateDaily = env.DB.prepare(
+      "INSERT INTO daily_stats (day, version, n, failed) VALUES (?, ?, 0, 1) ON CONFLICT(day, version) DO UPDATE SET failed = failed + 1"
+    ).bind(day, version);
+    const updateVerPoint = point
+      ? env.DB.prepare(
+          "INSERT INTO version_failure_points (version, point, n) VALUES (?, ?, 1) ON CONFLICT(version, point) DO UPDATE SET n = n + 1"
+        ).bind(version, point)
+      : null;
+
+    if (typeof env.DB.batch === "function") {
+      const full = [updateCounter, updateDaily];
+      if (updatePoint) full.push(updatePoint, updateVerPoint);
       try {
-        await env.DB.prepare(
-          "INSERT INTO failure_points (point, n) VALUES (?, 1) ON CONFLICT(point) DO UPDATE SET n = n + 1"
-        )
-          .bind(point)
-          .run();
+        await env.DB.batch(full);
+        return new Response(null, { status: 204 });
+      } catch {
+        // 新版按天/版本表尚未迁移时，降级到 counter + failure_points，仍保持原子写入
+        if (updatePoint) {
+          try {
+            await env.DB.batch([updateCounter, updatePoint]);
+            return new Response(null, { status: 204 });
+          } catch {
+            // failure_points 也尚未迁移时退回只更新 counter
+          }
+        }
+      }
+    }
+    await updateCounter.run();
+    if (updatePoint) {
+      try {
+        await updatePoint.run();
       } catch {
         // 新表尚未迁移时不拖累主计数
       }
@@ -185,11 +253,11 @@ async function recordReport(request, env) {
     if (typeof data?.log !== "string" || data.log.trim() === "") {
       return text("缺少日志内容\n", 400);
     }
-    const version = auth.ua.slice("DockHop/".length).trim().slice(0, 32);
+    const version = clientVersion(auth.ua);
     const mode = data.mode === "out" || data.mode === "in" ? data.mode : "";
     const point = typeof data.point === "string" && POINT_RE.test(data.point) ? data.point : "";
     const platform = typeof data.platform === "string" && PLATFORM_RE.test(data.platform) ? data.platform : "";
-    const log = data.log.slice(0, MAX_REPORT_LOG);
+    const log = stripControlChars(data.log).slice(0, MAX_REPORT_LOG);
     const id = reportID();
     const createdAt = new Date().toISOString();
 
@@ -223,7 +291,17 @@ function reportID() {
   return "R-" + Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 }
 
-// stats 显示成功、失败的次数、成功率、失败错误点分布和已收到的脱敏日志份数。
+// health 供外部合成监控只读探活（不写库、不污染统计）。
+async function health(env) {
+  try {
+    await env.DB.prepare("SELECT 1 AS ok").first();
+    return text("ok\n", 200);
+  } catch {
+    return text("degraded\n", 503);
+  }
+}
+
+// stats 显示累计成功/失败次数、近 7 天按版本汇总、失败错误点分布和已收到的脱敏日志份数。
 // 不公开任何日志原文。出了问题（例如免费额度用完）返回 503。
 async function stats(env) {
   try {
@@ -232,7 +310,28 @@ async function stats(env) {
     const failed = row?.failed ?? 0;
     let body = `成功：${n} 次\n失败：${failed} 次\n`;
     if (n + failed > 0) {
-      body += `成功率：${Math.round((1000 * n) / (n + failed)) / 10}%\n`;
+      body += `成功率（按已收到结果事件，样本 ${n + failed}）：${Math.round((1000 * n) / (n + failed)) / 10}%\n`;
+    }
+    try {
+      const since = utcDay(new Date(Date.now() - (RECENT_DAYS - 1) * 86400 * 1000));
+      const recent = await env.DB.prepare(
+        "SELECT version, SUM(n) AS n, SUM(failed) AS failed FROM daily_stats WHERE day >= ? GROUP BY version ORDER BY version DESC"
+      )
+        .bind(since)
+        .all();
+      const rows = recent?.results ?? [];
+      if (rows.length > 0) {
+        const width = Math.max(...rows.map((r) => String(r.version).length));
+        body += `\n近 ${RECENT_DAYS} 天按版本统计：\n`;
+        for (const r of rows) {
+          const rn = r.n ?? 0;
+          const rf = r.failed ?? 0;
+          const pct = rn + rf > 0 ? ` (${Math.round((1000 * rn) / (rn + rf)) / 10}%)` : "";
+          body += `  ${String(r.version).padEnd(width)}  成功 ${rn} / 失败 ${rf}${pct}\n`;
+        }
+      }
+    } catch {
+      // 新表尚未迁移时照旧返回基础统计
     }
     try {
       const pts = await env.DB.prepare("SELECT point, n FROM failure_points WHERE n > 0 ORDER BY n DESC, point ASC").all();

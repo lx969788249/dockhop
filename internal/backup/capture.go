@@ -80,7 +80,7 @@ func stopContainers(ctx context.Context, dc *docker.Client, waves [][]StoppedCon
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				errs[i] = stopOne(ctx, dc, c)
+				errs[i] = stopOne(ctx, dc, c, screen)
 				screen.Count("停止容器", int(done.Add(1)), total, c.Name)
 			}()
 		}
@@ -92,7 +92,7 @@ func stopContainers(ctx context.Context, dc *docker.Client, waves [][]StoppedCon
 	return nil
 }
 
-func stopOne(ctx context.Context, dc *docker.Client, c StoppedContainer) error {
+func stopOne(ctx context.Context, dc *docker.Client, c StoppedContainer, screen *ui.Screen) error {
 	if c.State == "paused" {
 		if err := dc.UnpauseContainer(ctx, c.ID); err != nil {
 			return fmt.Errorf("容器 %s 没能从暂停中恢复，无法停止：%v", c.Name, err)
@@ -107,6 +107,9 @@ func stopOne(ctx context.Context, dc *docker.Client, c StoppedContainer) error {
 	}
 	if ct.State.Running {
 		return fmt.Errorf("容器 %s 停止后仍在运行", c.Name)
+	}
+	if ct.State.ExitCode == 137 || ct.State.OOMKilled {
+		screen.Warn("容器 %s 停止超时被强制结束（退出码 %d），若它使用了非崩溃安全的数据文件，迁入后请检查数据完整性", c.Name, ct.State.ExitCode)
 	}
 	return nil
 }

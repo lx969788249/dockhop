@@ -61,7 +61,7 @@ case " $* " in
  *" config "*) echo '{"services":{"web":{"image":"alpine","scale":2,"depends_on":{"db":{"condition":"service_healthy"}}},"db":{"image":"alpine"}}}' ;;
 esac
 `), 0o700)
-	tool, err := compose.Detect(context.Background())
+	tool, err := compose.Detect(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +145,7 @@ case " $* " in
  *" config "*) echo '{"services":{"web":{"image":"","depends_on":{"db":{"condition":"service_healthy"}}},"db":{"image":"postgres:16"}}}' ;;
 esac
 `), 0o700)
-	tool, err := compose.Detect(context.Background())
+	tool, err := compose.Detect(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -50,18 +50,27 @@ func IsSystemPath(p string) bool {
 // 在用要被换掉的数据的已有容器（要临时停下，保留着的就不能迁入）。数据是数据卷（按名字）和宿主机上的
 // 地方（paths，都是解析软链接之后的实际位置，见 host.RealPath）。
 
-// WritesData 表示容器 c 能不能改动这些数据：可写地挂载了其中的数据卷，或者可写地挂载的宿主机目录和它们
-// 重叠（挂着上级目录也算，例如挂着 /srv、要打包的在 /srv/app）。只读挂载的改不了，不算。
-func WritesData(c *docker.Container, volumes map[string]bool, paths []string) bool {
-	return mountsData(c, volumes, paths, true)
+// WritesData 表示容器 c 能不能改动这些数据：可写地挂载了其中的数据卷，或者可写地挂载的宿主机目录
+// （或指向宿主机目录的 local 绑定卷，见 volPaths）和它们重叠（挂着上级目录也算，例如挂着 /srv、
+// 要打包的在 /srv/app）。只读挂载的改不了，不算。
+func WritesData(c *docker.Container, volumes map[string]bool, paths []string, volPaths map[string]string) bool {
+	return mountsData(c, volumes, paths, volPaths, true)
 }
 
 // UsesData 表示容器 c 有没有在用这些数据，只读挂载的也算。
-func UsesData(c *docker.Container, volumes map[string]bool, paths []string) bool {
-	return mountsData(c, volumes, paths, false)
+func UsesData(c *docker.Container, volumes map[string]bool, paths []string, volPaths map[string]string) bool {
+	return mountsData(c, volumes, paths, volPaths, false)
 }
 
-func mountsData(c *docker.Container, volumes map[string]bool, paths []string, writable bool) bool {
+func mountsData(c *docker.Container, volumes map[string]bool, paths []string, volPaths map[string]string, writable bool) bool {
+	overlaps := func(src string) bool {
+		for _, p := range paths {
+			if PathsOverlap(src, p) {
+				return true
+			}
+		}
+		return false
+	}
 	for _, m := range c.Mounts {
 		if writable && !m.RW {
 			continue
@@ -71,16 +80,31 @@ func mountsData(c *docker.Container, volumes map[string]bool, paths []string, wr
 			if volumes[m.Name] {
 				return true
 			}
+			if dev := volPaths[m.Name]; dev != "" && overlaps(dev) {
+				return true
+			}
 		case "bind":
-			src := host.RealPath(m.Source)
-			for _, p := range paths {
-				if PathsOverlap(src, p) {
-					return true
-				}
+			if overlaps(host.RealPath(m.Source)) {
+				return true
 			}
 		}
 	}
 	return false
+}
+
+// LocalBindPaths 从卷列表提取所有 local 驱动绑定卷（o 含 bind），返回“卷名 → 底层宿主机真实路径”。
+// 迁出和迁入共用这份规则，避免命名绑定卷与直接 bind 挂载指向同一宿主机目录时漏检共用写入者。
+func LocalBindPaths(vols []docker.VolumeSummary) map[string]string {
+	var out map[string]string
+	for _, v := range vols {
+		if dev := LocalBindDevice(v.Driver, v.Options); dev != "" {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[v.Name] = host.RealPath(dev)
+		}
+	}
+	return out
 }
 
 // IsDockerSocket 表示路径是不是容器引擎的 socket（新服务器挂载它自己的）。

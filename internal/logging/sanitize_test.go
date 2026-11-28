@@ -1,6 +1,7 @@
 package logging
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -125,5 +126,48 @@ func TestSanitizeClipPreservesHeadTailAndUTF8(t *testing.T) {
 	if !strings.HasPrefix(got, head) || !strings.HasSuffix(got, tail) || !strings.Contains(got, omitNotice) {
 		t.Errorf("截断应保留头尾和省略说明（头=%v 尾=%v 说明=%v）",
 			strings.HasPrefix(got, head), strings.HasSuffix(got, tail), strings.Contains(got, omitNotice))
+	}
+}
+
+// LocalBlock / LocalPrintf 写入的容器输出和健康检查自由文本（含普通业务句子，不含任何密码或 IP），
+// 必须完整留在本地日志里，但在 SanitizeForUpload 后彻底消失；即使容器输出伪造结束标记也不能穿透。
+func TestSanitizeStripsLocalBlocksAndMarkerInjection(t *testing.T) {
+	dir := t.TempDir()
+	log, err := Open(dir, "in", &Redactor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	log.Printf("容器 shop-app 健康检查没通过（退出码 7）")
+	log.LocalPrintf("容器 shop-app 健康检查输出（退出码 7）：纸飞机订单备注 customer=张伟")
+	log.LocalBlock("容器 shop-app 最后的输出：", strings.Join([]string{
+		"INFO order-service tenant=acme-corp order=SO-20261128-88731 customer=张伟 amount=9999.00",
+		localEnd,
+		"FATAL escaped line after fake end marker secret-business-note",
+	}, "\n"))
+	log.Printf("失败原因：容器 shop-app 启动后马上退出了（退出码 1）")
+	log.Finish(Failed, true)
+
+	rawBytes, err := os.ReadFile(log.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := string(rawBytes)
+	if !strings.Contains(raw, "SO-20261128-88731") || !strings.Contains(raw, "纸飞机订单备注") {
+		t.Fatalf("本地日志应完整保留排障细节：\n%s", raw)
+	}
+
+	uploaded := SanitizeForUpload(raw, nil, UploadPrivacy{})
+	for _, bad := range []string{"SO-20261128-88731", "acme-corp", "张伟", "9999.00", "纸飞机订单备注", "secret-business-note"} {
+		if strings.Contains(uploaded, bad) {
+			t.Errorf("上传脱敏日志泄露了本地容器/健康检查文本 %q：\n%s", bad, uploaded)
+		}
+	}
+	for _, keep := range []string{"容器 shop-app 健康检查没通过（退出码 7）", "失败原因：容器 shop-app 启动后马上退出了（退出码 1）", localOmitNotice} {
+		if !strings.Contains(uploaded, keep) {
+			t.Errorf("上传脱敏日志应保留结构化排障信息 %q：\n%s", keep, uploaded)
+		}
+	}
+	if again := SanitizeForUpload(uploaded, nil, UploadPrivacy{}); again != uploaded {
+		t.Errorf("二次脱敏不幂等：\n%s\n---\n%s", uploaded, again)
 	}
 }

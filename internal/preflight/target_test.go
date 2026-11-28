@@ -58,7 +58,7 @@ func TestCollect(t *testing.T) {
 	want := view{Arch: "x86_64", DockerVersion: "27.5.1", DockerRoot: "/var/lib/docker", Compose: "2.29.7", MemTotal: 1024, HasCompose: true,
 		Runtimes:      map[string]bool{"runc": true, "nvidia": true},
 		VolumePlugins: map[string]bool{"local": true, "rclone": true},
-		Containers:    map[string]TargetContainer{"web": {Project: "site", State: "running", Volumes: []string{"data"}, Binds: []string{"/srv/web"}}},
+		Containers:    map[string]TargetContainer{"web": {ID: "c1", Project: "site", State: "running", Volumes: []string{"data"}, Binds: []string{"/srv/web"}}},
 		DockerPorts:   []DockerPort{{Proto: "tcp", IP: "0.0.0.0", Port: "8080", Container: "web"}},
 		VolumeDrivers: map[string]string{"data": "local"},
 		Networks:      map[string]TargetNetwork{"site_default": {Driver: "bridge", Subnets: []string{"172.20.0.0/16"}, IPs: map[string]string{"172.20.0.2": "web"}}},
