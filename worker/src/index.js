@@ -9,8 +9,8 @@
 // /failed 是迁移失败的次数和固定错误点分布：迁出、迁入动手后失败时程序发 POST（可选携带 JSON
 // {"point":"in:start"}，只认固定代号，不含任何服务器信息），failed 和对应错误点计数各加 1。
 // /report 仅在用户于交互终端明确输入 y 同意后，接收经过深度脱敏的错误日志，返回短编号并存入 D1
-//（不对外提供读取接口，仅开发者通过 D1 查询，且自动清理旧记录）。
-// /stats 显示成功、失败的次数、成功率、错误点分布和已收到的脱敏日志份数，浏览器、命令行都能看。
+//（本入口不对外提供任何读取接口，仅维护者通过独立鉴权看板 dash.dockhop.run 或 D1 查询，且自动清理旧记录）。
+// 详细统计趋势与失败分布同样收拢在独立鉴权看板 dash.dockhop.run，主入口不再公开 /stats。
 
 const SCRIPT = "https://raw.githubusercontent.com/lx969788249/dockhop/main/run.sh";
 const REPO = "https://github.com/lx969788249/dockhop";
@@ -22,7 +22,6 @@ const MAX_REPORT_BODY = 96 * 1024;
 const MAX_REPORT_LOG = 64 * 1024;
 const MAX_REPORTS_KEEP = 500;
 const REPORT_TTL_DAYS = 30;
-const RECENT_DAYS = 7;
 
 // 剥离 ANSI/OSC 终端转义序列及 C0 控制字符（保留换行和制表符），防止维护者用 wrangler 查看 D1 日志时触发终端注入。
 const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
@@ -66,9 +65,6 @@ export default {
     }
     if (url.pathname === "/report" && request.method === "POST") {
       return recordReport(request, env);
-    }
-    if (url.pathname === "/stats") {
-      return stats(env);
     }
     if (url.pathname === "/health") {
       return health(env);
@@ -298,66 +294,6 @@ async function health(env) {
     return text("ok\n", 200);
   } catch {
     return text("degraded\n", 503);
-  }
-}
-
-// stats 显示累计成功/失败次数、近 7 天按版本汇总、失败错误点分布和已收到的脱敏日志份数。
-// 不公开任何日志原文。出了问题（例如免费额度用完）返回 503。
-async function stats(env) {
-  try {
-    const row = await env.DB.prepare("SELECT n, failed FROM counter").first();
-    const n = row?.n ?? 0;
-    const failed = row?.failed ?? 0;
-    let body = `成功：${n} 次\n失败：${failed} 次\n`;
-    if (n + failed > 0) {
-      body += `成功率（按已收到结果事件，样本 ${n + failed}）：${Math.round((1000 * n) / (n + failed)) / 10}%\n`;
-    }
-    try {
-      const since = utcDay(new Date(Date.now() - (RECENT_DAYS - 1) * 86400 * 1000));
-      const recent = await env.DB.prepare(
-        "SELECT version, SUM(n) AS n, SUM(failed) AS failed FROM daily_stats WHERE day >= ? GROUP BY version ORDER BY version DESC"
-      )
-        .bind(since)
-        .all();
-      const rows = recent?.results ?? [];
-      if (rows.length > 0) {
-        const width = Math.max(...rows.map((r) => String(r.version).length));
-        body += `\n近 ${RECENT_DAYS} 天按版本统计：\n`;
-        for (const r of rows) {
-          const rn = r.n ?? 0;
-          const rf = r.failed ?? 0;
-          const pct = rn + rf > 0 ? ` (${Math.round((1000 * rn) / (rn + rf)) / 10}%)` : "";
-          body += `  ${String(r.version).padEnd(width)}  成功 ${rn} / 失败 ${rf}${pct}\n`;
-        }
-      }
-    } catch {
-      // 新表尚未迁移时照旧返回基础统计
-    }
-    try {
-      const pts = await env.DB.prepare("SELECT point, n FROM failure_points WHERE n > 0 ORDER BY n DESC, point ASC").all();
-      const rows = pts?.results ?? [];
-      if (rows.length > 0) {
-        const width = Math.max(...rows.map((r) => String(r.point).length));
-        body += "\n失败分布：\n";
-        for (const r of rows) {
-          body += `  ${String(r.point).padEnd(width)}  ${r.n} 次\n`;
-        }
-      }
-    } catch {
-      // 新表尚未迁移时照旧返回基础统计
-    }
-    try {
-      const rep = await env.DB.prepare("SELECT COUNT(*) AS c FROM reports").first();
-      const c = rep?.c ?? 0;
-      if (c > 0) {
-        body += `\n已收到脱敏错误日志：${c} 份\n`;
-      }
-    } catch {
-      // 新表尚未迁移时忽略
-    }
-    return text(body, 200);
-  } catch {
-    return text("暂时读不到\n", 503);
   }
 }
 

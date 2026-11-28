@@ -15,19 +15,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: 探活统计与健康检查接口
+      - name: 探活计数与健康检查接口
         run: |
           count=$(curl -fsSL --retry 3 https://dockhop.run/count)
           [[ "$count" =~ ^[0-9]+$ ]] || { echo "/count 返回异常：$count" >&2; exit 1; }
-          stats=$(curl -fsSL --retry 3 https://dockhop.run/stats)
-          grep -q "成功：" <<<"$stats" || { echo "/stats 返回异常：$stats" >&2; exit 1; }
           code=$(curl -sS -o /dev/null -w '%{http_code}' https://dockhop.run/health)
           if [[ "$code" -ge 500 ]]; then
             echo "/health 返回服务端异常：$code" >&2
             exit 1
           fi
           echo "count=$count health=$code"
-          echo "$stats"
       - name: 端到端验证一行命令下载与校验
         run: |
           script="$RUNNER_TEMP/run.sh"

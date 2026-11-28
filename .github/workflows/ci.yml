@@ -28,8 +28,10 @@ jobs:
         run: |
           go test -race ./...
           go test -tags testpoint ./internal/testpoint
-      - name: Worker 测试
-        run: node --test worker/index.test.mjs
+      - name: Worker 与看板测试
+        run: |
+          node --test worker/index.test.mjs
+          node --test dashboard/index.test.mjs
       - name: 脚本检查
         run: |
           go install mvdan.cc/sh/v3/cmd/shfmt@v3.10.0

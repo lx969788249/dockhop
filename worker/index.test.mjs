@@ -104,42 +104,10 @@ function fakeEnv({ limitOK = true, hasNewTables = true, dbDown = false } = {}) {
           async first() {
             if (dbDown) throw new Error("d1 unavailable");
             if (sql.includes("SELECT 1")) return { ok: 1 };
-            if (sql.includes("SELECT n, failed FROM counter")) {
-              return { n: state.n, failed: state.failed };
-            }
             if (sql.includes("SELECT n FROM counter")) {
               return { n: state.n };
             }
-            if (sql.includes("SELECT COUNT(*) AS c FROM reports")) {
-              if (!hasNewTables) throw new Error("no such table: reports");
-              return { c: state.reports.length };
-            }
             throw new Error(`unexpected first sql: ${sql}`);
-          },
-          async all() {
-            if (dbDown) throw new Error("d1 unavailable");
-            if (sql.includes("FROM daily_stats")) {
-              if (!hasNewTables) throw new Error("no such table: daily_stats");
-              const since = stmt._params[0];
-              const byVer = new Map();
-              for (const row of state.daily.values()) {
-                if (row.day < since) continue;
-                const agg = byVer.get(row.version) ?? { version: row.version, n: 0, failed: 0 };
-                agg.n += row.n;
-                agg.failed += row.failed;
-                byVer.set(row.version, agg);
-              }
-              const results = [...byVer.values()].sort((a, b) => b.version.localeCompare(a.version));
-              return { results };
-            }
-            if (sql.includes("FROM failure_points")) {
-              if (!hasNewTables) throw new Error("no such table: failure_points");
-              const results = [...state.points.entries()]
-                .map(([point, n]) => ({ point, n }))
-                .sort((a, b) => b.n - a.n || a.point.localeCompare(b.point));
-              return { results };
-            }
-            throw new Error(`unexpected all sql: ${sql}`);
           },
         };
         return stmt;
@@ -189,7 +157,7 @@ test("POST /failed records counter and valid failure point, ignores invalid poin
   assert.equal(state.points.size, 1);
 });
 
-test("POST /report validates client, stores report, returns ID, and /stats never leaks log content", async () => {
+test("POST /report validates client, stores report, returns ID, and /stats + GET /report are closed publicly", async () => {
   const { env, state } = fakeEnv();
 
   // 非 DockHop 客户端被拒
@@ -224,24 +192,15 @@ test("POST /report validates client, stores report, returns ID, and /stats never
   assert.equal(state.reports[0].version, "1.3.1");
   assert.equal(state.reports[0].point, "in:data");
 
-  // /stats 展示汇总、分布和脱敏日志份数，绝不包含日志原文，且 GET /report 不可访问
-  await worker.fetch(
-    new Request("https://dockhop.run/failed", {
-      method: "POST",
-      headers: { "user-agent": "DockHop/1.3.1" },
-      body: JSON.stringify({ point: "in:data" }),
-    }),
+  // 公开 /stats 已关闭（CLI 返回 404，浏览器跳回项目主页），GET /report 不可访问
+  const statsCLI = await worker.fetch(new Request("https://dockhop.run/stats", { headers: { "user-agent": "curl/8.0" } }), env);
+  assert.equal(statsCLI.status, 404);
+  const statsBrowser = await worker.fetch(
+    new Request("https://dockhop.run/stats", { headers: { "user-agent": "Mozilla/5.0" } }),
     env
   );
-  const st = await worker.fetch(new Request("https://dockhop.run/stats"), env);
-  assert.equal(st.status, 200);
-  const body = await st.text();
-  assert.match(body, /成功：7 次/);
-  assert.match(body, /失败：6 次/);
-  assert.match(body, /失败分布：/);
-  assert.match(body, /in:data\s+1 次/);
-  assert.match(body, /已收到脱敏错误日志：1 份/);
-  assert.ok(!body.includes("示例错误"), "/stats 不应暴露任何日志原文");
+  assert.equal(statsBrowser.status, 302);
+  assert.equal(statsBrowser.headers.get("location"), "https://github.com/lx969788249/dockhop");
 
   const getReport = await worker.fetch(new Request("https://dockhop.run/report", { headers: { "user-agent": "curl/8.0" } }), env);
   assert.equal(getReport.status, 404);
@@ -260,14 +219,12 @@ test("Worker degrades gracefully before D1 migration creates new tables", async 
   assert.equal(r.status, 204);
   assert.equal(state.failed, 6);
 
-  const st = await worker.fetch(new Request("https://dockhop.run/stats"), env);
-  assert.equal(st.status, 200);
-  const body = await st.text();
-  assert.match(body, /成功：7 次/);
-  assert.match(body, /失败：6 次/);
+  const cnt = await worker.fetch(new Request("https://dockhop.run/count"), env);
+  assert.equal(cnt.status, 200);
+  assert.equal((await cnt.text()).trim(), "7");
 });
 
-test("Worker strips ANSI/OSC control chars in /report, tracks 7-day version stats, and exposes /health", async () => {
+test("Worker strips ANSI/OSC control chars in /report, tracks daily version stats, and exposes /health", async () => {
   const { env, state } = fakeEnv();
 
   const hOK = await worker.fetch(new Request("https://dockhop.run/health"), env);
@@ -286,12 +243,11 @@ test("Worker strips ANSI/OSC control chars in /report, tracks 7-day version stat
     }),
     env
   );
+  assert.equal(state.n, 8);
+  assert.equal(state.failed, 6);
   assert.equal(state.verPoints.get("1.3.2|in:start"), 1);
-
-  const st = await worker.fetch(new Request("https://dockhop.run/stats"), env);
-  const body = await st.text();
-  assert.match(body, /近 7 天按版本统计：/);
-  assert.match(body, /1\.3\.2\s+成功 1 \/ 失败 1 \(50%\)/);
+  const today = new Date().toISOString().slice(0, 10);
+  assert.deepEqual(state.daily.get(`${today}|1.3.2`), { day: today, version: "1.3.2", n: 1, failed: 1 });
 
   // 上报日志中的 ANSI / OSC 终端控制序列必须在入库前剥离
   const rep = await worker.fetch(

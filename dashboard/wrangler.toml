@@ -1,0 +1,25 @@
+# dockhop.run 独立运维看板 Worker（dash.dockhop.run）。
+# 与主入口 dockhop.run 路由完全隔离，共用同一份 D1 数据库 dockhop。
+#
+# 首次部署流程（未配置密钥前默认拒绝登录，安全 fail-closed）：
+#   1. npx wrangler@4 deploy
+#   2. npx wrangler@4 secret put ADMIN_USER
+#   3. npx wrangler@4 secret put ADMIN_PASS
+#   4. npx wrangler@4 secret put SESSION_SECRET
+name = "dockhop-dash"
+main = "src/index.js"
+compatibility_date = "2026-10-01"
+workers_dev = false
+
+routes = [{ pattern = "dash.dockhop.run", custom_domain = true }]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "dockhop"
+database_id = "b2041e01-9a71-4ba6-b2aa-80fe1af1d650"
+
+# 登录防爆破限速：同一个来源地址每分钟最多尝试登录 5 次。
+[[ratelimits]]
+name = "AUTH_LIMIT"
+namespace_id = "1002"
+simple = { limit = 5, period = 60 }

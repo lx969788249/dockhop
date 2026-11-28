@@ -1,11 +1,12 @@
 -- dockhop.run 统计与脱敏错误日志用的 D1 数据库。
--- 平时在 https://dockhop.run/stats 看成功/失败次数、成功率、失败分布和已收到的日志份数。
+-- 统计趋势、失败分布与脱敏错误日志通过独立鉴权看板 https://dash.dockhop.run（dashboard/）查看；
+-- 主入口 dockhop.run 不再公开 /stats。
 --
 -- 新建库与表：
 --   npx wrangler@4 d1 create dockhop --location apac（把输出的 database_id 写进 wrangler.toml）
 --   npx wrangler@4 d1 execute dockhop --remote --file schema.sql
 --
--- 已有数据库升级（保留 counter 数据，只新增 failure_points 和 reports 表）：
+-- 已有数据库升级（保留 counter 数据，新增 failure_points / daily_stats / version_failure_points / reports 表）：
 --   npx wrangler@4 d1 execute dockhop --remote --file migrate.sql
 --
 -- 常用查询（仅开发者通过 D1 查看，不对公网暴露日志原文）：
