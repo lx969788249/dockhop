@@ -171,7 +171,7 @@ func (r *migrate) imageWithout(ctx context.Context, base string, deleted []strin
 	// 用户改回原镜像的，镜像的其他配置本来就和原镜像一样。
 	tmp := map[string]any{
 		"Image": base, "Entrypoint": append([]string{"/dockhop-helper", "__remove"}, deleted...),
-		"HostConfig": map[string]any{"NetworkMode": "none", "Binds": []string{r.volumes(ctx).helperBin + ":/dockhop-helper:ro"}},
+		"HostConfig": helperHostConfig(r.volumes(ctx).helperBin),
 	}
 	commitCfg := map[string]any{"Entrypoint": nonNil(bc.Entrypoint), "Cmd": nonNil(bc.Cmd)}
 	if bc.User != "" && bc.User != "root" && bc.User != "0" && bc.User != "0:0" {

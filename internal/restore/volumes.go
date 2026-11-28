@@ -85,14 +85,23 @@ type volumeIO struct {
 	n         atomic.Int32
 }
 
-func (v *volumeIO) create(ctx context.Context, volume string, entrypoint []string, readOnly bool) (string, error) {
-	hc := map[string]any{
+// helperHostConfig 是启动辅助容器挂载 dockhop-helper 时共用的 HostConfig：断网、只读挂载程序，
+// 并关闭 SELinux 标签限制（label=disable），否则 Rocky/Alma/RHEL/Fedora 开启 SELinux enforcing 时
+// 容器没有权限执行 ~/.dockhop/bin/dockhop-helper。
+func helperHostConfig(helperBin string) map[string]any {
+	return map[string]any{
 		"NetworkMode": "none",
-		"Mounts":      []map[string]any{{"Type": "volume", "Source": volume, "Target": "/dockhop-data", "ReadOnly": readOnly}},
+		"Binds":       []string{helperBin + ":/dockhop-helper:ro"},
+		"SecurityOpt": []string{"label=disable"},
 	}
+}
+
+func (v *volumeIO) create(ctx context.Context, volume string, entrypoint []string, readOnly bool) (string, error) {
+	hc := map[string]any{"NetworkMode": "none"}
 	if v.helperBin != "" && len(entrypoint) > 0 && entrypoint[0] == "/dockhop-helper" {
-		hc["Binds"] = []string{v.helperBin + ":/dockhop-helper:ro"}
+		hc = helperHostConfig(v.helperBin)
 	}
+	hc["Mounts"] = []map[string]any{{"Type": "volume", "Source": volume, "Target": "/dockhop-data", "ReadOnly": readOnly}}
 	spec := map[string]any{
 		"Image":      v.image,
 		"Entrypoint": entrypoint,
@@ -191,9 +200,10 @@ func prepareHelper(home string) (string, error) {
 		return "", err
 	}
 	dst := helperPath(home)
-	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return "", err
 	}
+	_ = os.Chmod(filepath.Dir(dst), 0o755) // 已有旧的 0700 目录时放开遍历权限，兼容 userns-remap
 	in, err := os.Open(self)
 	if err != nil {
 		return "", err
