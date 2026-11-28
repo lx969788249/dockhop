@@ -8,6 +8,7 @@ import (
 
 // Info 是 Docker 守护进程的概况，只取 DockHop 用得到的字段。
 type Info struct {
+	ID              string                     `json:"ID"`
 	ServerVersion   string                     `json:"ServerVersion"`
 	OperatingSystem string                     `json:"OperatingSystem"`
 	Architecture    string                     `json:"Architecture"`

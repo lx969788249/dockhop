@@ -100,6 +100,8 @@ func TestReplaceFollowsProject(t *testing.T) {
 				switch p := req.URL.Path; {
 				case p == "/containers/json":
 					io.WriteString(w, `[{"Id":"target-web","Names":["/web"],"State":"running","Labels":{"com.docker.compose.project":"site"}}]`)
+				case p == "/volumes":
+					io.WriteString(w, `{"Volumes":[]}`)
 				case p == "/containers/target-web/json", p == "/containers/web/json":
 					io.WriteString(w, web)
 				case p == "/containers/target-web/changes":
@@ -268,6 +270,8 @@ func decideAndPrepare(t *testing.T, bundled, existing [][2]string, d preflight.D
 		switch p := req.URL.Path; {
 		case p == "/containers/json":
 			io.WriteString(w, "["+strings.Join(list, ",")+"]")
+		case p == "/volumes":
+			io.WriteString(w, `{"Volumes":[]}`)
 		case req.Method == http.MethodGet && inspect[p] != "":
 			io.WriteString(w, inspect[p])
 		case req.Method == http.MethodGet && strings.HasPrefix(p, "/containers/target-") && strings.HasSuffix(p, "/changes"):
@@ -330,5 +334,30 @@ func TestDecideRejectsContainerAppearingDuringDownload(t *testing.T) {
 	pkg := &bundleFiles{dataDir: data, m: &bundle.Manifest{Containers: []bundle.Container{{Name: "web"}}}}
 	if _, err := r.decide(context.Background(), chk, pkg); !errors.Is(err, errChanged) || !strings.Contains(err.Error(), "web") {
 		t.Fatalf("下载期间新出现的同名容器应报 errChanged，实际：%v", err)
+	}
+}
+
+// 列出数据卷（GET /volumes）返回 403 时，findWriters 必须 fail-closed 报错停下，不能当作无共享绑定卷放行。
+func TestFindWritersFailsClosedWhenVolumesListFails(t *testing.T) {
+	fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+		switch req.URL.Path {
+		case "/containers/json":
+			io.WriteString(w, `[]`)
+		case "/volumes":
+			http.Error(w, `{"message":"forbidden"}`, http.StatusForbidden)
+		default:
+			return false
+		}
+		return true
+	})
+	home := t.TempDir()
+	data := filepath.Join(home, "unpacked")
+	os.MkdirAll(filepath.Join(data, "containers"), 0o700)
+	os.WriteFile(filepath.Join(data, "containers", "web.json"), []byte(`{"Id":"src-web","Name":"/web","Config":{"Image":"nginx"}}`), 0o600)
+	r := testRun(t, Deps{Docker: fake.Client(), Home: home}, Options{})
+	chk := &checked{plan: &bundle.Plan{Containers: []bundle.PlanContainer{{Name: "web"}}}}
+	pkg := &bundleFiles{dataDir: data, m: &bundle.Manifest{Containers: []bundle.Container{{Name: "web"}}}}
+	if _, err := r.decide(context.Background(), chk, pkg); err == nil || !strings.Contains(err.Error(), "数据卷列表失败") {
+		t.Fatalf("GET /volumes 返回 403 时 decide 必须报错停下，实际：%v", err)
 	}
 }

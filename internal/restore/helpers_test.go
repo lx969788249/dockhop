@@ -71,6 +71,10 @@ func prepareWith(t *testing.T, d preflight.Decisions, handle func(w http.Respons
 	var stopped []string
 	fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
 		p := req.URL.Path
+		if p == "/volumes" {
+			io.WriteString(w, `{"Volumes":[]}`)
+			return true
+		}
 		if strings.HasSuffix(p, "/stop") {
 			stopped = append(stopped, p)
 			w.WriteHeader(204)

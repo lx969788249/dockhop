@@ -241,22 +241,62 @@ func TestRecoverInterruptedKeepsBrokenRecord(t *testing.T) {
 	}
 }
 
-// Docker 接受 /start 后容器若立刻退出，restoreStates 不能误报“已恢复”并删除停机记录。
+// Docker 接受 /start 后容器若立刻退出、反复重启、闪退或查询持续报错，restoreStates 都不能误报“已恢复”。
 func TestRestoreStatesDetectsImmediateExit(t *testing.T) {
-	fake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
-		switch {
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
-			io.WriteString(w, `{"Id":"abc","Name":"/web","State":{"Status":"exited","Running":false,"ExitCode":1}}`)
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/start"):
-			w.WriteHeader(http.StatusNoContent)
-		default:
-			return false
-		}
-		return true
-	})
-	var out bytes.Buffer
-	failed := restoreStates(context.Background(), fake.Client(), []StoppedContainer{{Name: "web", ID: "abc", State: "running"}}, ui.New(&out, false, nil))
-	if len(failed) != 1 || failed[0] != "web" {
-		t.Fatalf("启动后立刻退出的源容器应判为恢复失败，实际：%v", failed)
+	for _, tc := range []struct {
+		name   string
+		states []string // start 后各次 inspect 返回（空串表示 503 错误）
+		wantOK bool
+	}{
+		{"立刻退出", []string{`{"Id":"abc","Name":"/web","State":{"Status":"exited","Running":false,"ExitCode":1}}`}, false},
+		{"查询持续 503", []string{"", "", ""}, false},
+		{"反复重启", []string{
+			`{"Id":"abc","Name":"/web","State":{"Status":"restarting","Running":true}}`,
+			`{"Id":"abc","Name":"/web","State":{"Status":"restarting","Running":true}}`,
+			`{"Id":"abc","Name":"/web","State":{"Status":"exited","Running":false,"ExitCode":1}}`,
+		}, false},
+		{"短暂 running 后闪退", []string{
+			`{"Id":"abc","Name":"/web","State":{"Status":"running","Running":true}}`,
+			`{"Id":"abc","Name":"/web","State":{"Status":"exited","Running":false,"ExitCode":1}}`,
+		}, false},
+		{"持续稳定运行", []string{
+			`{"Id":"abc","Name":"/web","State":{"Status":"running","Running":true}}`,
+			`{"Id":"abc","Name":"/web","State":{"Status":"running","Running":true}}`,
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := false
+			idx := 0
+			fake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+				switch {
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
+					if !started {
+						io.WriteString(w, `{"Id":"abc","Name":"/web","State":{"Status":"exited","Running":false}}`)
+						return true
+					}
+					resp := tc.states[min(idx, len(tc.states)-1)]
+					idx++
+					if resp == "" {
+						http.Error(w, `{"message":"unavailable"}`, http.StatusServiceUnavailable)
+						return true
+					}
+					io.WriteString(w, resp)
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/start"):
+					started = true
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					return false
+				}
+				return true
+			})
+			var out bytes.Buffer
+			failed := restoreStates(context.Background(), fake.Client(), []StoppedContainer{{Name: "web", ID: "abc", State: "running"}}, ui.New(&out, false, nil))
+			if tc.wantOK && len(failed) != 0 {
+				t.Fatalf("稳定运行的容器不应判失败：%v", failed)
+			}
+			if !tc.wantOK && (len(failed) != 1 || failed[0] != "web") {
+				t.Fatalf("异常容器应判为恢复失败，实际：%v", failed)
+			}
+		})
 	}
 }

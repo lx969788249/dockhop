@@ -113,6 +113,7 @@ type Entry struct {
 	Op       Op                `json:"op"`
 	Time     time.Time         `json:"time"`
 	PID      int               `json:"pid,omitempty"`
+	EngineID string            `json:"engine_id,omitempty"` // 只有 opStart 用：绑定执行本次事务的 Docker 引擎 ID，防止切错引擎误删资源
 	Name     string            `json:"name,omitempty"`
 	ID       string            `json:"id,omitempty"`
 	State    string            `json:"state,omitempty"`
@@ -159,7 +160,10 @@ type Journal struct {
 func journalPath(dir string) string { return filepath.Join(dir, "journal.jsonl") }
 
 // openJournal 在 dir 里新建事务日志（dir 必须不存在或为空）。
-func openJournal(dir string) (*Journal, error) {
+func openJournal(dir string) (*Journal, error) { return openJournalFor(dir, "") }
+
+// openJournalFor 新建事务日志并绑定 Docker 引擎 ID（engineID 非空时写入 opStart，防止重启后对另一台引擎误回滚）。
+func openJournalFor(dir, engineID string) (*Journal, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -168,7 +172,7 @@ func openJournal(dir string) (*Journal, error) {
 		return nil, err
 	}
 	j := &Journal{dir: dir, f: f}
-	if err := j.add(Entry{Op: opStart, PID: os.Getpid()}); err != nil {
+	if err := j.add(Entry{Op: opStart, PID: os.Getpid(), EngineID: engineID}); err != nil {
 		f.Close()
 		return nil, err
 	}
@@ -182,6 +186,16 @@ func openJournal(dir string) (*Journal, error) {
 		return nil, err
 	}
 	return j, nil
+}
+
+// journalEngineID 返回事务日志 opStart 里记录的 Docker 引擎 ID；旧版日志为空。
+func journalEngineID(entries []Entry) string {
+	for _, e := range entries {
+		if e.Op == opStart && e.EngineID != "" {
+			return e.EngineID
+		}
+	}
+	return ""
 }
 
 // appendJournal 在 dir 里已有的事务日志后面追加一条记录：回滚时记下它自己做的改动（见 opRebuilt）。

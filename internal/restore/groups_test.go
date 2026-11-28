@@ -493,3 +493,70 @@ func TestRecoverPicksHelperImage(t *testing.T) {
 		t.Fatalf("应从本机镜像里挑一个有名字的：%+v", r.undo.vio)
 	}
 }
+
+// 两个独立容器分别使用不同卷名的 local bind/rbind 卷，但底层指向同一个宿主机目录时，
+// 必须合到同一个原子组，防止部分回滚时失败组的备份覆盖存活组正在写入的数据。
+func TestBuildGroupsMergesDistinctBindVolumesSharingHostDir(t *testing.T) {
+	sharedDir := filepath.Join(t.TempDir(), "shared")
+	sc := &scope{
+		items: []*citem{
+			{m: bundle.Container{Name: "app-a"}, c: &docker.Container{Mounts: []docker.Mount{{Type: "volume", Name: "vol-a"}}}},
+			{m: bundle.Container{Name: "app-b"}, c: &docker.Container{Mounts: []docker.Mount{{Type: "volume", Name: "vol-b"}}}},
+		},
+	}
+	chk := &checked{
+		plan: &bundle.Plan{
+			Containers: []bundle.PlanContainer{
+				{Name: "app-a", Volumes: []string{"vol-a"}},
+				{Name: "app-b", Volumes: []string{"vol-b"}},
+			},
+			Volumes: []bundle.PlanVolume{
+				{Name: "vol-a", Driver: "local", Opts: map[string]string{"type": "none", "o": "bind", "device": sharedDir}},
+				{Name: "vol-b", Driver: "local", Opts: map[string]string{"type": "none", "o": "rbind", "device": sharedDir}},
+			},
+		},
+	}
+	pkg := &bundleFiles{m: &bundle.Manifest{}}
+	sc.buildGroups(chk, pkg, t.Logf)
+	if len(sc.groups) != 1 || sc.groupOf["c:app-a"] != sc.groupOf["c:app-b"] {
+		t.Fatalf("共用底层宿主机目录的不同卷名必须合入同一组：groups=%d groupOf=%v", len(sc.groups), sc.groupOf)
+	}
+}
+
+// 事务日志绑定了 Docker 引擎 ID 后，若下次运行连接到了另一台 Docker 引擎，
+// recoverInterrupted 必须当场中止，绝不对错误引擎发任何删除/写入请求。
+func TestRecoverInterruptedRejectsWrongEngineID(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "rb")
+	j, err := openJournalFor(dir, "ENGINE-A-UUID")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.add(Entry{Op: opVolume, Name: "shared-vol", Existed: false}); err != nil {
+		t.Fatal(err)
+	}
+	j.close()
+
+	var writes []string
+	fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+		if req.Method != http.MethodGet {
+			writes = append(writes, req.Method+" "+req.URL.Path)
+			w.WriteHeader(204)
+			return true
+		}
+		if req.URL.Path == "/info" {
+			io.WriteString(w, `{"ID":"ENGINE-B-UUID","ServerVersion":"27.5.1"}`)
+			return true
+		}
+		return false
+	})
+	dc := fake.Client()
+	r := partialRun(t, dir)
+	r.Docker, r.undo.dc = dc, dc
+	err = r.recoverInterrupted(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "另一台 Docker 引擎") {
+		t.Fatalf("跨引擎恢复必须被拦截，实际：%v", err)
+	}
+	if len(writes) != 0 {
+		t.Fatalf("跨引擎被拒时绝不能对错误引擎发任何写请求：%v", writes)
+	}
+}

@@ -171,6 +171,8 @@ func outSteps(t *testing.T, size int64, port int) error {
 			fmt.Fprintf(w, `{"Volumes":[{"Name":"data","UsageData":{"Size":%d}}]}`, size)
 		case "/images/sha256:img/json":
 			io.WriteString(w, `{"Id":"sha256:img","Size":100}`)
+		case "/volumes":
+			io.WriteString(w, `{"Volumes":[{"Name":"data","Driver":"local"}]}`)
 		case "/volumes/data":
 			io.WriteString(w, `{"Name":"data","Driver":"local"}`)
 		default:
@@ -228,11 +230,24 @@ func TestExportImagesRejectsRetag(t *testing.T) {
 		name      string
 		inspectID string
 		tarID     string
+		rawTar    []byte
 		wantErr   bool
 	}{
-		{"正常一致", idA, idA, false},
-		{"导出前标签已漂移", idB, idB, true},
-		{"导出归档实际内容与清单不符", idA, idB, true},
+		{"正常一致", idA, idA, nil, false},
+		{"导出前标签已漂移", idB, idB, nil, true},
+		{"导出归档实际内容与清单不符", idA, idB, nil, true},
+		{"元数据前干净截断（缺少结束块与清单）", idA, "", func() []byte {
+			var b bytes.Buffer
+			tw := tar.NewWriter(&b)
+			tw.WriteHeader(&tar.Header{Name: "layer.tar", Typeflag: tar.TypeReg, Size: 5, Mode: 0o644})
+			tw.Write([]byte("hello"))
+			tw.Close()
+			return b.Bytes()[:1024] // 切掉 tar 全零结束块且不含 manifest.json
+		}(), true},
+		{"含清单但缺少 tar 结束块（成员边界截断）", idA, "", func() []byte {
+			full := makeSaveTar(idA)
+			return full[:len(full)-1024] // 剥掉末尾 1024 字节全零块
+		}(), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
@@ -240,7 +255,11 @@ func TestExportImagesRejectsRetag(t *testing.T) {
 				case "/images/app:stable/json", "/images/" + idA + "/json":
 					fmt.Fprintf(w, `{"Id":%q}`, tc.inspectID)
 				case "/images/get":
-					w.Write(makeSaveTar(tc.tarID))
+					if tc.rawTar != nil {
+						w.Write(tc.rawTar)
+					} else {
+						w.Write(makeSaveTar(tc.tarID))
+					}
 				default:
 					return false
 				}
@@ -251,10 +270,10 @@ func TestExportImagesRejectsRetag(t *testing.T) {
 			r.workdir = t.TempDir()
 			_, _, err := r.exportImages(context.Background(), link, map[string]string{"app:stable": idA}, 100)
 			if tc.wantErr && err == nil {
-				t.Fatal("镜像版本不一致时必须失败")
+				t.Fatal("镜像不一致或归档截断时必须失败")
 			}
 			if !tc.wantErr && err != nil {
-				t.Fatalf("一致的镜像不应失败：%v", err)
+				t.Fatalf("一致且完整的镜像不应失败：%v", err)
 			}
 		})
 	}
@@ -296,5 +315,14 @@ func TestPackVolumeStreamRejectsTruncatedTar(t *testing.T) {
 				t.Fatalf("完整卷归档不应报错：%v", err)
 			}
 		})
+	}
+}
+
+// runSteps 遇到未预料 panic 时必须 recover 并转成 *ui.Failure，不让外层源容器恢复逻辑被跳过。
+func TestRunStepsRecoversPanic(t *testing.T) {
+	r := testRun(t, Deps{Docker: nil}, Options{})
+	err := r.runSteps(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "内部错误") {
+		t.Fatalf("runSteps 应捕获 panic 并返回内部错误，实际：%v", err)
 	}
 }

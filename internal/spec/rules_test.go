@@ -153,15 +153,20 @@ func TestWritesAndUsesData(t *testing.T) {
 		}
 	}
 
-	// 本地绑定卷（o=bind, device=/srv/shared）与直接 bind 挂载同一目录时，双向都要识别为共用数据。
-	volPaths := LocalBindPaths([]docker.VolumeSummary{{
-		Name: "bind-vol", Driver: "local", Options: map[string]string{"type": "none", "o": "bind", "device": "/srv/shared"},
-	}})
+	// 本地绑定卷（o=bind 与 o=rbind）与直接 bind 挂载同一目录时，双向都要识别为共用数据。
+	volPaths := LocalBindPaths([]docker.VolumeSummary{
+		{Name: "bind-vol", Driver: "local", Options: map[string]string{"type": "none", "o": "bind", "device": "/srv/shared"}},
+		{Name: "rbind-vol", Driver: "local", Options: map[string]string{"type": "none", "o": "ro,rbind", "device": "/srv/rshared"}},
+	})
 	viaBindVol := docker.Container{Mounts: []docker.Mount{{Type: "volume", Name: "bind-vol", RW: true}}}
 	if !WritesData(&viaBindVol, nil, []string{"/srv/shared/sub"}, volPaths) {
 		t.Error("容器通过 local 绑定卷挂载与目标目录重叠时，WritesData 应返回 true")
 	}
 	if !UsesData(&viaBindVol, nil, []string{"/srv/shared"}, volPaths) {
 		t.Error("容器通过 local 绑定卷挂载与目标目录重叠时，UsesData 应返回 true")
+	}
+	viaRbindVol := docker.Container{Mounts: []docker.Mount{{Type: "volume", Name: "rbind-vol", RW: true}}}
+	if !WritesData(&viaRbindVol, nil, []string{"/srv/rshared/data"}, volPaths) {
+		t.Error("容器通过 o=rbind 本地绑定卷挂载与目标目录重叠时，WritesData 应返回 true")
 	}
 }

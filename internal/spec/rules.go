@@ -133,8 +133,8 @@ var anonymousVolume = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func IsAnonymousVolume(name string) bool { return anonymousVolume.MatchString(name) }
 
-// LocalBindDevice 返回 local 驱动绑定卷（driver_opts 里 o 含 bind）指定的宿主机目录；
-// 不是本地绑定卷时为空。迁入前检查和迁入创建卷前都按它判断。
+// LocalBindDevice 返回 local 驱动绑定卷（driver_opts 里 o 含 bind 或 rbind）指定的宿主机目录；
+// 不是本地绑定卷时为空。迁入前检查、分组、共享写者检测和迁入创建卷前都按它判断。
 func LocalBindDevice(driver string, opts map[string]string) string {
 	if driver != "" && driver != "local" || len(opts) == 0 {
 		return ""
@@ -144,7 +144,8 @@ func LocalBindDevice(driver string, opts map[string]string) string {
 		return ""
 	}
 	for _, opt := range strings.Split(opts["o"], ",") {
-		if strings.TrimSpace(opt) == "bind" {
+		switch strings.TrimSpace(opt) {
+		case "bind", "rbind":
 			return path.Clean(dev)
 		}
 	}

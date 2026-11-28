@@ -110,6 +110,10 @@ func (r *migrate) restoreVolume(ctx context.Context, v bundle.Volume) error {
 		return &ui.Failure{Reason: "读取数据卷 " + v.Name + " 失败", Err: err}
 	}
 	dev := spec.LocalBindDevice(meta.Driver, meta.Options)
+	if dev != "" && spec.IsSystemPath(dev) {
+		return &ui.Failure{Reason: fmt.Sprintf("数据卷 %s 绑定了系统目录 %s，为了安全拒绝清空替换", v.Name, dev),
+			Hint: "请改用非系统数据目录，或在排除该服务后手动迁移"}
+	}
 	devExisted := false
 	if !existed && dev != "" {
 		if dest, lerr := os.Readlink(dev); lerr == nil {
@@ -186,20 +190,29 @@ func (r *migrate) saveVolume(ctx context.Context, name, path string) error {
 		return err
 	}
 	defer rc.Close()
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
 		return err
 	}
-	// 接下来就要清空这个卷：备份必须先确实写到磁盘，否则断电后只剩半份。
+	// 接下来就要清空这个卷：备份必须先确实落盘并按还原时的同一套规则核验完整（含 tar 结束块），
+	// 否则残缺备份会在清空原卷后导致无法回滚。
 	_, err = io.Copy(f, rc)
 	if err == nil {
 		err = f.Sync()
+	}
+	if err == nil {
+		if _, err = f.Seek(0, io.SeekStart); err == nil {
+			err = bundle.ScanArchive(f, "dockhop-data")
+		}
 	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if err == nil {
 		err = host.SyncDir(filepath.Dir(path))
+	}
+	if err != nil {
+		_ = os.Remove(path)
 	}
 	return err
 }

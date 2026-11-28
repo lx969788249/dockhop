@@ -137,6 +137,9 @@ func restored(c StoppedContainer, ct *docker.Container) bool {
 	return ct.State.Running && (c.State != "paused" || ct.State.Paused)
 }
 
+// restoreCheckDelay 是恢复源容器启动后二次确认稳定状态的短暂间隔。
+const restoreCheckDelay = 50 * time.Millisecond
+
 // restoreStates 按记录把容器恢复成原来的状态（运行或暂停），返回没能恢复的容器名。
 // 逆序恢复：停机时先停依赖别人的容器，恢复时先启动被依赖的。
 func restoreStates(ctx context.Context, dc *docker.Client, list []StoppedContainer, screen *ui.Screen) []string {
@@ -154,9 +157,7 @@ func restoreStates(ctx context.Context, dc *docker.Client, list []StoppedContain
 				failed = append(failed, c.Name)
 				continue
 			}
-			// 确认容器没有在 Docker 接受启动请求后立刻崩溃退出。
-			if after, _, ierr := dc.InspectContainer(ctx, c.ID); ierr == nil && !after.State.Running && after.State.Status != "restarting" {
-				screen.Detail("启动 %s 后容器立刻退出了（状态 %s，退出码 %d）", c.Name, after.State.Status, after.State.ExitCode)
+			if !verifySourceStarted(ctx, dc, c, screen) {
 				failed = append(failed, c.Name)
 				continue
 			}
@@ -171,4 +172,45 @@ func restoreStates(ctx context.Context, dc *docker.Client, list []StoppedContain
 		screen.Detail("源容器已恢复：%s（%s）", c.Name, c.State)
 	}
 	return failed
+}
+
+// verifySourceStarted 确认源容器启动后确实处于稳定运行状态：
+//   - 状态查询持续失败（如 Docker 503）绝不误判为已恢复；
+//   - 处于 restarting 或立刻退出的容器绝不误判为已恢复；
+//   - 对原为 running 的容器做两次确认，捕获“刚显示 running 随即退出”的闪退情况。
+func verifySourceStarted(ctx context.Context, dc *docker.Client, c StoppedContainer, screen *ui.Screen) bool {
+	stable := 0
+	need := 2
+	if c.State == "paused" {
+		need = 1
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 && restoreCheckDelay > 0 {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(restoreCheckDelay):
+			}
+		}
+		after, _, err := dc.InspectContainer(ctx, c.ID)
+		if err != nil {
+			screen.Detail("启动 %s 后无法确认状态：%v", c.Name, err)
+			stable = 0
+			continue
+		}
+		if !after.State.Running {
+			screen.Detail("启动 %s 后容器退出了（状态 %s，退出码 %d）", c.Name, after.State.Status, after.State.ExitCode)
+			return false
+		}
+		if after.State.Status == "restarting" {
+			screen.Detail("启动 %s 后容器正在反复重启", c.Name)
+			stable = 0
+			continue
+		}
+		stable++
+		if stable >= need {
+			return true
+		}
+	}
+	return false
 }

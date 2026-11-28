@@ -579,11 +579,18 @@ func existingProjectIssues(plan *bundle.Plan, d *Decisions, o Options, match Cou
 }
 
 // existingVolumeIssues 找出新服务器上已有的同名数据卷：迁移过来的数据会替换它；存储方式和旧服务器不同的
-// 问一下。对于 local 绑定卷（o=bind），即使新服务器上没有同名卷，只要底层宿主机目录已是软链接、有内容或
-// 挂着别的磁盘，也要按宿主机目录规则检查。
+// 问一下。对于 local 绑定卷（o=bind/rbind），指向系统目录时直接拦下；即使新服务器上没有同名卷，只要底层
+// 宿主机目录已是软链接、有内容或挂着别的磁盘，也要按宿主机目录规则检查。
 func existingVolumeIssues(plan *bundle.Plan, t *Target, d *Decisions, usedVolumes map[string]bool, addIssue func(Issue)) {
 	for _, v := range plan.Volumes {
 		if !usedVolumes[v.Name] || d.KeepVolume(v.Name) || spec.IsAnonymousVolume(v.Name) {
+			continue
+		}
+		dev := spec.LocalBindDevice(v.Driver, v.Opts)
+		if dev != "" && spec.IsSystemPath(dev) {
+			addIssue(Issue{Level: Stop, Kind: "system_bind_volume", Volume: v.Name,
+				Title: fmt.Sprintf("数据卷 %s 绑定了系统目录 %s，迁入会清空替换该目录，为了安全拒绝自动操作", v.Name, dev),
+				Hint:  "请改用非系统数据目录，或在排除该服务后手动迁移"})
 			continue
 		}
 		cur, ok := t.Volumes[v.Name]
@@ -597,7 +604,7 @@ func existingVolumeIssues(plan *bundle.Plan, t *Target, d *Decisions, usedVolume
 			}
 			continue
 		}
-		if dev := spec.LocalBindDevice(v.Driver, v.Opts); dev != "" {
+		if dev != "" {
 			checkLocalBindDir(v.Name, dev, t, addIssue)
 		}
 	}

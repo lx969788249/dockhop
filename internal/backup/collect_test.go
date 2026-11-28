@@ -57,6 +57,8 @@ func TestSharedWritersIncludeUnlisted(t *testing.T) {
 				io.WriteString(w, `{"Volumes":[{"Name":"data","UsageData":{"Size":10}}]}`)
 			case "/images/sha256:img/json":
 				io.WriteString(w, `{"Id":"sha256:img","Size":100}`)
+			case "/volumes":
+				io.WriteString(w, `{"Volumes":[{"Name":"data","Driver":"local"}]}`)
 			case "/volumes/data":
 				io.WriteString(w, `{"Name":"data","Driver":"local"}`)
 			default:
@@ -119,6 +121,8 @@ func TestSharedWritersIncludeProjectFiles(t *testing.T) {
 			io.WriteString(w, `{}`)
 		case p == "/images/sha256:img/json":
 			io.WriteString(w, `{"Id":"sha256:img","Size":100}`)
+		case p == "/volumes":
+			io.WriteString(w, `{"Volumes":[]}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -211,6 +215,8 @@ func TestCollectSkipsUnixSocketBind(t *testing.T) {
 			io.WriteString(w, `{}`)
 		case "/images/sha256:img/json":
 			io.WriteString(w, `{"Id":"sha256:img","Size":100}`)
+		case "/volumes":
+			io.WriteString(w, `{"Volumes":[]}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -287,6 +293,8 @@ func TestRecheckBeforeStop(t *testing.T) {
 					io.WriteString(w, `{"Volumes":[{"Name":"data","UsageData":{"Size":10}}]}`)
 				case p == "/images/sha256:img/json":
 					io.WriteString(w, `{"Id":"sha256:img","Size":100}`)
+				case p == "/volumes":
+					io.WriteString(w, `{"Volumes":[{"Name":"data","Driver":"local"}]}`)
 				case p == "/volumes/data":
 					io.WriteString(w, `{"Name":"data","Driver":"local"}`)
 				default:
@@ -323,5 +331,35 @@ func TestRecheckBeforeStop(t *testing.T) {
 				t.Errorf("应停下并说出 %s：%v", c.want, err)
 			}
 		})
+	}
+}
+
+// 列出数据卷（GET /volumes）返回 403/500 时，不能当作“没有本地绑定卷”悄悄放行，必须明确报错停下。
+func TestCollectFailsClosedWhenVolumesListFails(t *testing.T) {
+	fake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/containers/json":
+			io.WriteString(w, `[{"Id":"web-id","Names":["/web"]}]`)
+		case "/containers/web-id/json":
+			io.WriteString(w, `{"Id":"web-id","Name":"/web","Image":"sha256:img","Config":{"Image":"alpine"},"State":{"Running":true}}`)
+		case "/system/df":
+			io.WriteString(w, `{}`)
+		case "/images/sha256:img/json":
+			io.WriteString(w, `{"Id":"sha256:img","Size":100}`)
+		case "/volumes":
+			http.Error(w, `{"message":"forbidden"}`, http.StatusForbidden)
+		default:
+			http.NotFound(w, r)
+		}
+		return true
+	})
+	var out bytes.Buffer
+	s := ui.New(&out, false, nil)
+	inv, err := buildInventory(context.Background(), fake.Client(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := collect(context.Background(), fake.Client(), nil, inv, &selection{units: inv.units, items: inv.units[0].items}, "", s); err == nil {
+		t.Fatal("GET /volumes 返回 403 时 collect 必须报错")
 	}
 }

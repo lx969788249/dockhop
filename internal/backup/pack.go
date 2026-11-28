@@ -434,37 +434,50 @@ func (r *run) exportImage(ctx context.Context, link crypto.Link, refs []string, 
 	return int64(n), st.Size(), hex.EncodeToString(sum.Sum(nil)), nil
 }
 
-// verifyImageTarID 检查 docker save 输出的 tar 中 manifest.json（经典存储和 OCI 混合布局）
-// 与 index.json（containerd 镜像存储）记下的摘要是否包含 wantID。
+// verifyImageTarID 检查 docker save 输出的 tar 完整性（全零结束块、无损坏）及 manifest.json（经典存储/OCI 混合布局）
+// 或 index.json（containerd 镜像存储）记下的摘要是否包含 wantID；元数据缺失或归档截断时一律拒绝生成镜像文件。
 func verifyImageTarID(r io.Reader, wantID string, refs []string) error {
 	if !strings.HasPrefix(wantID, "sha256:") {
 		return nil
 	}
-	tr := tar.NewReader(r)
+	trk := bundle.NewTarEOFChecker(r)
+	tr := tar.NewReader(trk)
+	var afterData int64
 	var found []string
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
+			if !trk.EndedWithZeroBlock(afterData) {
+				return &ui.Failure{Reason: fmt.Sprintf("导出的镜像 %s 归档提前结束（缺少 tar 结束标记），已拒绝生成迁移包", strings.Join(refs, "、")),
+					Hint: "Docker 导出连接可能异常断开，请重新运行迁出"}
+			}
 			break
 		}
 		if err != nil {
-			return nil // 非标准 tar（如某些单元测试桩）不阻塞，外层 WriteImageFile 已校验流本身
+			return &ui.Failure{Reason: fmt.Sprintf("导出的镜像 %s 归档损坏，已拒绝生成迁移包", strings.Join(refs, "、")), Err: err,
+				Hint: "请确认 Docker 正常运行后重新运行迁出"}
 		}
+		afterData = trk.BytesRead() + ((h.Size + 511) / 512 * 512)
 		switch path.Clean(strings.TrimPrefix(h.Name, "./")) {
 		case "manifest.json":
 			b, err := io.ReadAll(io.LimitReader(tr, 4<<20))
-			if err == nil {
-				found = append(found, manifestConfigIDs(b)...)
+			if err != nil {
+				return &ui.Failure{Reason: fmt.Sprintf("读取镜像 %s 清单失败，已拒绝生成迁移包", strings.Join(refs, "、")), Err: err,
+					Hint: "请重新运行迁出"}
 			}
+			found = append(found, manifestConfigIDs(b)...)
 		case "index.json":
 			b, err := io.ReadAll(io.LimitReader(tr, 4<<20))
-			if err == nil {
-				found = append(found, indexManifestIDs(b)...)
+			if err != nil {
+				return &ui.Failure{Reason: fmt.Sprintf("读取镜像 %s 索引失败，已拒绝生成迁移包", strings.Join(refs, "、")), Err: err,
+					Hint: "请重新运行迁出"}
 			}
+			found = append(found, indexManifestIDs(b)...)
 		}
 	}
 	if len(found) == 0 {
-		return nil
+		return &ui.Failure{Reason: fmt.Sprintf("导出的镜像 %s 缺少有效的 manifest.json / index.json 元数据，归档可能不完整", strings.Join(refs, "、")),
+			Hint: "请确认镜像未损坏后重新运行迁出"}
 	}
 	for _, id := range found {
 		if id == wantID {

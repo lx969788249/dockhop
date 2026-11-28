@@ -745,6 +745,7 @@ func TestRollbackAgainKeepsRebuiltOldCompose(t *testing.T) {
 			Raw: json.RawMessage(`{"Id":"old-app","Name":"/stack-app-1","Image":"sha256:original","Config":{"Image":"alpine"},"HostConfig":{}}`)}}},
 		{Op: opOldImages, Name: "stack"},
 		{Op: opComposeUp, Name: "stack"},
+		{Op: opCreated, Name: "stack-app-1", ID: "new-app", Names: []string{"stack"}},
 	} {
 		j.add(e)
 	}
@@ -1299,27 +1300,35 @@ func TestEveryOpHandled(t *testing.T) {
 			t.Error(p)
 		}
 	}
-	// 所有记录都必须在 splitPartial 里有明确归属，不丢不乱。
+	// 所有记录都必须在 splitPartial 里有明确且独立的预期归属（不以 opRules 自身作期望）。
+	wantAlwaysUndo := map[Op]bool{opStart: true, opImages: true, opRebuilt: true}
+	wantNoSide := map[Op]bool{opCommit: true, opPartialCommit: true}
 	var tagged []Entry
 	for _, e := range entries {
 		e.Group = "1"
 		tagged = append(tagged, e)
 	}
-	undoEntries, kept := splitPartial(tagged, []string{"1"})
+	undoKept, keptSide := splitPartial(tagged, []string{"1"})
+	undoDrop, dropKeep := splitPartial(tagged, []string{"2"})
 	for _, e := range tagged {
-		switch opRules[e.Op].partial {
-		case byGroup:
-			if !slices.ContainsFunc(kept, func(x Entry) bool { return x.Op == e.Op }) {
-				t.Errorf("byGroup 记录 %s 在保留组时应进入 kept", e.Op)
+		switch {
+		case wantAlwaysUndo[e.Op]:
+			if !slices.ContainsFunc(undoKept, func(x Entry) bool { return x.Op == e.Op }) ||
+				!slices.ContainsFunc(undoDrop, func(x Entry) bool { return x.Op == e.Op }) {
+				t.Errorf("%s 无论保留哪组都必须进入 undo", e.Op)
 			}
-		case alwaysUndo:
-			if !slices.ContainsFunc(undoEntries, func(x Entry) bool { return x.Op == e.Op }) {
-				t.Errorf("alwaysUndo 记录 %s 应进入 undo", e.Op)
+		case wantNoSide[e.Op]:
+			if slices.ContainsFunc(keptSide, func(x Entry) bool { return x.Op == e.Op }) ||
+				slices.ContainsFunc(undoKept, func(x Entry) bool { return x.Op == e.Op }) {
+				t.Errorf("%s 不应进入任何一边", e.Op)
 			}
-		case noSide:
-			if slices.ContainsFunc(kept, func(x Entry) bool { return x.Op == e.Op }) ||
-				slices.ContainsFunc(undoEntries, func(x Entry) bool { return x.Op == e.Op }) {
-				t.Errorf("noSide 记录 %s 不应进入任何一边", e.Op)
+		default:
+			if !slices.ContainsFunc(keptSide, func(x Entry) bool { return x.Op == e.Op }) {
+				t.Errorf("组 1 保留时 %s 应进入 kept", e.Op)
+			}
+			if !slices.ContainsFunc(undoDrop, func(x Entry) bool { return x.Op == e.Op }) ||
+				slices.ContainsFunc(dropKeep, func(x Entry) bool { return x.Op == e.Op }) {
+				t.Errorf("组 1 未保留时 %s 应进入 undo 而非 keep", e.Op)
 			}
 		}
 	}
@@ -1554,22 +1563,27 @@ func TestRestoreAndRollbackLocalBindVolumeExistingDir(t *testing.T) {
 }
 
 // 崩溃后管理员用原名启动了应急容器（ID 从未出现在本次事务的 opCreated 里）：
-// 回滚（含 opRename 与已记录 opCreated 的 opComposeUp/opComposeOld）绝不能删掉应急容器，必须保留它并报告问题。
+// 回滚（含 opRename 与已记录 opCreated 的 opComposeUp/opComposeOld）绝不能停止或删掉应急容器，必须保留它并报告问题。
 func TestRollbackPreservesEmergencyContainer(t *testing.T) {
-	var deleted []string
+	var deleted, stopped []string
 	fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
 		p := req.URL.Path
 		switch {
+		case p == "/containers/json":
+			io.WriteString(w, `[]`)
 		case req.Method == http.MethodGet && p == "/containers/web.dockhop-backup-1/json":
 			io.WriteString(w, `{"Id":"old-web","Name":"/web.dockhop-backup-1","State":{"Running":false}}`)
 		case req.Method == http.MethodGet && p == "/containers/web/json":
-			io.WriteString(w, `{"Id":"emergency-web","Name":"/web","Image":"sha256:hotfix","State":{"Running":true}}`)
+			io.WriteString(w, `{"Id":"emergency-web","Name":"/web","Image":"sha256:hotfix","State":{"Status":"running","Running":true}}`)
 		case req.Method == http.MethodGet && p == "/containers/old-app/json":
 			http.Error(w, `{"message":"no such container"}`, 404)
 		case req.Method == http.MethodGet && p == "/containers/stack-app-1/json":
-			io.WriteString(w, `{"Id":"emergency-app","Name":"/stack-app-1","Image":"sha256:hotfix","State":{"Running":false}}`)
+			io.WriteString(w, `{"Id":"emergency-app","Name":"/stack-app-1","Image":"sha256:hotfix","State":{"Status":"running","Running":true}}`)
 		case req.Method == http.MethodGet && p == "/containers/migrated-app/json":
 			http.Error(w, `{"message":"no such container"}`, 404)
+		case req.Method == http.MethodPost && strings.HasSuffix(p, "/stop"):
+			stopped = append(stopped, p)
+			w.WriteHeader(204)
 		case req.Method == http.MethodDelete:
 			deleted = append(deleted, p)
 			w.WriteHeader(204)
@@ -1591,6 +1605,11 @@ func TestRollbackPreservesEmergencyContainer(t *testing.T) {
 		{Op: opCreated, Name: "stack-app-1", ID: "migrated-app", Names: []string{"stack"}},
 	}
 	problems := u.rollback(context.Background(), entries)
+	for _, s := range stopped {
+		if strings.Contains(s, "emergency") {
+			t.Fatalf("回滚误停了运行中的应急容器：%v", stopped)
+		}
+	}
 	for _, d := range deleted {
 		if strings.Contains(d, "emergency") {
 			t.Fatalf("回滚误删了应急容器：%v", deleted)
@@ -1599,5 +1618,219 @@ func TestRollbackPreservesEmergencyContainer(t *testing.T) {
 	joined := strings.Join(problems, "；")
 	if !strings.Contains(joined, "旧容器 web") || !strings.Contains(joined, "原来的容器 stack-app-1") {
 		t.Fatalf("遇到应急占位容器应报告问题并保留备份：%v", problems)
+	}
+}
+
+// 目标端备份原数据卷（saveVolume）时若 Docker 归档流在成员边界提前截断，
+// 必须在清空原卷之前当场拒收并清理坏备份文件。
+func TestSaveVolumeRejectsTruncatedBackupBeforeWipe(t *testing.T) {
+	var tarBuf bytes.Buffer
+	tw := tar.NewWriter(&tarBuf)
+	tw.WriteHeader(&tar.Header{Name: "dockhop-data/", Typeflag: tar.TypeDir, Mode: 0o755})
+	tw.WriteHeader(&tar.Header{Name: "dockhop-data/a.txt", Typeflag: tar.TypeReg, Size: 5, Mode: 0o644})
+	tw.Write([]byte("hello"))
+	tw.Close()
+	truncated := tarBuf.Bytes()[:1024] // 成员边界干净 EOF，缺少全零结束块
+
+	fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+		switch {
+		case req.URL.Path == "/containers/create":
+			io.WriteString(w, `{"Id":"reader-helper"}`)
+		case req.URL.Path == "/containers/reader-helper/archive" && req.Method == http.MethodGet:
+			w.Write(truncated)
+		case req.Method == http.MethodDelete:
+			w.WriteHeader(204)
+		default:
+			return false
+		}
+		return true
+	})
+	dc := fake.Client()
+	mg := testMigrate(t, Deps{Docker: dc}, Options{})
+	mg.vio = &volumeIO{dc: dc, image: "alpine"}
+	outPath := filepath.Join(t.TempDir(), "vol-backup.tar")
+	if err := mg.saveVolume(context.Background(), "data", outPath); err == nil {
+		t.Fatal("残缺卷备份必须报错")
+	}
+	if _, err := os.Stat(outPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("校验失败的残缺备份文件应被删除：%v", err)
+	}
+}
+
+// 新建本地绑定卷且底层目录已有文件时，若首次回滚写回旧数据遇到一次临时 503 错误，
+// 循环处理到较早那条无 Backup 的 opVolume 时绝不能删掉该卷，确保故障解除后二次回滚能成功放回原数据。
+func TestRollbackPreservesNewBindVolumeWhenRestoreWriteFails(t *testing.T) {
+	backup := filepath.Join(t.TempDir(), "orig.tar")
+	f, _ := os.Create(backup)
+	tw := tar.NewWriter(f)
+	tw.WriteHeader(&tar.Header{Name: "dockhop-data/", Typeflag: tar.TypeDir, Mode: 0o755})
+	tw.WriteHeader(&tar.Header{Name: "dockhop-data/keep.txt", Typeflag: tar.TypeReg, Size: 4, Mode: 0o644})
+	tw.Write([]byte("orig"))
+	tw.Close()
+	f.Close()
+
+	volExists := true
+	writeAttempts := 0
+	removedVol := 0
+	fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+		p := req.URL.Path
+		switch {
+		case req.Method == http.MethodGet && p == "/volumes/bindvol":
+			if !volExists {
+				http.Error(w, `{"message":"no such volume"}`, 404)
+				return true
+			}
+			io.WriteString(w, `{"Name":"bindvol","Driver":"local"}`)
+		case req.Method == http.MethodDelete && p == "/volumes/bindvol":
+			volExists = false
+			removedVol++
+			w.WriteHeader(204)
+		case p == "/containers/create":
+			io.WriteString(w, `{"Id":"helper-1"}`)
+		case p == "/containers/helper-1/start":
+			w.WriteHeader(204)
+		case p == "/containers/helper-1/wait":
+			io.WriteString(w, `{"StatusCode":0}`)
+		case p == "/containers/helper-1/archive" && req.Method == http.MethodPut:
+			io.Copy(io.Discard, req.Body)
+			writeAttempts++
+			if writeAttempts == 1 {
+				http.Error(w, `{"message":"transient 503"}`, http.StatusServiceUnavailable)
+				return true
+			}
+			w.WriteHeader(200)
+		case req.Method == http.MethodDelete:
+			w.WriteHeader(204)
+		default:
+			return false
+		}
+		return true
+	})
+	dc := fake.Client()
+	var out bytes.Buffer
+	u := testUndo(t, dc, ui.New(&out, false, nil))
+	u.vio = &volumeIO{dc: dc, image: "alpine", helperBin: "/unused"}
+	entries := []Entry{
+		{Op: opVolume, Name: "bindvol", Existed: false},
+		{Op: opVolume, Name: "bindvol", Existed: false, Backup: backup},
+	}
+
+	// 第一次回滚：写回旧数据遇 503 失败，必须保留卷和备份文件。
+	p1 := u.rollback(context.Background(), entries)
+	if len(p1) == 0 || !volExists || removedVol != 0 {
+		t.Fatalf("写回失败时绝不能删掉新建绑定卷：problems=%v volExists=%v removedVol=%d", p1, volExists, removedVol)
+	}
+	if _, err := os.Stat(backup); err != nil {
+		t.Fatalf("写回失败后备份文件应保留以供重试：%v", err)
+	}
+
+	// 第二次回滚：故障恢复，成功写回旧数据并删除新建卷。
+	p2 := u.rollback(context.Background(), entries)
+	if len(p2) != 0 || volExists || removedVol != 1 {
+		t.Fatalf("第二次重试应成功放回原数据并删卷：problems=%v volExists=%v removedVol=%d", p2, volExists, removedVol)
+	}
+}
+
+// Compose 回滚覆盖两个关键中断窗口：
+//  1. 尚未记下任何 opCreated 时管理员启动了运行中的应急容器：绝不删除也不停止，必须保留并报告；
+//  2. 多副本仅持久化了第一个 opCreated：未记下的 created 状态第二副本仍被清除，无静默残留。
+func TestRollbackComposePartialAndZeroOpCreated(t *testing.T) {
+	t0 := time.Now().Add(-time.Minute)
+	tAfter := time.Now().UTC().Format(time.RFC3339Nano)
+
+	t.Run("零opCreated时保留运行中的应急容器并报告", func(t *testing.T) {
+		var deleted, stopped []string
+		fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+			switch {
+			case req.URL.Path == "/containers/json":
+				io.WriteString(w, `[{"Id":"emerg-1","Names":["/proj-web-1"]}]`)
+			case req.URL.Path == "/containers/emerg-1/json":
+				fmt.Fprintf(w, `{"Id":"emerg-1","Name":"/proj-web-1","Created":%q,"State":{"Status":"running","Running":true}}`, tAfter)
+			case req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/stop"):
+				stopped = append(stopped, req.URL.Path)
+				w.WriteHeader(204)
+			case req.Method == http.MethodDelete:
+				deleted = append(deleted, req.URL.Path)
+				w.WriteHeader(204)
+			default:
+				return false
+			}
+			return true
+		})
+		var out bytes.Buffer
+		u := testUndo(t, fake.Client(), ui.New(&out, false, nil))
+		problems := u.rollback(context.Background(), []Entry{{Op: opComposeUp, Time: t0, Name: "proj"}})
+		if len(deleted) != 0 || len(stopped) != 0 {
+			t.Fatalf("绝不能删除或停止运行中的应急容器：deleted=%v stopped=%v", deleted, stopped)
+		}
+		if len(problems) == 0 || !strings.Contains(strings.Join(problems, "；"), "已保留") {
+			t.Fatalf("应明确报告保留了未知运行中容器：%v", problems)
+		}
+	})
+
+	t.Run("部分opCreated时未落库的created副本一并清除", func(t *testing.T) {
+		live := map[string]bool{"new-1": true, "new-2": true}
+		fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+			p := req.URL.Path
+			switch {
+			case p == "/containers/json":
+				var items []string
+				for id := range live {
+					items = append(items, fmt.Sprintf(`{"Id":%q,"Names":["/proj-web-%s"]}`, id, id))
+				}
+				io.WriteString(w, "["+strings.Join(items, ",")+"]")
+			case strings.HasPrefix(p, "/containers/") && strings.HasSuffix(p, "/json"):
+				id := strings.TrimSuffix(strings.TrimPrefix(p, "/containers/"), "/json")
+				if !live[id] {
+					http.Error(w, `{"message":"no such container"}`, 404)
+					return true
+				}
+				fmt.Fprintf(w, `{"Id":%q,"Name":"/proj-web-%s","Created":%q,"State":{"Status":"created","Running":false}}`, id, id, tAfter)
+			case req.Method == http.MethodDelete && strings.HasPrefix(p, "/containers/"):
+				id := strings.TrimPrefix(p, "/containers/")
+				delete(live, id)
+				w.WriteHeader(204)
+			case p == "/networks":
+				io.WriteString(w, `[]`)
+			default:
+				return false
+			}
+			return true
+		})
+		var out bytes.Buffer
+		u := testUndo(t, fake.Client(), ui.New(&out, false, nil))
+		entries := []Entry{
+			{Op: opComposeUp, Time: t0, Name: "proj"},
+			{Op: opCreated, Name: "proj-web-new-1", ID: "new-1", Names: []string{"proj"}},
+		}
+		problems := u.rollback(context.Background(), entries)
+		if len(problems) != 0 || len(live) != 0 {
+			t.Fatalf("两个本次新建副本都应被清除：problems=%v live=%v", problems, live)
+		}
+	})
+}
+
+// 部分提交（endPartial）时若回滚因 panic 等原因未完成（rollbackDone=false），
+// 结果摘要绝不能误报“没有迁入（已删除）”。
+func TestPartialReportDoesNotClaimDeletedWhenRollbackInterrupted(t *testing.T) {
+	r := testRun(t, Deps{}, Options{})
+	r.out.committed, r.out.partial, r.out.rollbackDone = true, true, false
+	ok := []*group{{id: "1", items: []*citem{{m: bundle.Container{Name: "web"}}}}}
+	failed := []*group{{id: "2", items: []*citem{{m: bundle.Container{Name: "db"}}}}}
+	lines := strings.Join(r.partialReportLines(ok, failed, nil), "\n")
+	if strings.Contains(lines, "没有迁入（已删除）") {
+		t.Fatalf("rollbackDone=false 时不能误报已删除：\n%s", lines)
+	}
+	if !strings.Contains(lines, "删除过程被意外中断") {
+		t.Fatalf("应明确提示删除过程被意外中断：\n%s", lines)
+	}
+}
+
+// runSteps 遇到未预料 panic 时必须 recover 并转成 *ui.Failure，不让外层回滚逻辑被跳过。
+func TestRunStepsRecoversPanic(t *testing.T) {
+	r := testRun(t, Deps{Docker: nil}, Options{})
+	err := r.runSteps(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "内部错误") {
+		t.Fatalf("runSteps 应捕获 panic 并返回内部错误，实际：%v", err)
 	}
 }

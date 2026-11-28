@@ -23,7 +23,7 @@ func (r *run) begin(tool *compose.Tool, chk *checked, pkg *bundleFiles, sc *scop
 	if err := os.RemoveAll(r.rbDir); err != nil {
 		return nil, &ui.Failure{Reason: "无法清理回滚资料目录 " + r.rbDir, Err: err}
 	}
-	j, err := openJournal(r.rbDir)
+	j, err := openJournalFor(r.rbDir, r.engineID)
 	if err != nil {
 		return nil, &ui.Failure{Reason: "无法创建事务日志，为了安全没有改动任何东西", Err: err, Hint: "检查 " + r.Home + " 是否可写"}
 	}
@@ -121,6 +121,9 @@ func (r *run) recoverInterrupted(ctx context.Context) error {
 		return &ui.Failure{Reason: "上次迁入的事务日志读不了，没法自动删除上次迁入的内容", Err: err,
 			Hint: "回滚资料都保留在 " + r.rbDir + "（journal.jsonl 记着每一处改动），请人工处理后删除这个目录再重新运行"}
 	}
+	if err := r.checkJournalEngine(ctx, entries, r.rbDir); err != nil {
+		return err
+	}
 	r.undo.vio, _ = r.newVolumeIO(ctx)
 	if kept, ok := partialCommit(entries); ok {
 		return r.resumePartial(ctx, entries, kept)
@@ -186,12 +189,38 @@ func (r *run) parkLeftovers(left []string) error {
 	return nil
 }
 
+// checkJournalEngine 确认事务日志记录的 Docker 引擎 ID 与当前连接的引擎一致，防止切到另一台引擎后误删同名资源。
+func (r *run) checkJournalEngine(ctx context.Context, entries []Entry, dir string) error {
+	want := journalEngineID(entries)
+	if want == "" {
+		return nil
+	}
+	cur := r.engineID
+	if cur == "" && r.Docker != nil {
+		if info, err := r.Docker.Info(ctx); err == nil {
+			cur = info.ID
+			r.engineID = cur
+		}
+	}
+	if cur != "" && cur != want {
+		return &ui.Failure{
+			Reason: "上次迁入的事务日志属于另一台 Docker 引擎，与当前连接的 Docker 不是同一个引擎，为了安全已中止恢复",
+			Hint:   "请切回上次迁入所用的 DOCKER_HOST 后再运行，或确认无误后手动处理 " + dir,
+		}
+	}
+	return nil
+}
+
 // cleanLeftovers 接着删以前迁入没删干净的回滚资料（见 parkLeftovers）：删干净了，记录也删掉；还有删不掉的，
-// 记录留着，说一声，下次迁入再删。
+// 记录留着，说一声，下次迁入再删。属于另一台 Docker 引擎的遗留目录直接跳过。
 func (r *run) cleanLeftovers(ctx context.Context) {
 	dirs, _ := filepath.Glob(filepath.Join(filepath.Dir(r.rbDir), "leftover-*"))
 	for _, dir := range dirs {
 		entries, err := readJournal(dir)
+		if err == nil && r.checkJournalEngine(ctx, entries, dir) != nil {
+			r.Log.Printf("跳过属于另一台 Docker 引擎的回滚资料目录：%s", dir)
+			continue
+		}
 		left := []string{"日志读不了：" + fmt.Sprint(err)}
 		if err == nil {
 			left = r.undo.cleanupCommitted(ctx, entries)

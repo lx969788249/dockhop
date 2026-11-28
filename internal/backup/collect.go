@@ -296,7 +296,11 @@ func collect(ctx context.Context, dc *docker.Client, tool *compose.Tool, inv *in
 		out.projects = append(out.projects, p)
 	}
 
-	volList, _ := dc.Volumes(ctx)
+	volList, err := dc.Volumes(ctx)
+	if err != nil {
+		return nil, &ui.Failure{Reason: "读取数据卷列表失败，没法确认有没有其他容器共用本地绑定卷目录", Err: err,
+			Hint: "确认 Docker 运行正常且有权限列出数据卷后重新运行"}
+	}
 	shared, err := sharers(inv, sel.items, out.volumeNames(), out.hostPaths(), spec.LocalBindPaths(volList), screen)
 	if err != nil {
 		return nil, err
@@ -608,7 +612,11 @@ func (r *run) recheck(ctx context.Context, col *collected) error {
 			sel = append(sel, cur)
 		}
 	}
-	volList, _ := r.Docker.Volumes(ctx)
+	volList, err := r.Docker.Volumes(ctx)
+	if err != nil {
+		return &ui.Failure{Reason: "读取数据卷列表失败，没法确认有没有其他容器共用本地绑定卷目录，为了安全没有停止任何容器", Err: err,
+			Hint: "确认 Docker 运行正常且有权限列出数据卷后重新运行"}
+	}
 	shared, err := sharers(now, sel, col.volumeNames(), col.hostPaths(), spec.LocalBindPaths(volList), s)
 	if err != nil {
 		return err

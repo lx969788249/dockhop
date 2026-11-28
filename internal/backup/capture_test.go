@@ -342,3 +342,18 @@ func TestChangesStream(t *testing.T) {
 		t.Errorf("读不到时应停下：%v", err)
 	}
 }
+
+// 默认停机打包时文件意外缩短必须报错（不能静默补 0 掩盖外部进程仍在写入）；allowShrink=true 才补 0。
+func TestCopyOpenRejectsShrinkWhenStopped(t *testing.T) {
+	var out bytes.Buffer
+	if err := copyOpen(context.Background(), &out, strings.NewReader("abc"), "/data/a.db", 8, false, t.Logf); err == nil {
+		t.Fatal("停机打包期间文件缩短必须报错")
+	}
+	out.Reset()
+	if err := copyOpen(context.Background(), &out, strings.NewReader("abc"), "/data/a.db", 8, true, t.Logf); err != nil {
+		t.Fatalf("allowShrink=true 时应补 0 保 tar 结构：%v", err)
+	}
+	if !bytes.Equal(out.Bytes(), []byte{'a', 'b', 'c', 0, 0, 0, 0, 0}) {
+		t.Fatalf("补 0 结果不对：%x", out.Bytes())
+	}
+}

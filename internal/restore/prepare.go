@@ -114,6 +114,9 @@ func (r *migrate) stopContainer(ctx context.Context, e Entry) error {
 	if err := r.Docker.StopContainer(ctx, e.ID, nil); err != nil {
 		return &ui.Failure{Reason: "没能停止新服务器上的容器 " + e.Name, Err: err}
 	}
+	if ct, _, err := r.Docker.InspectContainer(ctx, e.ID); err == nil && (ct.State.ExitCode == 137 || ct.State.OOMKilled) {
+		r.Screen.Warn("新服务器上的容器 %s 停止超时被强制结束（退出码 %d），若回滚或恢复该服务请检查数据完整性", e.Name, ct.State.ExitCode)
+	}
 	return nil
 }
 
@@ -153,6 +156,9 @@ func (r *migrate) backupProject(ctx context.Context, project string, list []dock
 		full, _, err := dc.InspectContainer(ctx, o.ID)
 		if err != nil {
 			return &ui.Failure{Reason: "读取已有的 Compose 容器 " + o.Name + " 失败，为了安全没有删除它", Err: err}
+		}
+		if full.State.ExitCode == 137 || full.State.OOMKilled {
+			s.Warn("新服务器上的容器 %s 停止超时被强制结束（退出码 %d），若回滚后恢复该服务请检查数据完整性", o.Name, full.State.ExitCode)
 		}
 		if !spec.WritableChanged(changes, spec.MountDestinations(full)) {
 			continue

@@ -169,28 +169,7 @@ func (r *run) report(ctx context.Context, end ending) error {
 	case end == endPartial:
 		ok, failed := sc.splitGroups()
 		rep.Result = "⚠️ 只迁入了一部分"
-		lines = append(lines, "已经迁入、正常运行："+labels(ok))
-		if len(chk.done) > 0 {
-			lines = append(lines, "上次已经迁入："+strings.Join(chk.done, "、"))
-		}
-		if len(r.out.rollbackIssues) == 0 {
-			lines = append(lines, "没有迁入（已删除）："+labels(failed))
-		} else {
-			lines = append(lines, "没有迁入、也没能删干净："+labels(failed))
-			lines = append(lines, "重要：请先不要启动它们，按下面的情况人工处理")
-			for _, p := range r.out.rollbackIssues {
-				lines = append(lines, "  · "+p)
-			}
-			lines = append(lines, "回滚资料："+r.rbDir+"（下次运行迁入时会提示继续删除）")
-		}
-		if len(r.out.cleanupLeft) > 0 {
-			left := "有些回滚资料没能删除：" + strings.Join(r.out.cleanupLeft, "；")
-			if len(r.out.rollbackIssues) == 0 {
-				left += "（下次运行迁入时会接着删除）"
-			}
-			lines = append(lines, left)
-		}
-		lines = append(lines, "处理好问题后，用同一个链接重新迁入：已经迁入的会跳过，只迁入剩下的")
+		lines = append(lines, r.partialReportLines(ok, failed, chk.done)...)
 		status.Result = "partial"
 		status.Message = "没能启动：" + labels(failed)
 	case end == endCommitted:
@@ -247,4 +226,38 @@ func (r *run) report(ctx context.Context, end ending) error {
 		return nil
 	}
 	return ui.ErrReported
+}
+
+func (r *run) partialReportLines(ok, failed []*group, done []string) []string {
+	lines := []string{"已经迁入、正常运行：" + labels(ok)}
+	if len(done) > 0 {
+		lines = append(lines, "上次已经迁入："+strings.Join(done, "、"))
+	}
+	switch {
+	case r.out.rollbackDone && len(r.out.rollbackIssues) == 0:
+		lines = append(lines, "没有迁入（已删除）："+labels(failed))
+	case !r.out.rollbackDone:
+		lines = append(lines,
+			"没有迁入、删除过程被意外中断："+labels(failed),
+			"重要：请先不要启动它们，下次运行迁入时会接着删除未完成的部分",
+			"回滚资料："+r.rbDir,
+		)
+	default:
+		lines = append(lines,
+			"没有迁入、也没能删干净："+labels(failed),
+			"重要：请先不要启动它们，按下面的情况人工处理",
+		)
+		for _, p := range r.out.rollbackIssues {
+			lines = append(lines, "  · "+p)
+		}
+		lines = append(lines, "回滚资料："+r.rbDir+"（下次运行迁入时会提示继续删除）")
+	}
+	if len(r.out.cleanupLeft) > 0 {
+		left := "有些回滚资料没能删除：" + strings.Join(r.out.cleanupLeft, "；")
+		if r.out.rollbackDone && len(r.out.rollbackIssues) == 0 {
+			left += "（下次运行迁入时会接着删除）"
+		}
+		lines = append(lines, left)
+	}
+	return append(lines, "处理好问题后，用同一个链接重新迁入：已经迁入的会跳过，只迁入剩下的")
 }

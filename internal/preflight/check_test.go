@@ -1023,4 +1023,28 @@ func TestEvaluateLocalBindVolumeBackingDir(t *testing.T) {
 	if i := find(Evaluate(p, tg, &Decisions{SkipContainers: []string{"old"}}, Options{}), "skip_with_data"); i == nil || i.Level != Ask {
 		t.Errorf("绑定卷底层目录与保留容器的 bind 重叠时应报 skip_with_data：%+v", i)
 	}
+
+	// 5) o=rbind 同样受底层目录已有文件检查保护
+	pRbind := testPlan()
+	pRbind.Containers = append(pRbind.Containers, bundle.PlanContainer{Name: "app2", State: "running", Volumes: []string{"rbindvol"}})
+	pRbind.Volumes = append(pRbind.Volumes, bundle.PlanVolume{
+		Name: "rbindvol", Driver: "local", Bytes: 1 << 20,
+		Opts: map[string]string{"type": "none", "o": "rbind", "device": "/srv/rbindvol"},
+	})
+	tg = testTarget()
+	tg.HasContent = func(path string) bool { return path == "/srv/rbindvol" }
+	if i := find(Evaluate(pRbind, tg, &Decisions{}, Options{}), "volume_replace"); i == nil || i.Level != Info || !strings.Contains(i.Title, "/srv/rbindvol") {
+		t.Errorf("o=rbind 绑定卷底层目录已有文件时应提示会替换：%+v", i)
+	}
+
+	// 6) 本地绑定卷指向系统目录（如 /etc）：直接 Stop 拦下
+	pSys := testPlan()
+	pSys.Containers = append(pSys.Containers, bundle.PlanContainer{Name: "sysapp", State: "running", Volumes: []string{"sysvol"}})
+	pSys.Volumes = append(pSys.Volumes, bundle.PlanVolume{
+		Name: "sysvol", Driver: "local", Bytes: 1 << 20,
+		Opts: map[string]string{"type": "none", "o": "rbind", "device": "/etc"},
+	})
+	if i := find(Evaluate(pSys, testTarget(), &Decisions{}, Options{}), "system_bind_volume"); i == nil || i.Level != Stop {
+		t.Errorf("指向系统目录的本地绑定卷应直接 Stop：%+v", i)
+	}
 }

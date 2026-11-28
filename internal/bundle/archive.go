@@ -72,16 +72,22 @@ func ScanArchive(r io.Reader, roots ...string) error { return scan(r, roots, tru
 // （容器里改动的路径：打包时可能已经被删掉，也可能本身就是软链接）。
 func ScanChanges(r io.Reader, roots ...string) error { return scan(r, roots, false) }
 
-// tarEOFChecker 跟踪 tar 底层读取的字节数和最后 512 字节：Go 的 tar.NewReader 在成员边界提前
+// TarEOFChecker 跟踪 tar 底层读取的字节数和最后 512 字节：Go 的 tar.NewReader 在成员边界提前
 // 遇到 io.EOF 时也会安静地返回 io.EOF，靠它核验流确实读到了至少一个全零结束块，避免截断归档蒙混过关。
-type tarEOFChecker struct {
+type TarEOFChecker struct {
 	r       io.Reader
 	n       int64
 	tail    [512]byte
 	tailLen int
 }
 
-func (c *tarEOFChecker) Read(p []byte) (int, error) {
+// NewTarEOFChecker 返回一个带全零结束块校验的 tar 底层包装读取器。
+func NewTarEOFChecker(r io.Reader) *TarEOFChecker { return &TarEOFChecker{r: r} }
+
+// BytesRead 返回已从底层流读取的总字节数。
+func (c *TarEOFChecker) BytesRead() int64 { return c.n }
+
+func (c *TarEOFChecker) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	if n > 0 {
 		c.n += int64(n)
@@ -98,7 +104,8 @@ func (c *tarEOFChecker) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (c *tarEOFChecker) endedWithZeroBlock(afterData int64) bool {
+// EndedWithZeroBlock 判断最后一个成员数据块之后是否至少存在一个全零的 512 字节结束块。
+func (c *TarEOFChecker) EndedWithZeroBlock(afterData int64) bool {
 	if c.n-afterData < 512 || c.tailLen < 512 {
 		return false
 	}
@@ -117,13 +124,13 @@ func scan(r io.Reader, roots []string, rootsMustExist bool) error {
 	}
 	kinds := map[string]byte{}
 	links := map[string]string{}
-	trk := &tarEOFChecker{r: r}
+	trk := NewTarEOFChecker(r)
 	tr := tar.NewReader(trk)
 	var afterData int64
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
-			if !trk.endedWithZeroBlock(afterData) {
+			if !trk.EndedWithZeroBlock(afterData) {
 				return fmt.Errorf("%w：归档提前结束（缺少 tar 结束标记）", ErrUnsafe)
 			}
 			break
@@ -131,7 +138,7 @@ func scan(r io.Reader, roots []string, rootsMustExist bool) error {
 		if err != nil {
 			return fmt.Errorf("%w：数据读不了（%v）", ErrUnsafe, err)
 		}
-		afterData = trk.n + ((h.Size + 511) / 512 * 512)
+		afterData = trk.BytesRead() + ((h.Size + 511) / 512 * 512)
 		name, err := memberPath(h.Name)
 		if err != nil {
 			return err

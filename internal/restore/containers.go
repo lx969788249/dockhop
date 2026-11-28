@@ -193,7 +193,13 @@ func (r *migrate) imageWithout(ctx context.Context, base string, deleted []strin
 		return "", err
 	}
 	if code, err := dc.WaitContainer(ctx, id); err != nil || code != 0 {
-		return "", fmt.Errorf("删除文件失败（退出码 %d）：%v %s", code, err, dc.ContainerLogs(ctx, id, 5))
+		if logs := strings.TrimSpace(dc.ContainerLogs(ctx, id, 5)); logs != "" && r.Log != nil {
+			r.Log.LocalBlock("删除容器 "+name+" 内旧文件临时容器输出：", logs)
+		}
+		if err != nil {
+			return "", fmt.Errorf("删除文件失败：%v", err)
+		}
+		return "", fmt.Errorf("删除文件失败（退出码 %d，详情见本地日志）", code)
 	}
 	tag := name
 	if len(tag) > 128 {
@@ -404,6 +410,12 @@ func (r *migrate) createProject(ctx context.Context, u *unit) error {
 	if err != nil {
 		return err
 	}
+	type matched struct {
+		it   *citem
+		name string
+		id   string
+	}
+	var pairs []matched
 	for _, svc := range services {
 		old := replicas(members, svc)
 		var created []docker.ContainerSummary
@@ -419,14 +431,17 @@ func (r *migrate) createProject(ctx context.Context, u *unit) error {
 			return fmt.Errorf("服务 %s 在旧服务器上有 %d 个容器，新服务器上创建出了 %d 个", svc, len(old), len(created))
 		}
 		for i, it := range old {
-			it.newID = created[i].ID
 			name := created[i].Name()
 			if name == "" {
 				name = it.m.Name
 			}
-			if err := r.j.add(Entry{Op: opCreated, Name: name, ID: it.newID, Names: []string{p.Name}}); err != nil {
-				return err
-			}
+			pairs = append(pairs, matched{it: it, name: name, id: created[i].ID})
+		}
+	}
+	for _, m := range pairs {
+		m.it.newID = m.id
+		if err := r.j.add(Entry{Op: opCreated, Name: m.name, ID: m.id, Names: []string{p.Name}}); err != nil {
+			return err
 		}
 	}
 	for _, it := range members {

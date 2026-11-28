@@ -199,8 +199,13 @@ func (r *run) findWriters(ctx context.Context, chk *checked, sc *scope, existing
 	match := r.counterparts(chk, existing)
 	volumes, dirs := writeSet(sc.writes(chk))
 	paths := realPaths(dirs)
-	volList, _ := r.Docker.Volumes(ctx)
+	volList, err := r.Docker.Volumes(ctx)
+	if err != nil {
+		return nil, &ui.Failure{Reason: "读取新服务器的数据卷列表失败，没法确认有没有其他容器共用本地绑定卷目录（还没有改动已有的服务和数据）", Err: err,
+			Hint: "确认 Docker 运行正常且有权限列出数据卷后重新运行"}
+	}
 	volPaths := spec.LocalBindPaths(volList)
+	sc.volPaths = volPaths
 	self, _ := os.Hostname()
 	var writers, others []writer
 	for _, c := range existing {

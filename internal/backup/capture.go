@@ -246,12 +246,13 @@ func walkRoot(root string, fn func(p, real string, d fs.DirEntry, err error) err
 // root 本身是软链接时打包它指向的内容（见 walkRoot）。excludes 里的路径不打包，按原来的写法
 // 或者真实路径（挂载目录记的是真实路径）都行。
 type hostTar struct {
-	ctx      context.Context
-	roots    []string
-	base     string
-	excludes []string
-	bigLimit int64
-	logf     func(string, ...any)
+	ctx         context.Context
+	roots       []string
+	base        string
+	excludes    []string
+	bigLimit    int64
+	allowShrink bool // 仅 --no-stop 不停机打包时允许文件变短后用 0 补齐；默认停机打包发现文件缩短直接报错
+	logf        func(string, ...any)
 }
 
 // stream 返回 tar 流；在另一个协程里边读文件边写，出错时读取端会收到这个错误。
@@ -358,7 +359,7 @@ func (h hostTar) entry(tw *tar.Writer, links map[host.FileID]string, p, real str
 		if err := tw.WriteHeader(hdr); err != nil {
 			return err
 		}
-		return copyOpen(h.ctx, tw, f, real, hdr.Size, h.logf)
+		return copyOpen(h.ctx, tw, f, real, hdr.Size, h.allowShrink, h.logf)
 	}
 	return tw.WriteHeader(hdr)
 }
@@ -377,18 +378,20 @@ func (h hostTar) name(p string) (string, error) {
 	return filepath.ToSlash(rel), nil
 }
 
-// copyFile 写入一个文件的内容。不停机打包时文件可能正在变化：变长了只取开头
-// size 字节，变短了用 0 补齐，保证 tar 格式完整，并记日志提醒。
+// copyFile 写入一个文件的内容（供容器改动流等一般场景使用，允许不停机变短时补 0）。
 func copyFile(ctx context.Context, w io.Writer, p string, size int64, logf func(string, ...any)) error {
 	f, err := os.Open(p)
 	if err != nil {
 		return fmt.Errorf("读取 %s 失败：%v", p, err)
 	}
 	defer f.Close()
-	return copyOpen(ctx, w, f, p, size, logf)
+	return copyOpen(ctx, w, f, p, size, true, logf)
 }
 
-func copyOpen(ctx context.Context, w io.Writer, f io.Reader, p string, size int64, logf func(string, ...any)) error {
+// copyOpen 写入固定长度 size 的文件内容：
+//   - allowShrink=true（--no-stop 不停机打包）：文件变短时用 0 补齐保住 tar 格式并记日志；
+//   - allowShrink=false（默认停机打包）：文件变短说明仍有宿主机进程在写入，直接报错拒绝产出静默填零的包。
+func copyOpen(ctx context.Context, w io.Writer, f io.Reader, p string, size int64, allowShrink bool, logf func(string, ...any)) error {
 	n, err := io.CopyN(w, ctxReader{ctx, f}, size)
 	if err == nil {
 		return nil
@@ -398,6 +401,9 @@ func copyOpen(ctx context.Context, w io.Writer, f io.Reader, p string, size int6
 	}
 	if !errors.Is(err, io.EOF) {
 		return fmt.Errorf("读取 %s 失败：%v", p, err)
+	}
+	if !allowShrink {
+		return fmt.Errorf("文件 %s 在停机打包期间变短了（%d → %d 字节），可能有其他进程仍在写入，已中止打包", p, size, n)
 	}
 	logf("文件 %s 在打包时变短了（%d → %d 字节），用 0 补齐", p, size, n)
 	_, err = io.CopyN(w, zeroReader{}, size-n)

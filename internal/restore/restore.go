@@ -80,12 +80,13 @@ const totalSteps = 6
 // 迁移包（bundleFiles）、定下的迁入范围（scope），开始改动之后的几步都在 migrate 上。
 type run struct {
 	Deps
-	opts    Options
-	started time.Time
-	rbDir   string
-	undo    *undo
-	out     outcome  // 结局：开始是零值，提交、回滚时填
-	at      progress // 走到了哪一步（见 progress）
+	opts     Options
+	started  time.Time
+	rbDir    string
+	engineID string // 当前连接的 Docker 引擎稳定 ID（Info().ID），写入事务日志防跨引擎误回滚
+	undo     *undo
+	out      outcome  // 结局：开始是零值，提交、回滚时填
+	at       progress // 走到了哪一步（见 progress）
 }
 
 // progress 是这次迁入走到了哪一步：各步的结果，没走到的为空。只有 steps 往里记；结局（ending）、收尾（cleanup）、
@@ -123,6 +124,7 @@ type scope struct {
 	anonVolumes      map[string]bundle.Volume             // 旧的匿名卷编号 → 迁移包里的数据
 	targets          map[string]bool                      // 被替换的已有容器名
 	writers          []writer                             // 要临时停下的、和迁入的数据共用的已有容器
+	volPaths         map[string]string                    // 新服务器上已有 local 绑定卷的卷名 → 底层宿主机路径
 	seen             []string                             // 和这次迁入有关的已有容器（见 scene），改动之前再核对一次
 	groups           []*group                             // 要迁入的服务分成的组（见 groups.go）
 	groupOf          map[string]string                    // 容器、项目、卷、目录、独占网络 → 所在组（多组共享的网络为空）
@@ -236,6 +238,7 @@ func (r *run) steps(ctx context.Context) error {
 	if err != nil {
 		return &ui.Failure{Reason: "读取 Docker 信息失败", Err: err}
 	}
+	r.engineID = info.ID
 	summary := "Docker " + info.ServerVersion
 	var tool *compose.Tool
 	if t, err := compose.Detect(ctx, r.Docker.Host()); err == nil {

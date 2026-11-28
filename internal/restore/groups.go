@@ -96,7 +96,7 @@ func (sc *scope) buildGroups(chk *checked, pkg *bundleFiles, logf func(string, .
 	}
 	sc.linkItems(uf, binds, pkg)
 	sc.linkMentions(uf)
-	sc.linkPlaces(uf, binds)
+	sc.linkPlaces(uf, binds, chk)
 	sc.linkWriters(uf, chk)
 	sc.groupsFrom(uf, logf)
 }
@@ -183,8 +183,9 @@ func (sc *scope) linkItems(uf unionFind, binds []bundle.Bind, pkg *bundleFiles) 
 }
 
 // linkPlaces 把写到同一处的合到一组：路径相同或者互相包含都算（项目目录、项目目录以外的文件、
-// 挂载目录和指向它的软链接）。不然只删除其中一组时，会删掉或换回另一组还在用的文件。
-func (sc *scope) linkPlaces(uf unionFind, binds []bundle.Bind) {
+// 挂载目录和指向它的软链接，以及 local bind/rbind 数据卷指向的宿主机目录）。
+// 不然只删除其中一组时，会删掉或换回另一组还在用的文件。
+func (sc *scope) linkPlaces(uf unionFind, binds []bundle.Bind, chk *checked) {
 	type place struct{ key, path string }
 	var places []place
 	at := func(key, path string) { places = append(places, place{key, host.RealPath(path)}) }
@@ -192,6 +193,13 @@ func (sc *scope) linkPlaces(uf unionFind, binds []bundle.Bind) {
 		at("b:"+b.Path, b.Path)
 		for _, l := range b.AllLinks() {
 			at("b:"+b.Path, l.Link)
+		}
+	}
+	if chk != nil && chk.plan != nil {
+		for name, dev := range sc.writes(chk).VolumeDevices {
+			if !spec.IsSystemPath(dev) {
+				at("v:"+name, dev)
+			}
 		}
 	}
 	for _, p := range sc.projects {
@@ -235,22 +243,31 @@ func (sc *scope) linkWriters(uf unionFind, chk *checked) {
 				}
 			}
 		}
-		linkMounts(uf, k, w.full.Mounts, vols, targets)
+		linkMounts(uf, k, w.full.Mounts, vols, targets, sc.volPaths)
 	}
 }
 
 // linkMounts 把 k（一个要临时停下的已有容器）和它挂载的、要写入数据的数据卷、目录合到一组。
-func linkMounts(uf unionFind, k string, mounts []docker.Mount, vols map[string]bool, targets []writeTarget) {
+func linkMounts(uf unionFind, k string, mounts []docker.Mount, vols map[string]bool, targets []writeTarget, volPaths map[string]string) {
 	for _, m := range mounts {
-		switch {
-		case m.Type == "volume" && vols[m.Name]:
-			uf.union(k, "v:"+m.Name)
-		case m.Type == "bind":
-			for _, t := range targets {
-				if overlap(m.Source, t.path) {
-					uf.union(k, t.key)
-				}
+		switch m.Type {
+		case "volume":
+			if vols[m.Name] {
+				uf.union(k, "v:"+m.Name)
 			}
+			if dev := volPaths[m.Name]; dev != "" {
+				linkTargets(uf, k, dev, targets)
+			}
+		case "bind":
+			linkTargets(uf, k, m.Source, targets)
+		}
+	}
+}
+
+func linkTargets(uf unionFind, k, src string, targets []writeTarget) {
+	for _, t := range targets {
+		if overlap(src, t.path) {
+			uf.union(k, t.key)
 		}
 	}
 }
