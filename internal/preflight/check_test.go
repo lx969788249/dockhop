@@ -144,6 +144,37 @@ func TestEvaluatePorts(t *testing.T) {
 	if i := find(r, "port"); i == nil || !strings.Contains(i.Title, "同时被迁移包里的 web") {
 		t.Errorf("应发现迁移包内部的端口冲突：%+v", r.Issues)
 	}
+	// 同一容器的双栈端口映射（Docker -p 80:80 自动生成的 0.0.0.0:80 + [::]:80）不应误报自己和自己冲突；
+	// 但两个不同容器各自绑 0.0.0.0:80 和 [::]:80 仍应报冲突。
+	pDual := testPlan()
+	pDual.Containers[0].Ports = []bundle.PlanPort{
+		{HostIP: "0.0.0.0", HostPort: "80", ContainerPort: "80", Proto: "tcp"},
+		{HostIP: "::", HostPort: "80", ContainerPort: "80", Proto: "tcp"},
+	}
+	rDual := Evaluate(pDual, testTarget(), &Decisions{}, Options{})
+	if i := find(rDual, "port"); i != nil {
+		t.Errorf("同一容器的双栈 0.0.0.0 + :: 端口映射不应误报自冲突：%+v", i)
+	}
+	pCross := testPlan()
+	pCross.Containers[0].Ports = []bundle.PlanPort{{HostIP: "0.0.0.0", HostPort: "80", ContainerPort: "80", Proto: "tcp"}}
+	pCross.Containers[1].State = "running"
+	pCross.Containers[1].Ports = []bundle.PlanPort{{HostIP: "::", HostPort: "80", ContainerPort: "80", Proto: "tcp"}}
+	if i := find(Evaluate(pCross, testTarget(), &Decisions{}, Options{}), "port"); i == nil {
+		t.Error("两个不同容器分别绑 0.0.0.0:80 和 [::]:80 应报端口冲突")
+	}
+}
+
+// 属于未迁移的 Compose 项目的网络（Compose: true 但 Project 不在迁入列表里）在迁入时会由 DockHop
+// 自己创建，所以预检阶段也要检查它的网段冲突。
+func TestEvaluateComposeNetworkWhenOwnerNotMigrated(t *testing.T) {
+	p := testPlan()
+	p.Networks = []bundle.PlanNetwork{{Name: "appnet", Driver: "bridge", Subnets: []string{"172.20.0.0/16"}, Compose: true, Project: "other-proj"}}
+	tg := testTarget()
+	tg.Networks["existing"] = TargetNetwork{Driver: "bridge", Subnets: []string{"172.20.0.0/16"}}
+	r := Evaluate(p, tg, &Decisions{}, Options{})
+	if i := find(r, "subnet_conflict"); i == nil {
+		t.Fatalf("所属 Compose 项目未迁移时，应检查该网络的网段冲突：%+v", r.Issues)
+	}
 }
 
 // 非 root 用户迁入宿主机目录或项目文件时：没有写入权限应在预检阶段就停下（不下载、不动手）；

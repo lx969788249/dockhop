@@ -862,13 +862,19 @@ func diskIssues(plan *bundle.Plan, t *Target, d *Decisions, o Options, usedVolum
 // （见 networkClash）要处理；固定 IP 被占着的也要处理（见 ipIssues）。
 func networkIssues(plan *bundle.Plan, t *Target, d *Decisions, containers []bundle.PlanContainer, match Counterparts, addIssue func(Issue)) {
 	used := map[string]bool{}
+	projects := map[string]bool{}
 	for _, c := range containers {
+		if c.Project != "" {
+			projects[c.Project] = true
+		}
 		for _, n := range c.Networks {
 			used[n.Name] = true
 		}
 	}
 	for _, n := range plan.Networks {
-		if !used[n.Name] || n.Compose || n.Name == "bridge" || n.Name == "host" || n.Name == "none" {
+		// 所属的 Compose 项目也在迁入时，网络交给 Compose 自己建；项目没一起迁入时由 DockHop 建，照常检查。
+		byCompose := n.Compose && (n.Project == "" || projects[n.Project])
+		if !used[n.Name] || byCompose || n.Name == "bridge" || n.Name == "host" || n.Name == "none" {
 			continue
 		}
 		if n.Driver == "macvlan" || n.Driver == "ipvlan" {
@@ -1001,7 +1007,7 @@ func portIssues(t *Target, d *Decisions, containers []bundle.PlanContainer, matc
 			if stopped {
 				continue // 源端本来就停着，迁入后也不启动，不会占用端口
 			}
-			if other := conflicting(requested[key], ip); other != "" {
+			if other := conflicting(requested[key], c.Name, ip); other != "" {
 				addIssue(Issue{Level: Ask, Kind: "port", Container: c.Name, Project: c.Project, Port: &ref,
 					Title:   fmt.Sprintf("端口 %s 同时被迁移包里的 %s 和%s使用", port, other, who(c)),
 					Suggest: suggest(p.Proto, port, taken)})
@@ -1030,14 +1036,32 @@ func portRef(c bundle.PlanContainer, p bundle.PlanPort) PortRef {
 	return PortRef{Container: c.Name, HostIP: p.HostIP, HostPort: p.HostPort, ContainerPort: p.ContainerPort, Proto: p.Proto}
 }
 
-// conflicting 返回迁移包里和这个地址抢同一个端口的容器；没有时为空。
-func conflicting(list []binding, ip string) string {
+// conflicting 返回迁移包里和这个地址抢同一个端口的容器；没有时为空。同一个容器的双栈端口映射
+// （例如 Docker -p 80:80 自动生成的 0.0.0.0:80 和 [::]:80）分属 IPv4/IPv6，不和自己冲突。
+func conflicting(list []binding, container, ip string) string {
+	fam := ipFamily(ip)
 	for _, b := range list {
+		if b.container == container && fam != 0 && ipFamily(b.ip) != 0 && fam != ipFamily(b.ip) {
+			continue
+		}
 		if sameAddress(b.ip, ip) {
 			return b.container
 		}
 	}
 	return ""
+}
+
+// ipFamily 返回地址属于 IPv4（4）、IPv6（6）还是未指定（0，空字符串或 *）。
+func ipFamily(ip string) int {
+	ip = strings.Trim(ip, "[]")
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return 0
+	}
+	if parsed.To4() != nil {
+		return 4
+	}
+	return 6
 }
 
 // portHolder 返回在这个地址上占着端口、迁入时不会让开的程序；没有时为空。同一个端口可能

@@ -79,6 +79,7 @@ type networkInfo struct {
 	driver  string
 	subnets []string
 	compose bool
+	project string
 }
 
 type projectInfo struct {
@@ -333,6 +334,7 @@ func readNetwork(ctx context.Context, dc *docker.Client, name string) (*networkI
 	_ = json.Unmarshal(raw, &meta)
 	n.driver = meta.Driver
 	_, n.compose = meta.Labels["com.docker.compose.network"]
+	n.project = meta.Labels["com.docker.compose.project"]
 	for _, c := range meta.IPAM.Config {
 		if c.Subnet != "" {
 			n.subnets = append(n.subnets, c.Subnet)

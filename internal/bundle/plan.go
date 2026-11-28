@@ -121,6 +121,7 @@ type PlanNetwork struct {
 	Driver  string   `json:"driver"`
 	Subnets []string `json:"subnets,omitempty"`
 	Compose bool     `json:"compose,omitempty"` // 由 Compose 创建，迁入时交给 Compose
+	Project string   `json:"project,omitempty"` // 所属的 Compose 项目名（未迁移该项目时由 DockHop 自己建网）
 }
 
 // EncryptPlan 把迁移计划加密后写到 w。
