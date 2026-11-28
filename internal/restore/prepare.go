@@ -154,11 +154,7 @@ func (r *migrate) backupProject(ctx context.Context, project string, list []dock
 		if err != nil {
 			return &ui.Failure{Reason: "读取已有的 Compose 容器 " + o.Name + " 失败，为了安全没有删除它", Err: err}
 		}
-		var mounts []string
-		for _, m := range full.Mounts {
-			mounts = append(mounts, m.Destination)
-		}
-		if !spec.WritableChanged(changes, mounts) {
+		if !spec.WritableChanged(changes, spec.MountDestinations(full)) {
 			continue
 		}
 		tag := strings.ToLower(runID + "-" + o.ID[:12])

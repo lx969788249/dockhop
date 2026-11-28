@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -188,6 +189,45 @@ func TestCollectProjectSharedDirOnlyPacksDeclared(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "只打包配置里用到的文件") {
 		t.Errorf("应提醒用户只打包配置里用到的文件：\n%s", out.String())
+	}
+}
+
+// 容器直接挂载宿主机上的自定义 Unix socket（如 php-fpm.sock）时，不能当普通绑定文件打包：
+// hostTar 会跳过 socket、产出空 tar 被迁入校验拒绝。应归为只重建挂载不迁内容（systemOnly）。
+func TestCollectSkipsUnixSocketBind(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "app.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	fake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/containers/json":
+			io.WriteString(w, `[{"Id":"web-id","Names":["/web"]}]`)
+		case "/containers/web-id/json":
+			io.WriteString(w, `{"Id":"web-id","Name":"/web","Image":"sha256:img","Config":{"Image":"alpine"},"State":{"Running":true},"Mounts":[{"Type":"bind","Source":`+strconv.Quote(sock)+`,"Destination":"/run/app.sock","RW":true}]}`)
+		case "/system/df":
+			io.WriteString(w, `{}`)
+		case "/images/sha256:img/json":
+			io.WriteString(w, `{"Id":"sha256:img","Size":100}`)
+		default:
+			http.NotFound(w, r)
+		}
+		return true
+	})
+	var out bytes.Buffer
+	s := ui.New(&out, false, nil)
+	inv, err := buildInventory(context.Background(), fake.Client(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	col, err := collect(context.Background(), fake.Client(), nil, inv, &selection{units: inv.units, items: inv.units[0].items}, "", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(col.binds) != 0 || !slices.Contains(col.systemOnly, sock) {
+		t.Errorf("Unix socket 挂载应跳过打包、放进 systemOnly：binds=%+v systemOnly=%v", col.binds, col.systemOnly)
 	}
 }
 

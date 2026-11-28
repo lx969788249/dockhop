@@ -139,8 +139,8 @@ func scan(r io.Reader, roots []string, rootsMustExist bool) error {
 			seen[target] = true
 			target = links[target]
 		}
-		if kinds[target] != 'f' {
-			return fmt.Errorf("%w：硬链接 %q 必须指向包里的普通文件", ErrUnsafe, name)
+		if k := kinds[target]; k != 'f' && k != 'l' && k != 's' {
+			return fmt.Errorf("%w：硬链接 %q 必须指向包里的非目录文件", ErrUnsafe, name)
 		}
 	}
 	for _, root := range roots {

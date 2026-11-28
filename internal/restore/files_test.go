@@ -161,3 +161,38 @@ func TestRestoreDataCreatesLocalBindVolumeDevice(t *testing.T) {
 		t.Error("创建 local bind 卷之前应先建好 device 目录")
 	}
 }
+
+// 目录本身是只读权限（如 0555）时，installTree 和 copyTree 要先建目录、写完里面的文件再应用
+// 目录的权限和修改时间，否则非 root 写文件会报 permission denied，且子文件会冲掉目录的 mtime。
+func TestInstallAndCopyTreeReadOnlySubdir(t *testing.T) {
+	src := t.TempDir()
+	sub := filepath.Join(src, "ro")
+	os.MkdirAll(sub, 0o755)
+	os.WriteFile(filepath.Join(sub, "data.txt"), []byte("hello"), 0o644)
+	past := time.Date(2024, 6, 1, 12, 0, 0, 0, time.UTC)
+	os.Chtimes(sub, past, past)
+	os.Chmod(sub, 0o555)
+	t.Cleanup(func() { os.Chmod(sub, 0o755) })
+
+	dstInstall := filepath.Join(t.TempDir(), "install")
+	r := testMigrate(t, Deps{}, Options{})
+	r.j = testJournal(t)
+	if _, err := r.installTree(src, dstInstall, nil); err != nil {
+		t.Fatalf("installTree 应支持只读子目录：%v", err)
+	}
+	t.Cleanup(func() { os.Chmod(filepath.Join(dstInstall, "ro"), 0o755) })
+	st, err := os.Stat(filepath.Join(dstInstall, "ro"))
+	if err != nil || st.Mode().Perm() != 0o555 || !st.ModTime().Equal(past) {
+		t.Errorf("installTree 只读目录属性未保留：mode=%o mtime=%v (want 555 %v) err=%v", st.Mode().Perm(), st.ModTime(), past, err)
+	}
+
+	dstCopy := filepath.Join(t.TempDir(), "copy")
+	if err := copyTree(src, dstCopy); err != nil {
+		t.Fatalf("copyTree 应支持只读子目录：%v", err)
+	}
+	t.Cleanup(func() { os.Chmod(filepath.Join(dstCopy, "ro"), 0o755) })
+	st2, err := os.Stat(filepath.Join(dstCopy, "ro"))
+	if err != nil || st2.Mode().Perm() != 0o555 || !st2.ModTime().Equal(past) {
+		t.Errorf("copyTree 只读目录属性未保留：mode=%o mtime=%v (want 555 %v) err=%v", st2.Mode().Perm(), st2.ModTime(), past, err)
+	}
+}

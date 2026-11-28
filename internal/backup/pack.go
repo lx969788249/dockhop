@@ -364,7 +364,11 @@ func (r *run) pullRef(ctx context.Context, id string, refs []string) string {
 		return ""
 	}
 	for _, d := range img.RepoDigests {
-		repo := d[:strings.LastIndex(d, "@")]
+		i := strings.LastIndex(d, "@")
+		if i < 0 {
+			continue
+		}
+		repo := d[:i]
 		for _, ref := range refs {
 			if repoOf(ref) == repo {
 				return d

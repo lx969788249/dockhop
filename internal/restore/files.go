@@ -93,11 +93,18 @@ func (r *migrate) mkdirAll(dir string, mode os.FileMode) error {
 	return nil
 }
 
+type dirMeta struct {
+	path string
+	meta FileMeta
+}
+
 // installTree 把 staging 里的文件逐个放到 dest 下（合并，不删除 dest 里原有的其他文件），硬链接、扩展属性、
 // 空洞都保持原样（见 links.copy）。覆盖的文件先备份到回滚资料目录；skip 返回 true 的路径不动。dest 所在的
-// 文件系统不支持的扩展属性跳过，返回跳过了哪些。
+// 文件系统不支持的扩展属性跳过，返回跳过了哪些。新建目录的权限和修改时间在子项写完后从里往外设置，
+// 避免只读目录无法写入子项或子项冲掉目录修改时间。
 func (r *migrate) installTree(staging, dest string, skip func(string) bool) (host.LostXattrs, error) {
 	lost, copied := host.LostXattrs{}, links{}
+	var dirs []dirMeta
 	err := filepath.WalkDir(staging, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -130,14 +137,15 @@ func (r *migrate) installTree(staging, dest string, skip func(string) bool) (hos
 					return err
 				}
 			}
-			if err := r.mkdirAll(target, info.Mode().Perm()); err != nil {
+			if err := r.mkdirAll(target, 0o700); err != nil {
 				return err
 			}
 			m, err := fileMeta(p, info)
 			if err != nil {
 				return err
 			}
-			return lost.Note(applyMeta(target, m))
+			dirs = append(dirs, dirMeta{path: target, meta: m})
+			return nil
 		}
 		if cerr == nil {
 			if cur.IsDir() {
@@ -154,7 +162,15 @@ func (r *migrate) installTree(staging, dest string, skip func(string) bool) (hos
 		}
 		return lost.Note(copied.copy(p, target, info))
 	})
-	return lost, err
+	if err != nil {
+		return lost, err
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if err := lost.Note(applyMeta(dirs[i].path, dirs[i].meta)); err != nil {
+			return lost, err
+		}
+	}
+	return lost, nil
 }
 
 // preserve 把将被覆盖的文件挪到回滚资料目录，并记进日志。
@@ -217,9 +233,9 @@ func copyAcross(src, dst string) error {
 }
 
 // copyTree 复制文件或目录，保留属主、权限、修改时间、软链接、硬链接、扩展属性和空洞。用来跨磁盘挪动回滚资料：
-// 不能缺东西，扩展属性设不上（文件系统不支持）也算失败。
+// 不能缺东西，扩展属性设不上（文件系统不支持）也算失败。目录属性在子项写完后从里往外设置。
 func copyTree(src, dst string) error {
-	var dirs []string
+	var dirs []dirMeta
 	copied := links{}
 	err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -235,21 +251,24 @@ func copyTree(src, dst string) error {
 			if err := os.MkdirAll(target, 0o700); err != nil {
 				return err
 			}
-			dirs = append(dirs, target)
 			m, err := fileMeta(p, info)
 			if err != nil {
 				return err
 			}
-			return applyMeta(target, m)
+			dirs = append(dirs, dirMeta{path: target, meta: m})
+			return nil
 		}
 		return copied.copy(p, target, info)
 	})
 	if err != nil {
 		return err
 	}
-	// 文件写完时已经各自写到磁盘；再把每个目录里的变化也写到磁盘，从里往外。
+	// 子项写完后从里往外恢复目录属性并刷盘：避免只读目录拦住写入、子项冲掉目录修改时间。
 	for i := len(dirs) - 1; i >= 0; i-- {
-		if err := host.SyncDir(dirs[i]); err != nil {
+		if err := applyMeta(dirs[i].path, dirs[i].meta); err != nil {
+			return err
+		}
+		if err := host.SyncDir(dirs[i].path); err != nil {
 			return err
 		}
 	}

@@ -238,6 +238,10 @@ func collect(ctx context.Context, dc *docker.Client, tool *compose.Tool, inv *in
 					out.systemOnly = append(out.systemOnly, m.Source)
 					continue
 				}
+				if st, err := os.Stat(real); err == nil && st.Mode()&fs.ModeSocket != 0 {
+					out.systemOnly = append(out.systemOnly, m.Source)
+					continue
+				}
 				b := &bindInfo{path: real}
 				if real != filepath.Clean(m.Source) {
 					b.links = []bundle.BindLink{{Link: filepath.Clean(m.Source), Target: real}}

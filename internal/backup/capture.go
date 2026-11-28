@@ -130,14 +130,7 @@ func layerState(ctx context.Context, dc *docker.Client, it *item) (moved string,
 	if err != nil {
 		return "", nil, nil, err
 	}
-	var mounts []string
-	for _, m := range it.c.Mounts {
-		mounts = append(mounts, m.Destination)
-	}
-	for dest := range it.c.HostConfig.Tmpfs {
-		mounts = append(mounts, dest) // --tmpfs 不在 Mounts 里
-	}
-	keep, deleted = spec.LayerChanges(changes, mounts)
+	keep, deleted = spec.LayerChanges(changes, spec.MountDestinations(it.c))
 	return moved, keep, deleted, nil
 }
 

@@ -270,6 +270,19 @@ func WritableChanged(changes []docker.Change, mounts []string) bool {
 	return len(keep)+len(deleted) > 0
 }
 
+// MountDestinations 返回容器内所有挂载点（包括不在 Mounts 里的 --tmpfs）。
+// 迁出检查容器改动与迁入备份原有 Compose 容器共用此函数。
+func MountDestinations(c *docker.Container) []string {
+	mounts := make([]string, 0, len(c.Mounts)+len(c.HostConfig.Tmpfs))
+	for _, m := range c.Mounts {
+		mounts = append(mounts, m.Destination)
+	}
+	for dest := range c.HostConfig.Tmpfs {
+		mounts = append(mounts, dest)
+	}
+	return mounts
+}
+
 // 面板（宝塔、1Panel）自身的容器，迁移后可能导致面板异常，默认不选。
 func IsPanelContainer(c *docker.Container) bool {
 	img := strings.ToLower(c.Config.Image)

@@ -51,6 +51,9 @@ func TestScanArchive(t *testing.T) {
 		{name: "srv/data/outside", typ: tar.TypeSymlink, link: "/etc/passwd"}, // 指向外面的软链接原样保留
 		{name: "srv/data/loop", typ: tar.TypeSymlink, link: "loop"},
 		{name: "srv/data/hard", typ: tar.TypeLink, link: "srv/data/a.txt"},
+		{name: "srv/data/fifo", typ: tar.TypeFifo, mode: 0o600},
+		{name: "srv/data/hard-fifo", typ: tar.TypeLink, link: "srv/data/fifo"},
+		{name: "srv/data/hard-sym", typ: tar.TypeLink, link: "srv/data/outside"},
 	}
 	if err := ScanArchive(archive(t, ok...), "srv/data"); err != nil {
 		t.Fatalf("正常的归档被拒绝：%v", err)
