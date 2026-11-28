@@ -142,10 +142,11 @@ jobs:
             echo "Release 仍处于草稿状态" >&2
             exit 1
           fi
-          for f in dockhop-linux-amd64 dockhop-linux-arm64 dockhop-linux-armv7 SHA256SUMS run.sh; do
+          for f in dockhop-linux-amd64 dockhop-linux-arm64 dockhop-linux-armv7 dockhop-linux-amd64.gz dockhop-linux-arm64.gz dockhop-linux-armv7.gz SHA256SUMS run.sh; do
             gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx "$f"
           done
           while read -r sum name; do
+            [[ "$name" == *.gz ]] && continue
             grep -q "$sum" run.sh || { echo "run.sh 缺少 $name 的校验值 $sum" >&2; exit 1; }
           done < dist/SHA256SUMS
 
