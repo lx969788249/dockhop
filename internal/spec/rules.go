@@ -284,15 +284,31 @@ func MountDestinations(c *docker.Container) []string {
 }
 
 // 面板（宝塔、1Panel）自身的容器，迁移后可能导致面板异常，默认不选。
+// 1Panel 商店装的业务容器（1panel/openresty、1panel/php 或挂载 /opt/1panel/apps、www、runtime）不算面板自身。
 func IsPanelContainer(c *docker.Container) bool {
 	img := strings.ToLower(c.Config.Image)
-	for _, k := range []string{"btpanel", "baota", "1panel"} {
+	for _, k := range []string{"btpanel", "baota"} {
 		if strings.Contains(img, k) {
 			return true
 		}
 	}
+	// 1Panel 自身镜像名最后一段为 1panel（如 moelin/1panel:latest、1panel/1panel:v1）。
+	repo := img
+	if i := strings.IndexByte(repo, '@'); i >= 0 {
+		repo = repo[:i]
+	}
+	if i := strings.LastIndexByte(repo, ':'); i > strings.LastIndexByte(repo, '/') {
+		repo = repo[:i]
+	}
+	if path.Base(repo) == "1panel" {
+		return true
+	}
 	for _, m := range c.Mounts {
-		if strings.HasPrefix(m.Source, "/www/server/panel") || strings.HasPrefix(m.Source, "/opt/1panel") {
+		src := path.Clean(m.Source)
+		if Within(src, "/www/server/panel") {
+			return true
+		}
+		if Within(src, "/opt/1panel") && !Within(src, "/opt/1panel/apps") && !Within(src, "/opt/1panel/www") && !Within(src, "/opt/1panel/runtime") {
 			return true
 		}
 	}

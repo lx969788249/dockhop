@@ -176,6 +176,55 @@ func TestImageSources(t *testing.T) {
 	}
 }
 
+// 1. 容器直接用裸镜像 ID（sha256:...）创建时，noteTag / tagRefs 不能把它当 repo:tag 去打标签；
+// 2. 被跳过的容器独占的镜像，下载和加载阶段都应跳过。
+func TestRawImageIDAndSkipUnusedImages(t *testing.T) {
+	rawID := "sha256:" + strings.Repeat("b", 64)
+	var tagged []string
+	fake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/tag"):
+			tagged = append(tagged, r.URL.Query().Get("repo")+":"+r.URL.Query().Get("tag"))
+			w.WriteHeader(http.StatusCreated)
+		case strings.Contains(r.URL.Path, "/images/") && strings.HasSuffix(r.URL.Path, "/json"):
+			io.WriteString(w, `{"Id":"`+rawID+`"}`)
+		default:
+			return false
+		}
+		return true
+	})
+	r := testMigrate(t, Deps{Docker: fake.Client()}, Options{})
+	r.j = testJournal(t)
+	if err := r.tagRefs(context.Background(), rawID, bundle.ImageFile{ID: rawID, Refs: []string{rawID}}); err != nil {
+		t.Fatalf("裸镜像 ID 不应触发 TagImage 失败：%v", err)
+	}
+	if len(tagged) != 0 {
+		t.Errorf("裸镜像 ID 不应打标签：%v", tagged)
+	}
+	if err := r.noteTag(context.Background(), rawID); err != nil {
+		t.Fatal(err)
+	}
+	// 只被跳过容器用到的镜像在 needsImage 和 loadImageFiles 中都应跳过。
+	chk := &checked{
+		plan: &bundle.Plan{
+			Containers: []bundle.PlanContainer{
+				{Name: "keep", Image: "nginx:1.27"},
+				{Name: "skip", Image: "mysql:8.0"},
+			},
+		},
+	}
+	chk.d.SkipContainers = []string{"skip"}
+	if chk.needsImage(bundle.ImageFile{File: "image-skip", Refs: []string{"mysql:8.0"}}) {
+		t.Error("仅被跳过容器使用的镜像不应下载")
+	}
+	if !chk.needsImage(bundle.ImageFile{File: "image-keep", Refs: []string{"nginx:1.27"}}) {
+		t.Error("要迁入的容器使用的镜像需要下载")
+	}
+	if !chk.needsImage(bundle.ImageFile{File: "image-old", Refs: []string{"dockhop-image:1234567890ab"}}) {
+		t.Error("旧版本镜像不能在解包前误跳过")
+	}
+}
+
 // 按摘要固定的镜像：在线补齐成功时容器直接按摘要创建；补不齐、改用迁移包里的那份时，加载的
 // 镜像没有仓库清单、按摘要找不到，容器改用加上的名字创建。普通的镜像名照原样用。
 func TestLoadImagesNamesPinned(t *testing.T) {

@@ -242,7 +242,7 @@ func (r *run) steps(ctx context.Context) error {
 	if summary, err = r.check(ctx, chk, tool); err != nil {
 		return err
 	}
-	chk.images = r.decideImages(ctx, plan.Images)
+	chk.images = r.decideImages(ctx, chk.neededImages())
 	s.End(summary)
 
 	s.Begin(3, totalSteps, "下载迁移包")

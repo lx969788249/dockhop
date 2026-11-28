@@ -105,6 +105,42 @@ func (chk *checked) fromOldServer(f bundle.ImageFile) bool {
 	return src.local == "" && !src.pull
 }
 
+// needsImage 表示镜像文件 f 是否会被未跳过的容器用到。含 dockhop-image: 引用的旧版本镜像
+// 在解包前看不出对应哪个容器，保守保留到解包后按 ImageID 精确筛选。
+func (chk *checked) needsImage(f bundle.ImageFile) bool {
+	if chk == nil || chk.plan == nil || len(chk.plan.Containers) == 0 {
+		return true
+	}
+	for _, ref := range f.Refs {
+		if strings.HasPrefix(ref, "dockhop-image:") {
+			return true
+		}
+	}
+	for _, c := range chk.plan.Containers {
+		if chk.d.SkippedContainer(c) {
+			continue
+		}
+		want := fullTag(c.Image)
+		for _, ref := range f.Refs {
+			if want == fullTag(ref) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// neededImages 返回迁移计划里未跳过容器需要用到的镜像文件。
+func (chk *checked) neededImages() []bundle.ImageFile {
+	var out []bundle.ImageFile
+	for _, f := range chk.plan.Images {
+		if chk.needsImage(f) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
 // imagePath 是镜像文件 f 下载到的地方：这次迁入的工作目录里。
 func (pkg *bundleFiles) imagePath(f bundle.ImageFile) string {
 	return filepath.Join(pkg.workdir, "images", f.File)
@@ -157,10 +193,15 @@ func (r *run) fetch(ctx context.Context, label string, parts []fetchPart) error 
 	return nil
 }
 
-// loadImageFiles 让每个镜像都在这台服务器上就位：本机已有的加上原来的名字；能拉到的从镜像
-// 仓库拉；其余的用从旧服务器下载的文件加载。
+// loadImageFiles 让每个需要的镜像都在这台服务器上就位：本机已有的加上原来的名字；能拉到的从镜像
+// 仓库拉；其余的用从旧服务器下载的文件加载。只被跳过的容器用到的镜像跳过不加载。
 func (r *migrate) loadImageFiles(ctx context.Context) error {
-	files := r.pkg.m.ImageFiles
+	var files []bundle.ImageFile
+	for _, f := range r.pkg.m.ImageFiles {
+		if r.usesImage(f.ID, f.Refs...) {
+			files = append(files, f)
+		}
+	}
 	for i, f := range files {
 		label := fmt.Sprintf("加载镜像 %d/%d", i+1, len(files))
 		src := r.chk.images[f.File]
@@ -307,11 +348,48 @@ func (r *migrate) usersKey(match func(*citem) bool) (key string, used bool) {
 	return key, used
 }
 
+// isRawImageID 表示引用是裸镜像 ID（sha256:... 或 64 位十六进制），不是仓库:标签。
+func isRawImageID(ref string) bool {
+	if hex, ok := strings.CutPrefix(ref, "sha256:"); ok && len(hex) > 0 {
+		return isHex(hex)
+	}
+	return len(ref) == 64 && isHex(ref)
+}
+
+func isHex(s string) bool {
+	for _, c := range s {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+// usesImage 表示这次要迁入的容器（r.sc.items）里有没有用到这个镜像（按名字或镜像 ID，和 imageKey 同一条规则）。
+// r.sc.items 为空时返回 true（单元测试单独测镜像加载）。
+func (r *migrate) usesImage(id string, refs ...string) bool {
+	if len(r.sc.items) == 0 {
+		return true
+	}
+	for _, it := range r.sc.items {
+		if id != "" && it.m.ImageID == id {
+			return true
+		}
+		base := fullTag(r.baseImage(it))
+		for _, ref := range refs {
+			if base == fullTag(ref) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // noteTag 在镜像名 name 被改动之前（加名字，或者 docker load 按文件里记的名字加名字），把它
 // 原来指向哪个镜像记进事务日志：迁入失败时改回去，原来没有的名字删掉（见 undoTags）。同一个名字
-// 的不同写法（见 fullTag）只记一次。按摘要的引用（名字@sha256:…）不是名字，不会被改动。
+// 的不同写法（见 fullTag）只记一次。按摘要的引用（名字@sha256:…）和裸镜像 ID 不是标签，不会被改动。
 func (r *migrate) noteTag(ctx context.Context, name string) error {
-	if strings.Contains(name, "@sha256:") || r.noted[fullTag(name)] {
+	if strings.Contains(name, "@sha256:") || isRawImageID(name) || r.noted[fullTag(name)] {
 		return nil
 	}
 	id := ""
@@ -329,11 +407,10 @@ func (r *migrate) noteTag(ctx context.Context, name string) error {
 	return nil
 }
 
-// tagRefs 给本机的镜像 id 加上 f 原来的名字。按摘要引用的名字不用加：拉取时就有了，
-// 或者在 resolveImage 里处理。
+// tagRefs 给本机的镜像 id 加上 f 原来的名字。按摘要引用和裸镜像 ID 不用打标签。
 func (r *run) tagRefs(ctx context.Context, id string, f bundle.ImageFile) error {
 	for _, ref := range f.Refs {
-		if strings.Contains(ref, "@sha256:") {
+		if strings.Contains(ref, "@sha256:") || isRawImageID(ref) {
 			continue
 		}
 		repo, tag := splitTag(ref)
@@ -385,8 +462,10 @@ func (r *migrate) loadImages(ctx context.Context) error {
 		return err
 	}
 	refs := make([]string, 0, len(r.pkg.m.Images.Refs))
-	for ref := range r.pkg.m.Images.Refs {
-		refs = append(refs, ref)
+	for ref, id := range r.pkg.m.Images.Refs {
+		if r.usesImage(id, ref) {
+			refs = append(refs, ref)
+		}
 	}
 	sort.Strings(refs)
 	for _, ref := range refs {
@@ -461,7 +540,7 @@ func splitTag(ref string) (string, string) {
 // latest，没写仓库地址的是 docker.io，Docker Hub 的官方镜像在 library/ 下面。app、app:latest、
 // library/app、docker.io/library/app:latest 都是同一个名字。按摘要的引用原样返回。
 func fullTag(ref string) string {
-	if strings.Contains(ref, "@") {
+	if strings.Contains(ref, "@") || isRawImageID(ref) {
 		return ref
 	}
 	repo, tag := splitTag(ref)

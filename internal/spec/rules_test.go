@@ -92,6 +92,28 @@ func TestPanelAndSwarm(t *testing.T) {
 	if !IsPanelContainer(&c) {
 		t.Error("1Panel 镜像应识别为面板容器")
 	}
+	// 1Panel 商店装的应用（如 1panel/openresty、挂载 /opt/1panel/apps/...）是用户业务容器，不是面板自身。
+	for _, tc := range []struct {
+		name, img, mount string
+		want             bool
+	}{
+		{"1panel/1panel", "1panel/1panel:v1", "", true},
+		{"1panel/openresty", "1panel/openresty:1.21", "", false},
+		{"1panel/php", "1panel/php:8.2", "", false},
+		{"挂载 /opt/1panel/apps", "halo:2", "/opt/1panel/apps/halo/data", false},
+		{"挂载 /opt/1panel/www", "nginx:1.27", "/opt/1panel/www/sites", false},
+		{"挂载 /opt/1panel/db", "alpine", "/opt/1panel/db/1Panel.db", true},
+		{"宝塔面板", "btpanel/baota:latest", "", true},
+	} {
+		var x docker.Container
+		x.Config.Image = tc.img
+		if tc.mount != "" {
+			x.Mounts = []docker.Mount{{Source: tc.mount}}
+		}
+		if got := IsPanelContainer(&x); got != tc.want {
+			t.Errorf("%s：IsPanelContainer = %v，应为 %v", tc.name, got, tc.want)
+		}
+	}
 	if !IsSwarmTask(map[string]string{"com.docker.swarm.service.id": "x"}) || IsSwarmTask(nil) {
 		t.Error("Swarm 标签识别不对")
 	}

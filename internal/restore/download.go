@@ -70,7 +70,7 @@ func (r *run) download(ctx context.Context, chk *checked, pkg *bundleFiles) erro
 	pkg.downloaded = true
 	// 先下载要从旧服务器拿的镜像，最后下载迁移包：迁移包一下完，旧服务器就显示“正在迁入”。
 	var parts []fetchPart
-	for _, f := range chk.plan.Images {
+	for _, f := range chk.neededImages() {
 		if chk.fromOldServer(f) {
 			parts = append(parts, fetchPart{url: r.opts.Link.ImageURL(f.File), path: pkg.imagePath(f), size: f.Bytes})
 		}
@@ -90,7 +90,7 @@ func (pkg *bundleFiles) dropDownload() {
 // 迁移计划里都记着 SHA-256（见 verifyDownload）。1.1.6 之前的旧服务器没有记：同一次迁移的
 // 镜像文件有好几个，被对调了也发现不了，不能用。迁移包只有一个，没有可以对调的，没记时照常用。
 func (r *run) checkSums(chk *checked) error {
-	for _, f := range chk.plan.Images {
+	for _, f := range chk.neededImages() {
 		if chk.images[f.File].local == "" && f.SHA256 == "" {
 			return &ui.Failure{Kind: errNoChecksums, Reason: "旧服务器上的 DockHop 是 1.1.6 之前的版本，迁移计划里没有镜像文件的校验值，" +
 				"没法确认下载的镜像没有被调换（还没有下载或改动任何东西）",
