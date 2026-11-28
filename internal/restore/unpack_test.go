@@ -28,6 +28,39 @@ func TestMissingIn(t *testing.T) {
 	}
 }
 
+// 检查 Compose 配置时，配置里用 ../ 引用的项目外文件在临时目录里会解析到 stage 外面
+// （例如 env_file: ../shared.env 解析到 <workdir>/shared.env），仍应算作缺少外部文件而放行；
+// 但即使有 build: ..（mapped 恰好是 stage 的父目录），临时目录里已有的 compose.yml 语法错误仍必须报出。
+func TestMissingOutsideRelativePaths(t *testing.T) {
+	work := t.TempDir()
+	stage := filepath.Join(work, "check-app")
+	os.MkdirAll(stage, 0o700)
+	os.WriteFile(filepath.Join(stage, "compose.yml"), []byte("services: {}\n"), 0o600)
+
+	p := bundle.Project{
+		Name:       "app",
+		WorkingDir: "/opt/apps/blog",
+		Outside:    []string{"/opt/apps/shared.env", "/opt/top.env"},
+	}
+	if !missingOutside("env file "+filepath.Join(work, "shared.env")+" not found", p, stage) {
+		t.Error("../shared.env 映射到 stage 外面，应算缺外部文件")
+	}
+	if !missingOutside("env file "+filepath.Clean(filepath.Join(stage, "../../top.env"))+" not found", p, stage) {
+		t.Error("../../top.env 映射到更上层目录，应算缺外部文件")
+	}
+	pParent := bundle.Project{
+		Name:       "app",
+		WorkingDir: "/opt/apps/blog",
+		Outside:    []string{"/opt/apps"}, // 例如 build: ..
+	}
+	if missingOutside(filepath.Join(stage, "compose.yml")+": yaml: line 3: invalid", pParent, stage) {
+		t.Error("build: .. 映射到 workdir 时，stage 里已有文件的语法错误不应被当成缺文件")
+	}
+	if !missingOutside("env file "+filepath.Join(work, "sub", "app.env")+" not found", pParent, stage) {
+		t.Error("build: .. 目录里不存在的外部 env 文件应算缺文件")
+	}
+}
+
 // 解开后发现迁移包里的内容有问题：下载的文件重新运行也用不上，删掉。只有解密发现被改坏、而迁移
 // 计划没有记 SHA-256（旧版本）时，才可能是下载时出的错，提示重新下载；其余只能在旧服务器重新迁出。
 func TestBadBundleDropsDownload(t *testing.T) {

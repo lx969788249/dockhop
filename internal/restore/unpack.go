@@ -109,6 +109,31 @@ func missingIn(msg, dir string) bool {
 	return false
 }
 
+// missingOutside 表示 config -q 的报错提到的是检查临时目录里本来就没有的文件（迁入时会一起
+// 放回去，或者本来就在挂载目录里）：临时目录（及其上级 workdir）里不存在的路径、原路径里的项目/
+// 外部/跳过文件，以及外部/跳过文件相对项目目录的 ../ 路径落到临时目录外面之后的位置。
+func missingOutside(msg string, p bundle.Project, stage string) bool {
+	if missingIn(msg, stage) || missingIn(msg, filepath.Dir(stage)) || strings.Contains(msg, p.WorkingDir+"/") {
+		return true
+	}
+	for _, path := range append(append([]string(nil), p.Outside...), p.Skipped...) {
+		if strings.Contains(msg, path) {
+			return true
+		}
+		if rel, err := filepath.Rel(p.WorkingDir, path); err == nil {
+			mapped := filepath.Clean(filepath.Join(stage, rel))
+			if _, err := os.Lstat(mapped); err != nil {
+				if strings.Contains(msg, mapped) {
+					return true
+				}
+			} else if missingIn(msg, mapped) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // scan 检查迁移包里所有的卷、目录和 Compose 文件（路径是否越界、有没有通过软链接
 // 写到别处）。
 func (r *run) scan(pkg *bundleFiles) error {
@@ -257,11 +282,7 @@ func (r *run) checkProject(ctx context.Context, tool *compose.Tool, pkg *bundleF
 	// 只检查新服务器的 Compose 读不读得懂配置；报错说的是检查时手边没有的文件（迁入时会和
 	// 项目一起放回去，或者本来就在挂载目录里）的，不算数。
 	msg := err.Error()
-	missing := missingIn(msg, stage)
-	for _, path := range append(append([]string{p.WorkingDir + "/"}, p.Outside...), p.Skipped...) {
-		missing = missing || strings.Contains(msg, path)
-	}
-	if missing {
+	if missingOutside(msg, p, stage) {
 		r.Log.Printf("检查 Compose 项目 %s 时的报错涉及临时目录里没有的文件，不算数", p.Name)
 		return nil
 	}
