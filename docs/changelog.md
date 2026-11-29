@@ -10,7 +10,7 @@
 - 修复（P0）：目标端 `saveVolume` 在备份落盘后立即用 `bundle.ScanArchive` 核验完整（含 tar 结束块），清空原卷前拒收残缺备份；新建本地绑定卷在回滚写回旧数据失败时不再被更早的 `opVolume` 误删，确保故障恢复后二次回滚仍可还原原目录。
 - 修复（P1）：事务日志 `opStart` 绑定 `Docker Info().ID`，`recoverInterrupted` 与 `cleanLeftovers` 遇到引擎不匹配立即中止；`restopOldCompose` 遵循精确 ID 与 `isForeignOccupant` 归属检查，绝不停掉运行中的应急容器；`createProject` 先校验全部服务数量再写 `opCreated`，`removeComposeUp` 仅清理未启动（`created`）的半落库容器并保留报告任何运行中未知容器。
 - 修复（P1）：封堵全部 3 条隐私绕过——`ui.Failure` 区分安全 `Reason`/`Hint` 与本地 `Local`/`LocalHint`（`Screen.Failure().Reason` 不再携带容器输出回流配对旧机，DNS 内网域名仅留在本地展示与 `LocalPrintf`）；helper 清卷/删文件辅助容器日志改走 `LocalBlock` 不进错误文本；`Logger.Printf`/`Block` 统一转义本地段边界标记；更新本地日志外发提示文案。
-- 修复（P1/P2）：`release.yml` 改为“草稿校验 → 正式公开 → 推送 `main`”，并禁止单应用 `workflow_dispatch` 绕过 `apps.yml` 全矩阵门禁；`monitor.yml` 改为严格断言 `/health` 200、`/stats` 404、`dash.dockhop.run/health` 200 及 `run.sh` 版本一致；镜像导出校验 `verifyImageTarID` 复用 `bundle.TarEOFChecker` 拒收截断或无清单 tar；源端 `restoreStates` 二次核对稳态（拒收 503、`restarting` 与闪退）；停机打包 `copyOpen` 发现文件缩短直接报错；迁入侧停机补齐 137/OOM 警告；修正部分提交回滚中断时的报告误判，并同步 `docs/design.md` 与 `README.md`。
+- 修复（P1/P2）：`release.yml` 改为“草稿校验 → 正式公开 → 推送 `main`”，并禁止单应用 `workflow_dispatch` 绕过 `apps.yml` 全矩阵门禁；`monitor.yml` 改为严格断言 `/health` 200 及 `run.sh` 版本一致；镜像导出校验 `verifyImageTarID` 复用 `bundle.TarEOFChecker` 拒收截断或无清单 tar；源端 `restoreStates` 二次核对稳态（拒收 503、`restarting` 与闪退）；停机打包 `copyOpen` 发现文件缩短直接报错；迁入侧停机补齐 137/OOM 警告；修正部分提交回滚中断时的报告误判，并同步 `docs/design.md` 与 `README.md`。
 
 ## v1.3.2
 

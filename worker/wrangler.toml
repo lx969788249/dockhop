@@ -8,7 +8,7 @@ workers_dev = false
 routes = [{ pattern = "dockhop.run", custom_domain = true }]
 
 # 成功完成迁移、迁移失败的次数与脱敏日志（见 src/index.js 的 count、bump、recordFailed、recordReport），
-# 建库和建表的命令写在 schema.sql 里；统计看板在仓库根目录的 dashboard/。
+# 建库和建表的命令写在 schema.sql 里。
 [[d1_databases]]
 binding = "DB"
 database_name = "dockhop"

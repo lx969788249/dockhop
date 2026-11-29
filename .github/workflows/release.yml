@@ -98,11 +98,10 @@ jobs:
             echo "发布用的 Go 是 $have，官方现在维护的是 $(echo $latest)：先把 go.mod 里的 go 升到其中最新的补丁版本" >&2
             exit 1
           fi
-      - name: 测试（含 -race、Worker 与看板）
+      - name: 测试（含 -race 与 Worker）
         run: |
           go test -race ./...
           node --test worker/index.test.mjs
-          node --test dashboard/index.test.mjs
       - name: 编译与产物检查
         run: |
           scripts/build.sh "$VERSION" dist

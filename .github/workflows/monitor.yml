@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: 探活主入口、私有边界与看板健康接口
+      - name: 探活主入口与健康检查接口
         run: |
           count=$(curl -fsSL --retry 3 https://dockhop.run/count)
           [[ "$count" =~ ^[0-9]+$ ]] || { echo "/count 返回异常：$count" >&2; exit 1; }
@@ -23,13 +23,7 @@ jobs:
           health_body=$(curl -fsSL --retry 3 https://dockhop.run/health)
           [[ "$health_body" == "ok" ]] || { echo "dockhop.run/health 返回异常：$health_body" >&2; exit 1; }
 
-          stats_code=$(curl -sS -o /dev/null -w '%{http_code}' https://dockhop.run/stats)
-          [[ "$stats_code" == "404" ]] || { echo "公开 /stats 应为 404，实际返回：$stats_code" >&2; exit 1; }
-
-          dash_body=$(curl -fsSL --retry 3 https://dash.dockhop.run/health)
-          [[ "$dash_body" == "ok" ]] || { echo "dash.dockhop.run/health 返回异常：$dash_body" >&2; exit 1; }
-
-          echo "count=$count health=200 stats=$stats_code dash_health=200"
+          echo "count=$count health=200"
       - name: 端到端验证一行命令下载与校验
         env:
           GH_TOKEN: ${{ github.token }}

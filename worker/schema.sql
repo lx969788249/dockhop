@@ -1,6 +1,5 @@
 -- dockhop.run 统计与脱敏错误日志用的 D1 数据库。
--- 统计趋势、失败分布与脱敏错误日志通过独立鉴权看板 https://dash.dockhop.run（dashboard/）查看；
--- 主入口 dockhop.run 不再公开 /stats。
+-- 仅对外提供 /count 累计成功次数给程序菜单展示，详细统计与脱敏日志仅开发者通过 D1 查询。
 --
 -- 新建库与表：
 --   npx wrangler@4 d1 create dockhop --location apac（把输出的 database_id 写进 wrangler.toml）

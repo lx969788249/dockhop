@@ -9,8 +9,7 @@
 // /failed 是迁移失败的次数和固定错误点分布：迁出、迁入动手后失败时程序发 POST（可选携带 JSON
 // {"point":"in:start"}，只认固定代号，不含任何服务器信息），failed 和对应错误点计数各加 1。
 // /report 仅在用户于交互终端明确输入 y 同意后，接收经过深度脱敏的错误日志，返回短编号并存入 D1
-//（本入口不对外提供任何读取接口，仅维护者通过独立鉴权看板 dash.dockhop.run 或 D1 查询，且自动清理旧记录）。
-// 详细统计趋势与失败分布同样收拢在独立鉴权看板 dash.dockhop.run，主入口不再公开 /stats。
+//（不对外提供任何读取接口，仅开发者通过 D1 查询，且自动清理旧记录）。
 
 const SCRIPT = "https://raw.githubusercontent.com/lx969788249/dockhop/main/run.sh";
 const REPO = "https://github.com/lx969788249/dockhop";
