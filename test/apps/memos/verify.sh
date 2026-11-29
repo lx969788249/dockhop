@@ -1,6 +1,6 @@
 wait_http http://localhost:5230/healthz
 # /healthz 由 HTTP 层直接返回，再等 gRPC 网关就绪（避免立刻调 /api/v1/auth/* 遇到瞬时 503）。
-wait_http http://localhost:5230/api/v1/memos '200|401'
+wait_http http://localhost:5230/api/v1/memos '200|400|401'
 token="$(curl -fsS -D - -o /dev/null -X POST \
   'http://localhost:5230/api/v1/auth/signin?username=dmadmin&password=Dm-Test-Pass-123' |
   grep -oiE 'memos\.access-token=[^;]+' | head -n1 | cut -d= -f2-)"
