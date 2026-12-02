@@ -195,3 +195,33 @@ func TestWritesAndUsesData(t *testing.T) {
 		t.Error("容器通过 o=rbind 本地绑定卷挂载与目标目录重叠时，WritesData 应返回 true")
 	}
 }
+
+func TestIsRemoteVolumeAndLayerParentDirs(t *testing.T) {
+	if IsRemoteVolume("local", nil) {
+		t.Error("普通本地卷不应判定为远端共享卷")
+	}
+	if IsRemoteVolume("local", map[string]string{"type": "none", "o": "bind", "device": "/srv/data"}) {
+		t.Error("本地 bind 卷不应判定为远端共享卷")
+	}
+	if !IsRemoteVolume("local", map[string]string{"type": "nfs", "o": "addr=10.0.0.1,rw", "device": ":/export"}) {
+		t.Error("local NFS 卷应判定为远端共享卷")
+	}
+	if !IsRemoteVolume("ceph", nil) {
+		t.Error("非 local 插件卷应判定为远端共享卷")
+	}
+
+	changes := []docker.Change{
+		{Path: "/app", Kind: 0},
+		{Path: "/app/data", Kind: 0},
+		{Path: "/app/data/order.json", Kind: 1},
+		{Path: "/tmp/scratch", Kind: 1},
+	}
+	keep, _ := LayerChanges(changes, nil)
+	if strings.Join(keep, ",") != "/app/data/order.json" {
+		t.Fatalf("keep=%v", keep)
+	}
+	dirs := LayerParentDirs(changes, nil)
+	if strings.Join(dirs, ",") != "/app/data,/app" {
+		t.Fatalf("LayerParentDirs 应按深层优先返回被跳过的 Kind=0 父目录，实际：%v", dirs)
+	}
+}

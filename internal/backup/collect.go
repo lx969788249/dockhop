@@ -85,12 +85,13 @@ type networkInfo struct {
 
 type projectInfo struct {
 	u         *unit
-	excludes  []string // 项目目录里已经作为挂载目录迁移的路径
-	outside   []string // 项目目录以外被引用的文件
-	dirFiles  []string // sharedDir 时项目目录内实际打包的声明文件
-	sharedDir bool     // 项目目录是共享/系统目录（如 /root、/opt、用户家目录），只打包 dirFiles
-	skipped   []string // 太大没有迁移的文件
-	drift     []string // 现在的文件和运行中的容器对不上的服务
+	excludes  []string                   // 项目目录里已经作为挂载目录迁移的路径
+	outside   []string                   // 项目目录以外被引用的文件
+	dirFiles  []string                   // sharedDir 时项目目录内实际打包的声明文件
+	sharedDir bool                       // 项目目录是共享/系统目录（如 /root、/opt、用户家目录），只打包 dirFiles
+	skipped   []string                   // 太大没有迁移的文件
+	drift     []string                   // 现在的文件和运行中的容器对不上的服务
+	services  map[string]compose.Service // 从当前配置文件展开的服务定义（含 depends_on）
 	dirBytes  int64
 	outBytes  int64
 	inBind    bool     // 项目目录本身在某个挂载目录里，随挂载目录迁移
@@ -215,15 +216,12 @@ func collect(ctx context.Context, dc *docker.Client, tool *compose.Tool, inv *in
 	nets := map[string]*networkInfo{}
 	var bindPaths []*bindInfo
 	images := map[string]int64{}
+	imgVols := map[string]map[string]struct{}{}
 	for i, it := range sel.items {
 		screen.Count("读取容器配置", i+1, len(sel.items), it.name())
 		out.secrets = append(out.secrets, logging.EnvSecrets(it.c.Config.Env)...)
 		if _, ok := images[it.c.Image]; !ok {
-			size := int64(0)
-			if img, err := dc.InspectImage(ctx, it.c.Image); err == nil {
-				size = img.Size
-			}
-			images[it.c.Image] = size
+			images[it.c.Image], imgVols[it.c.Image] = inspectImageMeta(ctx, dc, it.c.Image)
 		}
 		for _, m := range it.c.Mounts {
 			switch m.Type {
@@ -290,7 +288,7 @@ func collect(ctx context.Context, dc *docker.Client, tool *compose.Tool, inv *in
 		if u.project == "" {
 			continue
 		}
-		p, err := collectProject(ctx, tool, u, out.binds, ownExcludes, screen)
+		p, err := collectProject(ctx, tool, u, out.binds, ownExcludes, imgVols, screen)
 		if err != nil {
 			return nil, err
 		}
@@ -308,6 +306,18 @@ func collect(ctx context.Context, dc *docker.Client, tool *compose.Tool, inv *in
 	}
 	out.shared = shared
 	return out, nil
+}
+
+func inspectImageMeta(ctx context.Context, dc *docker.Client, id string) (int64, map[string]struct{}) {
+	img, err := dc.InspectImage(ctx, id)
+	if err != nil {
+		return 0, nil
+	}
+	vols := make(map[string]struct{}, len(img.Config.Volumes))
+	for dest := range img.Config.Volumes {
+		vols[filepath.Clean(dest)] = struct{}{}
+	}
+	return img.Size, vols
 }
 
 // readVolume 读取数据卷 name 的配置，大小从 usage 里取（没有的记成 -1，表示不知道）。imageID 是用到它的
@@ -416,7 +426,7 @@ func mergeBinds(ctx context.Context, paths []*bindInfo, ownExcludes []string, sc
 // collectProject 读取 Compose 项目 u 要打包的东西：项目目录（在挂载的目录 binds 里面的已经随它打包，
 // 只另外打包迁入前检查用的配置文件）、项目目录外的文件，以及配置和正在运行的容器对不上的地方。
 // 项目目录本身是共享/系统目录（如 /root、/opt、用户家目录）时，只打包配置声明的文件（见 collectSharedProjectFiles）。
-func collectProject(ctx context.Context, tool *compose.Tool, u *unit, binds []*bindInfo, ownExcludes []string, screen *ui.Screen) (*projectInfo, error) {
+func collectProject(ctx context.Context, tool *compose.Tool, u *unit, binds []*bindInfo, ownExcludes []string, imgVols map[string]map[string]struct{}, screen *ui.Screen) (*projectInfo, error) {
 	p := &projectInfo{u: u}
 	stop := func(err error) error {
 		return &ui.Failure{Reason: "Compose 项目 " + u.project + " 没法迁移", Err: err,
@@ -485,9 +495,10 @@ func collectProject(ctx context.Context, tool *compose.Tool, u *unit, binds []*b
 		if services, err := tool.Services(ctx, cp); err != nil {
 			screen.LocalDetail("Compose 项目 %s 的配置算不出来：%v", u.project, err)
 		} else if services != nil {
+			p.services = services
 			for _, it := range u.items {
 				svc := it.c.Config.Labels[labelService]
-				if why := driftReason(services[svc], it.c); why != "" {
+				if why := driftReasonWithImage(services[svc], it.c, imgVols[it.c.Image]); why != "" {
 					p.drift = append(p.drift, svc+"（"+why+"）")
 				}
 			}
@@ -585,17 +596,26 @@ func (r *run) recheck(ctx context.Context, col *collected) error {
 	if err != nil {
 		return &ui.Failure{Reason: "读取容器列表失败，为了安全没有停止任何容器", Err: err}
 	}
-	// 读过的容器照旧用读的时候的配置（配置变了，ID 也会变），名字和状态按现在的；新出现的读一下。
+	selected := make(map[string]*item, len(col.sel.items))
+	for _, it := range col.sel.items {
+		selected[it.c.ID] = it
+	}
+	var mutated []string
+	// 未选中的已知容器照旧用读的时候的配置，名字和状态按现在的；新出现的以及选中的容器都重新读取，
+	// 捕获等待确认期间 docker update（内存/重启策略）或 docker network connect/disconnect 等同 ID 在线修改。
 	now := &inventory{byName: map[string]*item{}, byID: map[string]*item{}}
 	for _, sum := range list {
 		it := col.inv.byID[sum.ID]
-		if it == nil {
+		if it == nil || selected[sum.ID] != nil {
 			c, raw, err := r.Docker.InspectContainer(ctx, sum.ID)
 			if docker.IsNotFound(err) {
 				continue // 刚好被删掉了
 			}
 			if err != nil {
 				return &ui.Failure{Reason: "读取容器 " + sum.Name() + " 失败，为了安全没有停止任何容器", Err: err}
+			}
+			if prev := selected[sum.ID]; prev != nil && mutableRuntimeSig(prev.c) != mutableRuntimeSig(c) {
+				mutated = append(mutated, sum.Name())
 			}
 			it = &item{c: c, raw: raw}
 		}
@@ -626,7 +646,7 @@ func (r *run) recheck(ctx context.Context, col *collected) error {
 	}
 	before := scene(append(slices.Clone(col.sel.items), col.shared...))
 	after := scene(append(sel, shared...))
-	var changed []string
+	changed := append([]string(nil), mutated...)
 	for _, e := range append(slices.Clone(before), after...) {
 		if slices.Contains(before, e) != slices.Contains(after, e) {
 			changed = append(changed, strings.Fields(e)[0])
@@ -635,10 +655,33 @@ func (r *run) recheck(ctx context.Context, col *collected) error {
 	if len(changed) > 0 {
 		slices.Sort(changed)
 		return &ui.Failure{Kind: errChanged,
-			Reason: "容器 " + strings.Join(slices.Compact(changed), "、") + " 在读取配置之后有了变化（启动、停下、暂停、改名或者被重建了），为了安全没有停止任何容器",
+			Reason: "容器 " + strings.Join(slices.Compact(changed), "、") + " 在读取配置之后有了变化（启动、停下、暂停、改名、修改运行参数/网络或者被重建了），为了安全没有停止任何容器",
 			Hint:   "重新运行迁出，会按现在的样子重新读取"}
 	}
 	return nil
+}
+
+// mutableRuntimeSig 提取同容器 ID 可被 docker update 或 docker network connect/disconnect 在线修改的重建相关字段，
+// 供停机前 recheck 发现等待确认期间的参数漂移。
+func mutableRuntimeSig(c *docker.Container) string {
+	var pids int64
+	if c.HostConfig.PidsLimit != nil {
+		pids = *c.HostConfig.PidsLimit
+	}
+	var nets []string
+	for name, ep := range c.NetworkSettings.Networks {
+		ip4, ip6 := "", ""
+		if ep.IPAMConfig != nil {
+			ip4, ip6 = ep.IPAMConfig.IPv4Address, ep.IPAMConfig.IPv6Address
+		}
+		aliases := slices.Clone(ep.Aliases)
+		sort.Strings(aliases)
+		nets = append(nets, fmt.Sprintf("%s=%s/%s/%s", name, ip4, ip6, strings.Join(aliases, ",")))
+	}
+	sort.Strings(nets)
+	return fmt.Sprintf("mem=%d/%d;cpu=%d/%d;pids=%d;rp=%s/%d;nets=%s",
+		c.HostConfig.Memory, c.HostConfig.MemorySwap, c.HostConfig.NanoCpus, c.HostConfig.CpuShares,
+		pids, c.HostConfig.RestartPolicy.Name, c.HostConfig.RestartPolicy.MaximumRetryCount, strings.Join(nets, ";"))
 }
 
 // scene 是这些容器的名字、ID 和状态（运行、暂停、停止），比较前后有没有变化用。
@@ -791,10 +834,14 @@ func (s *sizer) add(p, real string, d fs.DirEntry, err error) error {
 // 环境变量和容器里的不一样时，说明启动后改过文件，或者启动时用了 shell 里临时设置的变量。
 // 返回不一样的地方；一致时返回空。
 func driftReason(svc compose.Service, c *docker.Container) string {
+	return driftReasonWithImage(svc, c, nil)
+}
+
+func driftReasonWithImage(svc compose.Service, c *docker.Container, imgVols map[string]struct{}) string {
 	if svc.Image != "" && svc.Image != c.Config.Image {
 		return "镜像 " + c.Config.Image + " → " + svc.Image
 	}
-	if md := mountDrift(svc.Volumes, c.Mounts); md != "" {
+	if md := mountDrift(svc.Volumes, c, imgVols); md != "" {
 		return md
 	}
 	env := map[string]string{}
@@ -818,41 +865,46 @@ func driftReason(svc compose.Service, c *docker.Container) string {
 	return "环境变量 " + strings.Join(diff, "、")
 }
 
-// mountDrift 核对 Compose 配置里声明的卷/目录挂载与运行中容器的实际挂载是否一致，
-// 防止“容器跑着匿名卷或卷 A，配置文件已改成卷 B 或外部卷”导致迁入后挂载错位或丢数据。
-func mountDrift(declared []compose.VolumeMount, actual []docker.Mount) string {
-	if len(declared) == 0 {
-		return ""
+// mountDrift 双向核对 Compose 配置声明与运行中容器的实际卷/目录挂载（含卷名、子路径、绑定目录、读写模式与增删挂载），
+// 防止配置与运行态漂移导致迁入后挂载错位、指向错误租户子目录或丢数据。
+func mountDrift(declared []compose.VolumeMount, c *docker.Container, imgVols map[string]struct{}) string {
+	byDest := make(map[string]docker.Mount, len(c.Mounts))
+	for _, m := range c.Mounts {
+		if m.Type == "volume" || m.Type == "bind" {
+			byDest[filepath.Clean(m.Destination)] = m
+		}
 	}
-	byDest := make(map[string]docker.Mount, len(actual))
-	for _, m := range actual {
-		byDest[filepath.Clean(m.Destination)] = m
-	}
+	declaredByDest := make(map[string]bool, len(declared))
 	var diffs []string
 	for _, vm := range declared {
 		if vm.Target == "" || (vm.Type != "volume" && vm.Type != "bind") {
 			continue
 		}
 		dest := filepath.Clean(vm.Target)
+		declaredByDest[dest] = true
 		cur, ok := byDest[dest]
 		if !ok {
 			diffs = append(diffs, dest+"（新增挂载）")
 			continue
 		}
-		if cur.Type != vm.Type {
-			diffs = append(diffs, fmt.Sprintf("%s（%s → %s）", dest, mountDesc(cur), composeMountDesc(vm)))
-			continue
+		if d := mountDiffDesc(dest, vm, cur, c); d != "" {
+			diffs = append(diffs, d)
 		}
-		if vm.Type == "volume" {
-			wantAnon := vm.Volume == ""
-			curAnon := spec.IsAnonymousVolume(cur.Name)
-			if wantAnon != curAnon || (!wantAnon && cur.Name != vm.Volume) {
-				diffs = append(diffs, fmt.Sprintf("%s（%s → %s）", dest, mountDesc(cur), composeMountDesc(vm)))
+	}
+	if len(c.HostConfig.VolumesFrom) == 0 {
+		for dest, m := range byDest {
+			if declaredByDest[dest] {
+				continue
 			}
-			continue
-		}
-		if vm.Source != "" && host.RealPath(vm.Source) != host.RealPath(cur.Source) {
-			diffs = append(diffs, fmt.Sprintf("%s（目录 %s → %s）", dest, cur.Source, vm.Source))
+			if m.Type == "volume" && spec.IsAnonymousVolume(m.Name) {
+				if imgVols == nil {
+					continue
+				}
+				if _, fromImage := imgVols[dest]; fromImage {
+					continue
+				}
+			}
+			diffs = append(diffs, dest+"（已移除挂载："+mountDesc(m)+"）")
 		}
 	}
 	if len(diffs) == 0 {
@@ -862,10 +914,38 @@ func mountDrift(declared []compose.VolumeMount, actual []docker.Mount) string {
 	return "挂载 " + strings.Join(diffs, "、")
 }
 
+func mountDiffDesc(dest string, vm compose.VolumeMount, cur docker.Mount, c *docker.Container) string {
+	if cur.Type != vm.Type {
+		return fmt.Sprintf("%s（%s → %s）", dest, mountDesc(cur), composeMountDesc(vm))
+	}
+	if vm.Type == "volume" {
+		wantAnon := vm.Volume == ""
+		curAnon := spec.IsAnonymousVolume(cur.Name)
+		wantSub := vm.Subpath()
+		curSub := spec.ContainerMountSubpath(c, dest)
+		if wantAnon != curAnon || (!wantAnon && cur.Name != vm.Volume) || wantSub != curSub {
+			return fmt.Sprintf("%s（%s → %s）", dest, mountDescWithSub(cur, curSub), composeMountDesc(vm))
+		}
+	} else if vm.Source != "" && host.RealPath(vm.Source) != host.RealPath(cur.Source) {
+		return fmt.Sprintf("%s（目录 %s → %s）", dest, cur.Source, vm.Source)
+	}
+	if (vm.ReadOnly && cur.RW) || (!vm.ReadOnly && !cur.RW && spec.IsReadOnlyMode(cur.Mode)) {
+		return dest + "（读写模式变化）"
+	}
+	return ""
+}
+
 func mountDesc(m docker.Mount) string {
+	return mountDescWithSub(m, "")
+}
+
+func mountDescWithSub(m docker.Mount, sub string) string {
 	if m.Type == "volume" {
 		if spec.IsAnonymousVolume(m.Name) {
 			return "匿名卷"
+		}
+		if sub != "" {
+			return "卷 " + m.Name + "/" + sub
 		}
 		return "卷 " + m.Name
 	}
@@ -876,6 +956,9 @@ func composeMountDesc(vm compose.VolumeMount) string {
 	if vm.Type == "volume" {
 		if vm.Volume == "" {
 			return "匿名卷"
+		}
+		if sub := vm.Subpath(); sub != "" {
+			return "卷 " + vm.Volume + "/" + sub
 		}
 		return "卷 " + vm.Volume
 	}

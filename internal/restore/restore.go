@@ -122,7 +122,7 @@ type scope struct {
 	items            []*citem                             // 要迁入的容器（去掉跳过的）
 	projects         []bundle.Project                     // 要迁入的 Compose 项目
 	anonVolumes      map[string]bundle.Volume             // 旧的匿名卷编号 → 迁移包里的数据
-	targets          map[string]bool                      // 被替换的已有容器名
+	targets          map[string]string                    // 被替换的已有容器名 → 批准替换时的不可变容器 ID
 	writers          []writer                             // 要临时停下的、和迁入的数据共用的已有容器
 	volPaths         map[string]string                    // 新服务器上已有 local 绑定卷的卷名 → 底层宿主机路径
 	seen             []string                             // 和这次迁入有关的已有容器（见 scene），改动之前再核对一次

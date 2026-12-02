@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -86,15 +87,48 @@ func (r *run) decideImages(ctx context.Context, files []bundle.ImageFile) map[st
 	return images
 }
 
-// localImage 返回本机上和 f 一模一样的镜像的 ID：镜像 ID 相同，或者有同一个仓库摘要。
+// localImage 返回本机上和 f 完全一致（ID/配置摘要与目标平台均匹配）的镜像 ID；
+// 多平台索引摘要若在本机解析出不同平台或不同配置变体，绝不复用，回退走源端导出镜像。
 func (r *run) localImage(ctx context.Context, f bundle.ImageFile) string {
-	for _, ref := range []string{f.ID, f.Pull} {
+	for _, ref := range []string{f.ID, f.ConfigID, f.Pull} {
 		if ref == "" {
 			continue
 		}
-		if img, err := r.Docker.InspectImage(ctx, ref); err == nil {
+		if img, err := r.Docker.InspectImage(ctx, ref); err == nil && sameImage(f, img) {
 			return img.ID
 		}
+	}
+	return ""
+}
+
+// sameImage 核对目标引擎上的镜像 img 是否与源端记录的 f 是同一份具体镜像（而不仅是共享同一个多平台索引）：
+//   - 若记录了平台且目标镜像也带平台字段，平台必须一致；
+//   - 若目标镜像 ID 等于源端 ID 或配置摘要 ConfigID，确认一致；
+//   - 兼容 classic → containerd 跨存储：若目标引擎返回的是 f.Pull 的索引摘要，还必须确认平台严格一致才接受。
+func sameImage(f bundle.ImageFile, img *docker.Image) bool {
+	if img == nil {
+		return false
+	}
+	if f.Platform != "" {
+		if got := img.Platform(); got != "" && got != f.Platform {
+			return false
+		}
+	}
+	if f.ID == "" && f.ConfigID == "" {
+		return true
+	}
+	if (f.ID != "" && img.ID == f.ID) || (f.ConfigID != "" && img.ID == f.ConfigID) {
+		return true
+	}
+	if d := pullDigest(f.Pull); d != "" && img.ID == d && f.Platform != "" && img.Platform() == f.Platform {
+		return true
+	}
+	return false
+}
+
+func pullDigest(ref string) string {
+	if _, d, ok := strings.Cut(ref, "@"); ok && strings.HasPrefix(d, "sha256:") {
+		return d
 	}
 	return ""
 }
@@ -259,17 +293,21 @@ func (r *migrate) pullImage(ctx context.Context, label string, f bundle.ImageFil
 			last, since = n, time.Now()
 		}
 	}()
-	err := r.Docker.PullImage(pctx, f.Pull, func(downloaded, active int64) {
+	err := r.Docker.PullImagePlatform(pctx, f.Pull, f.Platform, func(downloaded, active int64) {
 		p.Set(downloaded)
 		activity.Store(active)
 	})
 	p.Done(err)
 	if err == nil {
-		img, ierr := r.Docker.InspectImage(ctx, f.Pull)
-		if ierr == nil {
-			return r.tagRefs(ctx, img.ID, f)
+		for _, ref := range []string{f.ID, f.ConfigID, f.Pull} {
+			if ref == "" {
+				continue
+			}
+			if img, ierr := r.Docker.InspectImage(ctx, ref); ierr == nil && sameImage(f, img) {
+				return r.tagRefs(ctx, img.ID, f)
+			}
 		}
-		err = ierr
+		err = fmt.Errorf("按摘要拉取到的镜像与源端版本或平台（%s）不一致", f.Platform)
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -436,29 +474,7 @@ func (r *migrate) loadImages(ctx context.Context) error {
 		return err
 	}
 	defer r.in("")
-	if r.pkg.m.Images.Parts > 0 {
-		// 格式版本 1 的迁移包：所有镜像都在包里，docker load 按里面记的名字加名字。
-		var names []string
-		for ref := range r.pkg.m.Images.Refs {
-			names = append(names, ref)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			r.in(r.imageKey(r.pkg.m.Images.Refs[name], name))
-			if err := r.noteTag(ctx, name); err != nil {
-				return err
-			}
-		}
-		rc := bundle.OpenStream(r.pkg.dataDir, "images", r.pkg.m.Images.Parts)
-		p := s.StartProgress("加载镜像", r.pkg.m.Images.Bytes, "镜像较大时需要几分钟")
-		err := r.Docker.LoadImages(ctx, io.TeeReader(rc, p))
-		rc.Close()
-		p.Done(err)
-		if err != nil {
-			return &ui.Failure{Reason: "加载镜像失败", Err: err, Hint: "执行 df -h 检查磁盘空间，并确认 Docker 运行正常"}
-		}
-		_ = os.RemoveAll(filepath.Join(r.pkg.dataDir, "images")) // 用完就删，省磁盘
-	} else if err := r.loadImageFiles(ctx); err != nil {
+	if err := r.loadImageFiles(ctx); err != nil {
 		return err
 	}
 	refs := make([]string, 0, len(r.pkg.m.Images.Refs))
@@ -487,18 +503,22 @@ func (r *migrate) resolveImage(ctx context.Context, ref string) error {
 		}
 		return nil
 	}
-	// digest 固定的镜像：本机已经有这个摘要的镜像（原来就有，或者刚按摘要拉下来的）就直接用。
-	if _, err := r.Docker.InspectImage(ctx, ref); err == nil {
+	// digest 固定的镜像：本机已经有这个摘要且内容/平台一致的镜像就直接用。
+	wantFile := r.imageFileForRef(ref)
+	if img, err := r.Docker.InspectImage(ctx, ref); err == nil && sameImage(wantFile, img) {
 		return nil
 	}
 	// 导出文件里没有仓库清单，加载后按摘要找不到（实验 3、6）。
 	if !r.chk.d.UseBundleImage(ref) {
 		s.Note("按摘要补齐镜像清单 · " + ref)
 		pctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-		err := r.Docker.PullImage(pctx, ref, nil)
+		err := r.Docker.PullImagePlatform(pctx, ref, wantFile.Platform, nil)
 		cancel()
 		if err == nil {
-			return nil
+			if img, ierr := r.Docker.InspectImage(ctx, ref); ierr == nil && sameImage(wantFile, img) {
+				return nil
+			}
+			err = fmt.Errorf("拉取到的多平台镜像变体与源端不一致")
 		}
 		s.Warn("镜像 %s 没能按摘要补齐（%v），改用迁移包里的镜像", ref, err)
 	}
@@ -526,6 +546,20 @@ func (r *migrate) resolveImage(ctx context.Context, ref string) error {
 	}
 	r.imageAs[ref] = as
 	return nil
+}
+
+func (r *migrate) imageFileForRef(ref string) bundle.ImageFile {
+	if r.pkg != nil && r.pkg.m != nil {
+		for _, f := range r.pkg.m.ImageFiles {
+			if slices.Contains(f.Refs, ref) {
+				return f
+			}
+		}
+		if id := r.pkg.m.Images.Refs[ref]; id != "" {
+			return bundle.ImageFile{ID: id}
+		}
+	}
+	return bundle.ImageFile{}
 }
 
 func splitTag(ref string) (string, string) {

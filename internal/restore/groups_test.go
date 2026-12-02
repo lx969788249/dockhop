@@ -645,3 +645,87 @@ func TestPartialCommitResumeRebuildsDoneState(t *testing.T) {
 		t.Fatalf("不同引擎不应复用旧引擎的重试跳过清单：%+v", st)
 	}
 }
+
+// 部分提交中断恢复两处边界保护：
+//  1. state/in-*.json 写入失败时，必须阻塞进入新事务并保留 rollback/current 原日志（且 begin() 拒绝清空残留日志）；
+//  2. 清单保存成功但有删不掉的清理残留时，必须走 parkLeftovers 移入 rollback/leftover-*，不能被紧随其后的 begin() 误删。
+func TestResumePartialMergeDoneFailureBlocksAndLeftoversParked(t *testing.T) {
+	t.Run("跳过清单写不进磁盘时阻止新事务并保住日志", func(t *testing.T) {
+		home := t.TempDir()
+		// 用普通文件占住 state 路径，让 mergeDone 确定写入失败。
+		if err := os.WriteFile(filepath.Join(home, "state"), []byte("blocker"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rbDir := filepath.Join(home, "rollback", "current")
+		j, err := openJournalFor(rbDir, "ENG-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = j.add(Entry{Op: opCreated, Name: "good", ID: "id-good", Group: "1"})
+		_ = j.add(Entry{Op: opPartialCommit, Names: []string{"1"}, Token: "tok1", Done: []doneContainer{{Name: "good", ID: "id-good"}}})
+		j.close()
+
+		fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+			if req.URL.Path == "/info" {
+				io.WriteString(w, `{"ID":"ENG-1"}`)
+				return true
+			}
+			w.WriteHeader(204)
+			return true
+		})
+		r := testRun(t, Deps{Docker: fake.Client(), Home: home}, Options{})
+		r.engineID = "ENG-1"
+		if err := r.recoverInterrupted(context.Background()); err == nil {
+			t.Fatal("mergeDone 持久化失败时 recoverInterrupted 必须返回阻塞错误")
+		}
+		if _, err := os.Stat(filepath.Join(rbDir, "journal.jsonl")); err != nil {
+			t.Fatal("持久化失败时绝不能删除原事务日志")
+		}
+		if _, err := r.begin(nil, &checked{}, &bundleFiles{}, &scope{}); err == nil {
+			t.Fatal("残留未处理事务日志时 begin() 必须拒绝清空并报错")
+		}
+	})
+
+	t.Run("部分提交恢复仍有清理残留时挪到 leftover 不被 begin 误删", func(t *testing.T) {
+		home := t.TempDir()
+		rbDir := filepath.Join(home, "rollback", "current")
+		j, err := openJournalFor(rbDir, "ENG-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = j.add(Entry{Op: opRename, Name: "good", ID: "old-good", Backup: "good.dockhop-backup-1", Group: "1"})
+		_ = j.add(Entry{Op: opCreated, Name: "good", ID: "id-good", Group: "1"})
+		_ = j.add(Entry{Op: opPartialCommit, Names: []string{"1"}, Token: "tok2", Done: []doneContainer{{Name: "good", ID: "id-good"}}})
+		j.close()
+
+		fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+			switch {
+			case req.URL.Path == "/info":
+				io.WriteString(w, `{"ID":"ENG-1"}`)
+			case req.Method == http.MethodDelete && strings.Contains(req.URL.Path, "old-good"):
+				http.Error(w, `{"message":"busy"}`, http.StatusInternalServerError)
+			default:
+				w.WriteHeader(204)
+			}
+			return true
+		})
+		r := testRun(t, Deps{Docker: fake.Client(), Home: home}, Options{})
+		r.engineID = "ENG-1"
+		if err := r.recoverInterrupted(context.Background()); err != nil {
+			t.Fatalf("仅剩清理残留时应挪到 leftover 并允许继续：%v", err)
+		}
+		leftovers, _ := filepath.Glob(filepath.Join(home, "rollback", "leftover-*"))
+		if len(leftovers) != 1 {
+			t.Fatalf("应已挪入 1 个 leftover 目录，实际：%v", leftovers)
+		}
+		// 紧接着 begin() 开始新事务，leftover 必须完整保留。
+		mg, err := r.begin(nil, &checked{}, &bundleFiles{}, &scope{})
+		if err != nil {
+			t.Fatalf("挪走残留后 begin() 应成功：%v", err)
+		}
+		mg.j.close()
+		if _, err := os.Stat(filepath.Join(leftovers[0], "journal.jsonl")); err != nil {
+			t.Fatal("begin() 不应删除已挪开的 leftover 清理记录")
+		}
+	})
+}

@@ -32,7 +32,13 @@ func (r *migrate) restoreData(ctx context.Context) error {
 	nv, nb := 0, 0
 	for _, v := range r.pkg.m.Volumes {
 		if !vols[v.Name] {
-			if !v.Anonymous && r.chk.d.KeepVolume(v.Name) {
+			switch {
+			case !v.Anonymous && r.chk.d.AttachVolume(v.Name) && r.usesVolume(v.Name):
+				if err := r.restoreVolume(ctx, v); err != nil {
+					return err
+				}
+				nv++
+			case !v.Anonymous && r.chk.d.KeepVolume(v.Name):
 				s.Detail("按检查时的选择保留已有的数据卷 %s", v.Name)
 			}
 			continue
@@ -91,8 +97,20 @@ func volumeDriver(d string) string {
 	return d
 }
 
+func (r *migrate) usesVolume(name string) bool {
+	for _, it := range r.sc.items {
+		for _, m := range it.c.Mounts {
+			if m.Type == "volume" && m.Name == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // restoreVolume 恢复单个有名字的数据卷。当目标机上尚无同名卷但 local 绑定卷指向的宿主机目录
 // 已存在时，同样视为已有底层存储：先建卷并完整备份原目录内容再清空替换，回滚时先放回原文件再删卷。
+// 指向远端/外部共享存储（如 NFS/CIFS/分布式卷插件）的数据卷绝不静默回灌旧快照：必须经用户确认仅挂载原存储。
 func (r *migrate) restoreVolume(ctx context.Context, v bundle.Volume) error {
 	s, dc := r.Screen, r.Docker
 	var meta struct {
@@ -103,7 +121,21 @@ func (r *migrate) restoreVolume(ctx context.Context, v bundle.Volume) error {
 	if b, err := os.ReadFile(filepath.Join(r.pkg.dataDir, "volumes", v.Name+".json")); err == nil {
 		_ = json.Unmarshal(b, &meta)
 	}
+	driver := meta.Driver
+	if driver == "" {
+		driver = v.Driver
+	}
 	r.in("v:" + v.Name)
+	if spec.IsRemoteVolume(driver, meta.Options) {
+		if r.chk != nil && r.chk.d.AttachVolume(v.Name) {
+			return r.attachRemoteVolume(ctx, v.Name, driver, meta.Options, meta.Labels)
+		}
+		return &ui.Failure{
+			Reason: fmt.Sprintf("数据卷 %s 使用远端/外部存储（%s），为了避免把旧快照写回旧服务器正在使用的同一份共享数据已中止迁入",
+				v.Name, spec.RemoteVolumeDesc(driver, meta.Options)),
+			Hint: "若要接回原远端存储，请重新运行迁入并在检查时确认只挂载不回灌旧快照（同时确保旧服务器已停止写入）；若要复制到独立存储，请改用独立本地卷或独立导出目录",
+		}
+	}
 	cur, err := dc.InspectVolume(ctx, v.Name)
 	existed := err == nil
 	if err != nil && !docker.IsNotFound(err) {
@@ -142,6 +174,34 @@ func (r *migrate) restoreVolume(ctx context.Context, v bundle.Volume) error {
 		return &ui.Failure{Reason: "数据卷 " + v.Name + " 写入失败", Err: werr, Hint: "执行 df -h 检查磁盘空间"}
 	}
 	_ = os.RemoveAll(filepath.Join(r.pkg.dataDir, "volumes", v.Name))
+	return nil
+}
+
+// attachRemoteVolume 仅在新服务器登记远端/外部共享卷（若尚不存在），绝不向远端存储写回旧快照；
+// 失败回滚时仅移除目标机上的卷登记，不改动远端存储内容。
+func (r *migrate) attachRemoteVolume(ctx context.Context, name, driver string, opts, labels map[string]string) error {
+	s, dc := r.Screen, r.Docker
+	cur, err := dc.InspectVolume(ctx, name)
+	existed := err == nil
+	if err != nil && !docker.IsNotFound(err) {
+		return &ui.Failure{Reason: "读取数据卷 " + name + " 失败", Err: err}
+	}
+	if existed {
+		if volumeDriver(cur.Driver) != volumeDriver(driver) || !maps.Equal(cur.Options, opts) {
+			return &ui.Failure{Reason: "新服务器上已有同名、但存储方式不同的数据卷 " + name + "，拒绝挂载",
+				Hint: "确认新服务器上的这个卷可以删除后，执行 docker volume rm " + name + " 再重试"}
+		}
+		s.Detail("远端存储卷 %s 已存在，直接沿用、未写回旧快照数据", name)
+	} else {
+		if err := r.j.add(Entry{Op: opVolume, Name: name, Existed: false}); err != nil {
+			return err
+		}
+		if err := dc.CreateVolume(ctx, name, driver, opts, labels); err != nil {
+			return &ui.Failure{Reason: "数据卷 " + name + " 创建失败", Err: err, Hint: "确认新服务器能访问该远端存储并已安装对应的驱动或挂载工具"}
+		}
+		s.Detail("已挂载远端存储卷 %s，未写回旧快照数据", name)
+	}
+	_ = os.RemoveAll(filepath.Join(r.pkg.dataDir, "volumes", name))
 	return nil
 }
 

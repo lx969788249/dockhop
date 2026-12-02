@@ -199,6 +199,9 @@ esac
 	if err := r.createProject(context.Background(), u); err != nil {
 		t.Fatal(err)
 	}
+	mu.Lock()
+	events = nil // createProject 会在创建后核对容器实际挂载；这里测 startProject 的启动与等待顺序
+	mu.Unlock()
 	if err := r.startProject(context.Background(), u); err != nil {
 		t.Fatal(err)
 	}

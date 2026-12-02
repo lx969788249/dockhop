@@ -141,7 +141,9 @@ func (r *run) finishPartial(ctx context.Context, entries []Entry, pc Entry) (iss
 			eng = r.engineID
 		}
 		if err := r.mergeDone(token, eng, pc.Done); err != nil {
-			left = append(left, "没能记下已经迁入的服务（重试跳过清单）："+err.Error())
+			// 重试跳过清单写不进磁盘时必须作为阻塞错误留住原事务日志（包含 opPartialCommit），
+			// 绝不允许进入新事务被 begin() 删掉，避免下次同链接重试重复迁入已保留服务。
+			issues = append(issues, "没能记下已经迁入的服务（重试跳过清单）："+err.Error())
 			return issues, left
 		}
 	}
@@ -189,11 +191,16 @@ func (r *run) resumePartial(ctx context.Context, entries []Entry, pc Entry) erro
 	s.Finish(ctx, func(ctx context.Context) { issues, left = r.finishPartial(ctx, entries, pc) })
 	r.out.rollbackIssues, r.out.rollbackDone = issues, true // 改动过这台服务器：之后取消、失败时结果里要这样写
 	r.cleanHelpers(context.WithoutCancel(ctx))
-	if len(left) > 0 {
-		s.Warn("上次迁入保留下来的服务有些回滚资料没能删除：%s", strings.Join(left, "；"))
-	}
 	if len(issues) > 0 {
-		return &ui.Failure{Reason: "上次迁入时没启动的服务没能全部删除"}
+		if len(left) > 0 {
+			s.Warn("上次迁入保留下来的服务有些回滚资料没能删除：%s", strings.Join(left, "；"))
+		}
+		return &ui.Failure{Reason: "上次迁入的收尾没能完成（已保留事务日志供下次重试）"}
+	}
+	if len(left) > 0 {
+		if err := r.parkLeftovers(left); err != nil {
+			return err
+		}
 	}
 	s.Info("已删除上次迁入时没启动的服务")
 	return nil

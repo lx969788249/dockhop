@@ -393,3 +393,88 @@ func TestCollectFailsClosedWhenVolumesListFails(t *testing.T) {
 		t.Fatal("GET /volumes 返回 403 时 collect 必须报错")
 	}
 }
+
+// 源端 Compose 挂载漂移双向检测：覆盖删掉原命名卷、删掉非 Dockerfile 匿名卷（同时不误报 Dockerfile VOLUME）、
+// 同卷 subpath 变更（tenant-a → tenant-b）。
+func TestMountDriftRemovedAndSubpath(t *testing.T) {
+	anon := strings.Repeat("a", 64)
+	c := docker.Container{
+		Mounts: []docker.Mount{
+			{Type: "volume", Name: "shared", Source: "/var/lib/docker/volumes/shared/_data/tenant-a", Destination: "/records", RW: true},
+			{Type: "volume", Name: anon, Destination: "/var/lib/postgresql/data", RW: true},
+		},
+	}
+	imgVols := map[string]struct{}{"/var/lib/postgresql/data": {}}
+
+	// 1. YAML 删掉 /records 命名卷挂载：必须检测为“已移除挂载”
+	if why := driftReasonWithImage(compose.Service{}, &c, imgVols); !strings.Contains(why, "/records") || !strings.Contains(why, "已移除") {
+		t.Fatalf("删掉命名卷挂载必须报漂移：%q", why)
+	}
+	// 2. YAML 保留 /records 且 subpath 一致；Dockerfile VOLUME /var/lib/postgresql/data 未写在 YAML 里不应误报
+	same := compose.Service{Volumes: []compose.VolumeMount{{
+		Type: "volume", Source: "shared", Volume: "shared", Target: "/records",
+		VolumeOpt: &struct {
+			Subpath string `json:"subpath"`
+		}{Subpath: "tenant-a"},
+	}}}
+	if why := driftReasonWithImage(same, &c, imgVols); why != "" {
+		t.Fatalf("一致挂载（含 Dockerfile 匿名卷）不应误报漂移：%q", why)
+	}
+	// 3. YAML 将同一命名卷 subpath 改为 tenant-b：必须检测出漂移
+	diffSub := compose.Service{Volumes: []compose.VolumeMount{{
+		Type: "volume", Source: "shared", Volume: "shared", Target: "/records",
+		VolumeOpt: &struct {
+			Subpath string `json:"subpath"`
+		}{Subpath: "tenant-b"},
+	}}}
+	if why := driftReasonWithImage(diffSub, &c, imgVols); !strings.Contains(why, "tenant-b") {
+		t.Fatalf("subpath 变更必须报漂移：%q", why)
+	}
+	// 4. 若匿名卷不在镜像 Config.Volumes 中（来自原 YAML 后被删除），也必须检测出漂移
+	if why := driftReasonWithImage(same, &c, map[string]struct{}{}); !strings.Contains(why, "/var/lib/postgresql/data") {
+		t.Fatalf("非镜像声明的匿名卷被从 YAML 删除必须报漂移：%q", why)
+	}
+}
+
+// 等待确认期间对已选容器执行 docker update（内存/重启策略）或 docker network connect（ID 不变）：
+// recheck 必须重新 inspect 并返回 errChanged，避免用过期配置打包。
+func TestRecheckDetectsLiveContainerMutation(t *testing.T) {
+	var mutated bool
+	fake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/containers/json":
+			io.WriteString(w, `[{"Id":"web-1","Names":["/web"],"State":"running"}]`)
+		case "/containers/web-1/json":
+			if !mutated {
+				io.WriteString(w, `{"Id":"web-1","Name":"/web","Image":"sha256:img","Config":{"Image":"alpine"},"HostConfig":{"Memory":134217728,"RestartPolicy":{"Name":"no"}},"State":{"Status":"running","Running":true},"NetworkSettings":{"Networks":{}}}`)
+			} else {
+				io.WriteString(w, `{"Id":"web-1","Name":"/web","Image":"sha256:img","Config":{"Image":"alpine"},"HostConfig":{"Memory":268435456,"RestartPolicy":{"Name":"always"}},"State":{"Status":"running","Running":true},"NetworkSettings":{"Networks":{"backend":{}}}}`)
+			}
+		case "/system/df":
+			io.WriteString(w, `{}`)
+		case "/images/sha256:img/json":
+			io.WriteString(w, `{"Id":"sha256:img","Size":10}`)
+		case "/volumes":
+			io.WriteString(w, `{"Volumes":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+		return true
+	})
+	var out bytes.Buffer
+	s := ui.New(&out, false, nil)
+	dc := fake.Client()
+	inv, err := buildInventory(context.Background(), dc, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	col, err := collect(context.Background(), dc, nil, inv, &selection{units: inv.units, items: inv.units[0].items}, "", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutated = true
+	r := testRun(t, Deps{Docker: dc, Screen: s}, Options{})
+	if err := r.recheck(context.Background(), col); !errors.Is(err, errChanged) || !strings.Contains(err.Error(), "web") {
+		t.Fatalf("同 ID 在线修改内存/重启策略/网络时 recheck 必须返回 errChanged：%v", err)
+	}
+}

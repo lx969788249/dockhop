@@ -412,3 +412,92 @@ func TestFileUnchangedDetectsMutation(t *testing.T) {
 		t.Fatal("停机打包期间文件被改写变长必须报错")
 	}
 }
+
+// 容器可写层中父目录自身改权限（0700 → 0755）且同时新增子文件：changesStream 必须同时携带子文件与父目录权限头，
+// 不复制目录内无关文件，并在还原到 0700 目录时把目录权限更新为 0755。
+func TestChangesStreamPreservesParentDirMode(t *testing.T) {
+	fileTar := func() []byte {
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		_ = tw.WriteHeader(&tar.Header{Name: "order.json", Mode: 0o644, Size: 5})
+		_, _ = tw.Write([]byte("order"))
+		_ = tw.Close()
+		return buf.Bytes()
+	}()
+	dirTar := func() []byte {
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		_ = tw.WriteHeader(&tar.Header{Name: "data/", Typeflag: tar.TypeDir, Mode: 0o755, Uid: 1000, Gid: 1000})
+		// 目录内还带有一个无关镜像原文件：copyDirHeader 必须只取目录头，绝不抄入该文件。
+		_ = tw.WriteHeader(&tar.Header{Name: "data/unmodified.bin", Mode: 0o644, Size: 6})
+		_, _ = tw.Write([]byte("ignore"))
+		_ = tw.Close()
+		return buf.Bytes()
+	}()
+	fake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/containers/app/archive" {
+			return false
+		}
+		switch r.URL.Query().Get("path") {
+		case "/app/data/order.json":
+			w.Write(fileTar)
+		case "/app/data":
+			w.Write(dirTar)
+		default:
+			http.NotFound(w, r)
+		}
+		return true
+	})
+	rc := changesStream(context.Background(), fake.Client(), "app", []string{"/app/data/order.json"}, "/app/data")
+	defer rc.Close()
+
+	// 还原到一个预先为 0700 的目标目录树，确认 order.json 落盘、目录权限更新为 0755、且未混入无关文件。
+	dst := t.TempDir()
+	targetDir := filepath.Join(dst, "app", "data")
+	if err := os.MkdirAll(targetDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(targetDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(rc)
+	var seen []string
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen = append(seen, h.Name)
+		full := filepath.Join(dst, h.Name)
+		switch h.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(full, os.FileMode(h.Mode)&0o777); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(full, os.FileMode(h.Mode)&0o777); err != nil {
+				t.Fatal(err)
+			}
+		case tar.TypeReg:
+			b, _ := io.ReadAll(tr)
+			if err := os.WriteFile(full, b, os.FileMode(h.Mode)&0o777); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if strings.Join(seen, ",") != "app/data/order.json,app/data/" {
+		t.Fatalf("归档成员应只有子文件与父目录头，实际：%v", seen)
+	}
+	st, err := os.Stat(targetDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o755 {
+		t.Fatalf("父目录权限应恢复为 0755，实际：%04o", st.Mode().Perm())
+	}
+	if _, err := os.Stat(filepath.Join(targetDir, "unmodified.bin")); !os.IsNotExist(err) {
+		t.Fatal("不应递归打包父目录中未改动的原文件")
+	}
+}

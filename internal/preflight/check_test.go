@@ -215,8 +215,12 @@ func TestEvaluateLocalVolumeDriverOpts(t *testing.T) {
 	if i := find(r, "bind_home"); i == nil || i.Level != Stop {
 		t.Errorf("local bind 卷的 device 与 DOCKHOP_HOME 重叠时应停下：%+v", r.Issues)
 	}
-	if i := find(r, "volume_mount"); i == nil || i.Level != Info || !strings.Contains(i.Title, "nfs") {
-		t.Errorf("local NFS 卷应在预检提示外部存储依赖：%+v", r.Issues)
+	if i := find(r, "volume_remote"); i == nil || i.Level != Ask || !strings.Contains(i.Title, "nfs") {
+		t.Errorf("local NFS 卷应在预检要求人工确认（防回灌覆盖共享存储）：%+v", r.Issues)
+	}
+	rAttach := Evaluate(p, testTarget(), &Decisions{AttachVolumes: []string{"nfsvol"}}, Options{Home: "/root/.dockhop"})
+	if find(rAttach, "volume_remote") != nil {
+		t.Errorf("确认仅挂载原远端存储后不应再重复询问：%+v", rAttach.Issues)
 	}
 }
 
@@ -1071,5 +1075,25 @@ func TestNetworkIsolationMismatch(t *testing.T) {
 	d = &Decisions{}
 	if _, err := ask.Run(p, d, Options{}); err != nil || !d.ReuseExisting("appnet") {
 		t.Fatalf("用户明确选择沿用后才允许继续：err=%v reuse=%v", err, d.ReuseExisting("appnet"))
+	}
+}
+
+// 远端/外部共享卷（如 NFS）：--yes 绝不能静默放行，只有用户人工明确选择“仅挂载原存储、不写回旧快照”后才进入 AttachVolumes。
+func TestRemoteVolumeManualOnly(t *testing.T) {
+	p := testPlan()
+	p.Containers[0].Volumes = []string{"nfsvol"}
+	p.Volumes = []bundle.PlanVolume{{Name: "nfsvol", Driver: "local", Opts: map[string]string{"type": "nfs", "o": "addr=10.0.0.1,rw", "device": ":/export/orders"}}}
+	tg := testTarget()
+	auto := &Runner{Screen: ui.New(io.Discard, false, nil), Prompt: ui.NewPrompter(nil, io.Discard), Auto: true,
+		Collect: func() (*Target, error) { return tg, nil }}
+	d := &Decisions{}
+	if _, err := auto.Run(p, d, Options{}); err == nil || d.AttachVolume("nfsvol") {
+		t.Fatalf("--yes 绝不能静默放行远端共享卷：err=%v attach=%v", err, d.AttachVolume("nfsvol"))
+	}
+	ask := &Runner{Screen: ui.New(io.Discard, false, nil), Prompt: ui.NewPrompter(strings.NewReader("2\n"), io.Discard),
+		Collect: func() (*Target, error) { return tg, nil }}
+	d = &Decisions{}
+	if _, err := ask.Run(p, d, Options{}); err != nil || !d.AttachVolume("nfsvol") {
+		t.Fatalf("用户明确选择仅挂载原存储后应记入 AttachVolumes：err=%v attach=%v", err, d.AttachVolume("nfsvol"))
 	}
 }

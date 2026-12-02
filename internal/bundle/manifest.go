@@ -83,6 +83,7 @@ type Container struct {
 // 存储）导出 commit 出来的镜像时只有清单，没有内容（第 3 阶段实测 Docker 29.2）。
 type Changes struct {
 	Paths   []string `json:"paths"`
+	Dirs    []string `json:"dirs,omitempty"` // 仅保留自身元数据（权限/属主）的父目录列表
 	Deleted []string `json:"deleted,omitempty"`
 	Bytes   int64    `json:"bytes"`
 	Parts   int      `json:"parts"`
@@ -155,12 +156,14 @@ type Images struct {
 
 // ImageFile 是单独提供下载的一个镜像文件：同一个镜像（同一个 ID）的所有名字一起导出。
 type ImageFile struct {
-	File  string   `json:"file"`           // 下载服务上的文件名，例如 image-1
-	ID    string   `json:"id"`             // 旧服务器上的镜像 ID
-	Refs  []string `json:"refs"`           // 容器用的镜像名，导出时一起带上
-	Pull  string   `json:"pull,omitempty"` // 能从镜像仓库拉到同一个镜像的引用（名字@sha256:摘要）；自己构建的镜像没有
-	Bytes int64    `json:"bytes"`          // 文件大小（压缩、加密后）
-	Size  int64    `json:"size"`           // 导出的字节数（压缩前），加载时显示进度用
+	File     string   `json:"file"`                // 下载服务上的文件名，例如 image-1
+	ID       string   `json:"id"`                  // 旧服务器上的镜像 ID
+	ConfigID string   `json:"config_id,omitempty"` // 镜像配置摘要（跨 classic/containerd 存储核对具体变体用）
+	Platform string   `json:"platform,omitempty"`  // 源容器镜像的实际平台（如 linux/amd64、linux/arm64/v8）
+	Refs     []string `json:"refs"`                // 容器用的镜像名，导出时一起带上
+	Pull     string   `json:"pull,omitempty"`      // 能从镜像仓库拉到同一个镜像的引用（名字@sha256:摘要）；自己构建的镜像没有
+	Bytes    int64    `json:"bytes"`               // 文件大小（压缩、加密后）
+	Size     int64    `json:"size"`                // 导出的字节数（压缩前），加载时显示进度用
 	// SHA256 是文件的 SHA-256（v1.1.6 起）。同一次迁移的文件都用同一把密钥加密，单靠解密
 	// 分不出是哪一个；清单和迁移计划都经过认证，下载后按它确认拿到的就是这个文件。
 	SHA256 string `json:"sha256,omitempty"`

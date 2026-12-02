@@ -68,7 +68,7 @@ func (r *run) decide(ctx context.Context, chk *checked, pkg *bundleFiles) (*scop
 		}
 		return ""
 	}
-	sc := &scope{targets: map[string]bool{}, anonVolumes: map[string]bundle.Volume{}}
+	sc := &scope{targets: map[string]string{}, anonVolumes: map[string]bundle.Volume{}}
 	var replaceProjects []string
 	for _, p := range pkg.m.Projects {
 		if slices.Contains(chk.d.SkipProjects, p.Name) {
@@ -130,8 +130,9 @@ func (r *run) decide(ctx context.Context, chk *checked, pkg *bundleFiles) (*scop
 				return nil, &ui.Failure{Kind: errExistingFail, Reason: "新服务器上已经有同名容器 " + mc.Name + "（--existing fail 不允许替换），没有改动任何东西",
 					Hint: "删除这个容器，或者去掉 --existing fail"}
 			default:
-				// 它跟着这个容器（单独迁入的），或者这个容器所在的 Compose 项目：停下、改名备份，名字空出来。
-				sc.targets[mc.Name] = true
+				// 它跟着这个容器（单独迁入的），或者这个容器所在的 Compose 项目：记下批准时的不可变 ID，
+				// 停下、改名备份，名字空出来；后续准备阶段严格按该 ID 操作，避免窗口期内同名新建容器被误删。
+				sc.targets[mc.Name] = x.ID
 			}
 		}
 		sc.items = append(sc.items, &citem{m: mc, raw: raw, c: &c})
@@ -331,8 +332,8 @@ func (r *run) checkStoppable(ctx context.Context, sc *scope) error {
 	}
 	var ids []string
 	for _, it := range sc.items {
-		if sc.targets[it.m.Name] {
-			ids = append(ids, it.m.Name)
+		if id := sc.targets[it.m.Name]; id != "" {
+			ids = append(ids, id)
 		}
 	}
 	for _, p := range sc.replaceProjects {

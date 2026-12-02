@@ -893,6 +893,7 @@ func TestRollbackOldComposeNamespace(t *testing.T) {
 // 也要把网络（和固定 IP）接回去。记下了还没改名的，网络本来就在，不用重复接。
 func TestUndoRenameResumes(t *testing.T) {
 	for _, connected := range []bool{false, true} {
+		isConn := connected
 		var connects []string
 		fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
 			p := req.URL.Path
@@ -901,13 +902,14 @@ func TestUndoRenameResumes(t *testing.T) {
 				http.Error(w, `{"message":"No such container"}`, 404)
 			case p == "/containers/web/json", p == "/containers/old-web/json":
 				nets := `{}`
-				if connected {
+				if isConn {
 					nets = `{"front":{}}`
 				}
 				io.WriteString(w, `{"Id":"old-web","Name":"/web","NetworkSettings":{"Networks":`+nets+`}}`)
 			case strings.HasSuffix(p, "/connect"):
 				b, _ := io.ReadAll(req.Body)
 				connects = append(connects, p+" "+string(b))
+				isConn = true
 				w.WriteHeader(200)
 			default:
 				return false
@@ -1919,4 +1921,112 @@ func TestRollback409NotCreatedAndUnrecordedGuards(t *testing.T) {
 			})
 		}
 	})
+}
+
+// 批准替换同名独立容器时绑定不可变 ID：若在 recheck 与 prepare 之间该名称被外部部署工具重建为新 ID，
+// prepare 必须中止且绝不停止、改名或删除新部署的容器。
+func TestPrepareRejectsSwappedTargetContainer(t *testing.T) {
+	var touchedDeployed []string
+	fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+		p := req.URL.Path
+		switch {
+		case p == "/containers/json":
+			io.WriteString(w, `[{"Id":"approved-id","Names":["/web"],"State":"running"}]`)
+		case p == "/volumes":
+			io.WriteString(w, `{"Volumes":[]}`)
+		case p == "/containers/approved-id/json":
+			// 模拟 recheck 刚过，approved-id 已被外部部署移除替换成 deployed-id
+			http.Error(w, `{"message":"No such container: approved-id"}`, http.StatusNotFound)
+		case strings.Contains(p, "deployed-id") || strings.Contains(p, "/containers/web/"):
+			touchedDeployed = append(touchedDeployed, req.Method+" "+p)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, req)
+		}
+		return true
+	})
+	var out bytes.Buffer
+	mg := testMigrate(t, Deps{Docker: fake.Client(), Screen: ui.New(&out, false, nil)}, Options{})
+	mg.chk.plan = &bundle.Plan{Containers: []bundle.PlanContainer{{Name: "web"}}}
+	mg.j = testJournal(t)
+	mg.sc.items = []*citem{{m: bundle.Container{Name: "web"}, c: &docker.Container{Name: "/web"}}}
+	mg.sc.targets = map[string]string{"web": "approved-id"}
+	mg.sc.seen = []string{"web approved-id running"}
+
+	err := mg.prepare(context.Background())
+	if !errors.Is(err, errChanged) {
+		t.Fatalf("目标容器在窗口期被替换时应返回 errChanged，实际：%v", err)
+	}
+	if len(touchedDeployed) != 0 {
+		t.Fatalf("绝不能对新部署的同名容器或按名发出修改请求：%v", touchedDeployed)
+	}
+}
+
+// 回滚重连旧容器业务网络时遇到临时 Docker 503：绝不能静默跳过导致删日志，必须报告问题保留日志，
+// 下一次重试 Docker 恢复后能连回原网络并验证成员关系。
+func TestRollbackReconnectDoesNotSwallowInspectError(t *testing.T) {
+	var failInspect = true
+	var connected bool
+	fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+		switch {
+		case req.URL.Path == "/containers/web.dockhop-backup-x/json":
+			http.Error(w, `{"message":"No such container"}`, http.StatusNotFound)
+		case req.URL.Path == "/containers/web/json":
+			io.WriteString(w, `{"Id":"old-web","Name":"/web"}`)
+		case req.URL.Path == "/containers/old-web/json":
+			if failInspect {
+				http.Error(w, `{"message":"daemon busy"}`, http.StatusServiceUnavailable)
+				return true
+			}
+			nets := `{}`
+			if connected {
+				nets = `{"backend":{}}`
+			}
+			io.WriteString(w, `{"Id":"old-web","Name":"/web","NetworkSettings":{"Networks":`+nets+`}}`)
+		case req.URL.Path == "/networks/backend/connect":
+			connected = true
+			w.WriteHeader(http.StatusOK)
+		default:
+			return false
+		}
+		return true
+	})
+	var out bytes.Buffer
+	u := testUndo(t, fake.Client(), ui.New(&out, false, nil))
+	entry := Entry{
+		Op:       opRename,
+		Name:     "web",
+		ID:       "old-web",
+		Backup:   "web.dockhop-backup-x",
+		Networks: json.RawMessage(`{"backend":{"IPAMConfig":{"IPv4Address":"172.30.9.10"}}}`),
+	}
+	if problems := u.rollback(context.Background(), []Entry{entry}); len(problems) == 0 {
+		t.Fatal("接网前读取容器状态 503 必须报告回滚问题并保留事务日志")
+	}
+	if connected {
+		t.Fatal("读取失败时不应误标已连接")
+	}
+	// Docker 恢复后重试：应连回 backend 并确认成员关系，零问题。
+	failInspect = false
+	if problems := u.rollback(context.Background(), []Entry{entry}); len(problems) != 0 || !connected {
+		t.Fatalf("重试后应成功接回网络：problems=%v connected=%v", problems, connected)
+	}
+}
+
+// safeJournalPaths 必须拦截精确系统目录（如 /etc、/root、/usr），同时允许 /root 下的具体 Compose 文件。
+func TestSafeJournalPathsRejectsExactSystemDirs(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "rollback", "current")
+	for _, bad := range []Entry{
+		{Op: opBind, Path: "/etc", Existed: true, Backup: "/etc.bak"},
+		{Op: opContents, Path: "/root", Backup: "/root/.bak"},
+		{Op: opMkdir, Path: "/usr"},
+		{Op: opFile, Path: "/etc"},
+	} {
+		if safeJournalPaths(bad, dir) {
+			t.Errorf("应拒绝精确系统目录记录：%+v", bad)
+		}
+	}
+	if !safeJournalPaths(Entry{Op: opFile, Path: "/root/compose.yml"}, dir) {
+		t.Error("应允许 /root 下的普通项目文件记录")
+	}
 }

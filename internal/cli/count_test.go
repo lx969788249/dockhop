@@ -275,13 +275,18 @@ func TestOfferLogUpload(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// 2. 明确输入 y：提示不含隐私、深度脱敏后上传并打印编号
+	// 2. 明确输入 y：提示不含隐私、深度脱敏后上传并打印感谢文案（不再显示编号行）
 	tk, out := makeTask("1.3.1", nil, strings.NewReader("y\n"))
 	offerLogUpload(tk, ui.ErrReported, "in", "in:start", "203.0.113.7", "k3Jx9QmP2vLa")
 	text := out.String()
-	for _, want := range []string{"不会上传", "隐私", "[y/N]", "R-1234abcd"} {
+	for _, want := range []string{"不会上传", "隐私", "[y/N]", "感谢帮助改进 DockHop！"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("终端输出缺少 %q：\n%s", want, text)
+		}
+	}
+	for _, forbid := range []string{"已上传脱敏日志", "R-1234abcd"} {
+		if strings.Contains(text, forbid) {
+			t.Errorf("终端输出不应包含 %q：\n%s", forbid, text)
 		}
 	}
 	mu.Lock()

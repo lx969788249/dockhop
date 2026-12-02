@@ -27,17 +27,20 @@ const (
 	// MaxAPIVersion 是测试过的最高接口版本（Docker 29）。比它新的 Docker 用这个版本通信。
 	MaxAPIVersion = "1.53"
 	defaultSocket = "/var/run/docker.sock"
+	// defaultControlTimeout 是单次容器控制/查询请求的默认上限，避免 Docker 沉默不回响应头时无限卡住恢复流程。
+	defaultControlTimeout = 30 * time.Second
 )
 
 // Client 连接本机或 DOCKER_HOST 指定的 Docker。
 type Client struct {
-	http   *http.Client
-	base   string // http://docker 或 http://host:port
-	api    string // 协商后的接口版本
-	server Version
-	local  bool // Docker 是否在本机（unix socket）
-	host   string
-	logf   func(format string, args ...any)
+	http           *http.Client
+	base           string // http://docker 或 http://host:port
+	api            string // 协商后的接口版本
+	server         Version
+	local          bool // Docker 是否在本机（unix socket）
+	host           string
+	controlTimeout time.Duration
+	logf           func(format string, args ...any)
 }
 
 // Version 是 Docker 的版本信息。
@@ -97,9 +100,30 @@ func WithHost(host string) Option {
 	return func(c *Client) { c.host = host }
 }
 
+// WithControlTimeout 调整单次容器控制/查询调用的响应上限（默认 30 秒）。
+func WithControlTimeout(d time.Duration) Option {
+	return func(c *Client) { c.controlTimeout = d }
+}
+
+// ControlTimeout 返回单次控制调用的响应上限。
+func (c *Client) ControlTimeout() time.Duration {
+	if c.controlTimeout > 0 {
+		return c.controlTimeout
+	}
+	return defaultControlTimeout
+}
+
+func (c *Client) withControlTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	d := c.ControlTimeout()
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= d {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
+}
+
 // New 连接 Docker 并协商接口版本。
 func New(ctx context.Context, opts ...Option) (*Client, error) {
-	c := &Client{logf: func(string, ...any) {}, host: os.Getenv("DOCKER_HOST")}
+	c := &Client{logf: func(string, ...any) {}, host: os.Getenv("DOCKER_HOST"), controlTimeout: defaultControlTimeout}
 	for _, o := range opts {
 		o(c)
 	}

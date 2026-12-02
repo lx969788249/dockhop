@@ -61,7 +61,24 @@ type Container struct {
 		Devices []struct {
 			PathOnHost string `json:"PathOnHost"`
 		} `json:"Devices"`
-		Memory         int64                    `json:"Memory"`
+		Memory        int64  `json:"Memory"`
+		MemorySwap    int64  `json:"MemorySwap"`
+		NanoCpus      int64  `json:"NanoCpus"`
+		CpuShares     int64  `json:"CpuShares"`
+		PidsLimit     *int64 `json:"PidsLimit"`
+		RestartPolicy struct {
+			Name              string `json:"Name"`
+			MaximumRetryCount int    `json:"MaximumRetryCount"`
+		} `json:"RestartPolicy"`
+		Mounts []struct {
+			Type          string `json:"Type"`
+			Source        string `json:"Source"`
+			Target        string `json:"Target"`
+			ReadOnly      bool   `json:"ReadOnly"`
+			VolumeOptions *struct {
+				Subpath string `json:"Subpath"`
+			} `json:"VolumeOptions"`
+		} `json:"Mounts"`
 		PortBindings   map[string][]PortBinding `json:"PortBindings"`
 		Tmpfs          map[string]string        `json:"Tmpfs"`
 		ReadonlyRootfs bool                     `json:"ReadonlyRootfs"`
@@ -118,7 +135,9 @@ type Mount struct {
 	Source      string `json:"Source"`
 	Destination string `json:"Destination"`
 	Driver      string `json:"Driver"`
+	Mode        string `json:"Mode"`
 	RW          bool   `json:"RW"`
+	Subpath     string `json:"Subpath,omitempty"`
 }
 
 // ShortName 返回不带开头斜杠的容器名。
@@ -207,6 +226,8 @@ func (c *Client) StopContainer(ctx context.Context, id string, timeout *time.Dur
 
 // StartContainer 启动容器。
 func (c *Client) StartContainer(ctx context.Context, id string) error {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	err := c.Post(ctx, "/containers/"+url.PathEscape(id)+"/start", nil, nil, nil)
 	if e, ok := err.(*Error); ok && e.Status == http.StatusNotModified {
 		return nil
@@ -216,10 +237,14 @@ func (c *Client) StartContainer(ctx context.Context, id string) error {
 
 // PauseContainer、UnpauseContainer 暂停和恢复容器。
 func (c *Client) PauseContainer(ctx context.Context, id string) error {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	return c.Post(ctx, "/containers/"+url.PathEscape(id)+"/pause", nil, nil, nil)
 }
 
 func (c *Client) UnpauseContainer(ctx context.Context, id string) error {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	return c.Post(ctx, "/containers/"+url.PathEscape(id)+"/unpause", nil, nil, nil)
 }
 

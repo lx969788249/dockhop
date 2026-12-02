@@ -65,14 +65,10 @@ func offerLogUpload(t *task, runErr error, mode, point, linkHost, linkToken stri
 	if err != nil {
 		return
 	}
-	status, id := statsRequest(t.env, http.MethodPost, t.env.Report, "application/json", body, 15*time.Second)
+	status, _ := statsRequest(t.env, http.MethodPost, t.env.Report, "application/json", body, 15*time.Second)
 	switch status {
 	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
-		if id != "" {
-			t.screen.Println(t.screen.Green("✓") + " 已上传脱敏日志（编号：" + id + "），感谢帮助改进 DockHop！")
-		} else {
-			t.screen.Println(t.screen.Green("✓") + " 已上传脱敏日志，感谢帮助改进 DockHop！")
-		}
+		t.screen.Println("感谢帮助改进 DockHop！")
 	default:
 		t.screen.Println(t.screen.Orange("!") + " 上传失败（不影响本地日志）；若手动提交公开 Issue，请注意本地日志保留了容器输出，发帖前请先检查")
 	}

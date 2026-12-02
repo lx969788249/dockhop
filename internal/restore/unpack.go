@@ -13,6 +13,7 @@ import (
 	"github.com/lx969788249/dockhop/internal/compose"
 	"github.com/lx969788249/dockhop/internal/crypto"
 	"github.com/lx969788249/dockhop/internal/docker"
+	"github.com/lx969788249/dockhop/internal/host"
 	"github.com/lx969788249/dockhop/internal/preflight"
 	"github.com/lx969788249/dockhop/internal/spec"
 	"github.com/lx969788249/dockhop/internal/ui"
@@ -298,7 +299,7 @@ func (r *run) checkProject(ctx context.Context, tool *compose.Tool, pkg *bundleF
 	err = tool.Exec(ctx, stageProj, r.Log.LocalPrintf, "config", "-q")
 	if err == nil {
 		if services, serr := tool.Services(ctx, stageProj); serr == nil && services != nil {
-			return checkProjectMounts(p.Name, services, sc.items)
+			return checkProjectMountsAt(p.Name, p.WorkingDir, stage, services, sc.items)
 		} else if serr != nil {
 			r.Log.LocalPrintf("检查 Compose 项目 %s 挂载声明时读不出配置：%v", p.Name, serr)
 		}
@@ -319,9 +320,14 @@ func (r *run) checkProject(ctx context.Context, tool *compose.Tool, pkg *bundleF
 	return &composeCheckError{detail: strings.ReplaceAll(detail, stage, p.WorkingDir)}
 }
 
-// checkProjectMounts 在动手改动新服务器之前核对 Compose 配置展开的命名卷是否与旧服务器运行容器的实际挂载一致，
-// 拦截“运行中是匿名卷或卷 A，但 Compose 文件已改成外部命名卷或卷 B”的配置漂移。
+// checkProjectMounts 核对 Compose 配置展开的挂载声明是否与旧服务器运行容器的实际挂载一致。
 func checkProjectMounts(project string, services map[string]compose.Service, items []*citem) error {
+	return checkProjectMountsAt(project, "", "", services, items)
+}
+
+// checkProjectMountsAt 双向核对 Compose 展开后的挂载声明（卷名、子路径、绑定目录、类型、读写模式与增删挂载）
+// 与旧服务器运行容器的实际挂载是否一致；在临时目录 stageDir 下解析的相对绑定路径会映射回 workDir 再比对。
+func checkProjectMountsAt(project, workDir, stageDir string, services map[string]compose.Service, items []*citem) error {
 	for _, it := range items {
 		if it.m.Project != project || it.c == nil {
 			continue
@@ -330,34 +336,117 @@ func checkProjectMounts(project string, services map[string]compose.Service, ite
 		if !ok {
 			continue
 		}
-		actual := make(map[string]docker.Mount, len(it.c.Mounts))
-		for _, m := range it.c.Mounts {
-			actual[filepath.Clean(m.Destination)] = m
-		}
-		for _, vm := range svc.Volumes {
-			if vm.Type != "volume" || vm.Volume == "" || vm.Target == "" {
-				continue
-			}
-			dest := filepath.Clean(vm.Target)
-			cur, has := actual[dest]
-			if !has || cur.Type != "volume" {
-				continue
-			}
-			if !spec.IsAnonymousVolume(cur.Name) && cur.Name == vm.Volume {
-				continue
-			}
-			was := "数据卷 " + cur.Name
-			if spec.IsAnonymousVolume(cur.Name) {
-				was = "匿名卷"
-			}
-			return &ui.Failure{
-				Reason: fmt.Sprintf("Compose 项目 %s 的服务 %s 配置文件将 %s 挂载为数据卷 %s，但旧服务器运行的容器实际使用的是%s（配置和运行中的容器不一致，还没有改动新服务器）",
-					project, it.m.Service, dest, vm.Volume, was),
-				Hint: "请先在旧服务器让运行中的容器与 Compose 文件一致（docker compose up -d）后再重新迁出",
-			}
+		if err := checkServiceMounts(project, it, svc, workDir, stageDir); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func checkServiceMounts(project string, it *citem, svc compose.Service, workDir, stageDir string) error {
+	actual := make(map[string]docker.Mount, len(it.c.Mounts))
+	for _, m := range it.c.Mounts {
+		if m.Type == "volume" || m.Type == "bind" {
+			actual[filepath.Clean(m.Destination)] = m
+		}
+	}
+	declared := make(map[string]bool, len(svc.Volumes))
+	for _, vm := range svc.Volumes {
+		if vm.Target == "" || (vm.Type != "volume" && vm.Type != "bind") {
+			continue
+		}
+		dest := filepath.Clean(vm.Target)
+		declared[dest] = true
+		cur, has := actual[dest]
+		if !has {
+			return driftFailure(project, it.m.Service, dest, "配置新增了挂载，但旧服务器运行的容器没有这个挂载")
+		}
+		if why := declaredMountMismatch(vm, cur, it.c, dest, workDir, stageDir); why != "" {
+			return driftFailure(project, it.m.Service, dest, why)
+		}
+	}
+	if len(it.c.HostConfig.VolumesFrom) > 0 {
+		return nil
+	}
+	for dest, cur := range actual {
+		if declared[dest] {
+			continue
+		}
+		// 匿名卷可能来自镜像 Dockerfile VOLUME（不在 compose.yml 中声明），留待创建后直接核对实际容器挂载。
+		if cur.Type == "volume" && spec.IsAnonymousVolume(cur.Name) {
+			continue
+		}
+		return driftFailure(project, it.m.Service, dest, "旧服务器运行的容器挂载了 "+actualMountLabel(cur, spec.ContainerMountSubpath(it.c, dest))+"，但当前配置文件已移除该挂载")
+	}
+	return nil
+}
+
+func declaredMountMismatch(vm compose.VolumeMount, cur docker.Mount, c *docker.Container, dest, workDir, stageDir string) string {
+	if cur.Type != vm.Type {
+		return fmt.Sprintf("配置挂载为 %s，但旧服务器实际是 %s", vm.Type, cur.Type)
+	}
+	if vm.Type == "volume" {
+		wantAnon := vm.Volume == ""
+		curAnon := spec.IsAnonymousVolume(cur.Name)
+		wantSub := vm.Subpath()
+		curSub := spec.ContainerMountSubpath(c, dest)
+		if wantAnon != curAnon || (!wantAnon && cur.Name != vm.Volume) || wantSub != curSub {
+			return fmt.Sprintf("配置文件挂载为%s，但旧服务器运行的容器实际使用的是%s",
+				declaredVolLabel(vm.Volume, wantSub), actualMountLabel(cur, curSub))
+		}
+	} else if vm.Source != "" {
+		wantSrc := mapStagePath(vm.Source, workDir, stageDir)
+		if !sameHostPath(wantSrc, cur.Source) {
+			return fmt.Sprintf("配置文件绑定目录 %s，但旧服务器实际绑定 %s", wantSrc, cur.Source)
+		}
+	}
+	if (vm.ReadOnly && cur.RW) || (!vm.ReadOnly && !cur.RW && spec.IsReadOnlyMode(cur.Mode)) {
+		return "配置文件的读写模式与旧服务器运行中的容器不一致"
+	}
+	return ""
+}
+
+func mapStagePath(p, workDir, stageDir string) string {
+	if stageDir != "" && workDir != "" && spec.Within(p, stageDir) {
+		if rel, err := filepath.Rel(stageDir, p); err == nil {
+			return filepath.Join(workDir, rel)
+		}
+	}
+	return p
+}
+
+func sameHostPath(a, b string) bool {
+	return filepath.Clean(a) == filepath.Clean(b) || host.RealPath(a) == host.RealPath(b)
+}
+
+func declaredVolLabel(vol, sub string) string {
+	if vol == "" {
+		return "匿名卷"
+	}
+	if sub != "" {
+		return "数据卷 " + vol + "（子目录 " + sub + "）"
+	}
+	return "数据卷 " + vol
+}
+
+func actualMountLabel(m docker.Mount, sub string) string {
+	if m.Type == "bind" {
+		return "目录 " + m.Source
+	}
+	if spec.IsAnonymousVolume(m.Name) {
+		return "匿名卷"
+	}
+	if sub != "" {
+		return "数据卷 " + m.Name + "（子目录 " + sub + "）"
+	}
+	return "数据卷 " + m.Name
+}
+
+func driftFailure(project, service, dest, detail string) error {
+	return &ui.Failure{
+		Reason: fmt.Sprintf("Compose 项目 %s 的服务 %s 在 %s 处配置和运行中的容器不一致：%s", project, service, dest, detail),
+		Hint:   "请先在旧服务器让运行中的容器与 Compose 文件一致（docker compose up -d），或清理目标项目目录残留的 .env 文件后重新迁移",
+	}
 }
 
 // stagePaths 把 paths（绝对路径或相对于 workingDir）映射到临时目录 stage 下；有路径不在 workingDir

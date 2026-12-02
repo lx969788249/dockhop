@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 
 	"github.com/lx969788249/dockhop/internal/bundle"
+	"github.com/lx969788249/dockhop/internal/compose"
 	"github.com/lx969788249/dockhop/internal/docker"
 	"github.com/lx969788249/dockhop/internal/helper"
 	"github.com/lx969788249/dockhop/internal/host"
@@ -23,21 +24,26 @@ import (
 	"github.com/lx969788249/dockhop/internal/ui"
 )
 
-// stopWaves 把要停的容器分批：依赖别人的容器（借用网络等）在前面的批次，被依赖的
-// 在后面；同一批里的容器同时停止，停机时间取决于最慢的一个，而不是全部加起来。
-// 恢复时按相反的顺序。
-func stopWaves(inv *inventory, items []*item) [][]*item {
+// stopWaves 把要停的容器分批：依赖别人的容器（借用网络等，以及 Compose depends_on）在前面的批次，
+// 被依赖的在后面；同一批里的容器互不依赖可同时停止与并发恢复。恢复时按相反的批次顺序。
+func stopWaves(inv *inventory, items []*item, projects ...*projectInfo) [][]*item {
 	in := map[*item]bool{}
 	for _, it := range items {
 		in[it] = true
 	}
 	dependents := map[*item][]*item{}
+	addDep := func(it, dep *item) {
+		if dep != nil && in[dep] && dep != it && !slices.Contains(dependents[dep], it) {
+			dependents[dep] = append(dependents[dep], it)
+		}
+	}
 	for _, it := range items {
 		for _, ref := range spec.Dependencies(it.c) {
-			if dep := inv.lookup(ref); dep != nil && in[dep] && dep != it {
-				dependents[dep] = append(dependents[dep], it)
-			}
+			addDep(it, inv.lookup(ref))
 		}
+	}
+	for _, p := range projects {
+		addProjectDeps(p, func(it, dep *item) { addDep(it, dep) }, func(s compose.Service) []string { return s.Needs() })
 	}
 	level := map[*item]int{}
 	var depth func(it *item, guard int) int
@@ -63,6 +69,39 @@ func stopWaves(inv *inventory, items []*item) [][]*item {
 		waves[l] = append(waves[l], it)
 	}
 	return waves
+}
+
+// healthyDeps 返回容器在停机恢复时需要等待健康就绪的上游容器 ID 列表（来自 Compose depends_on condition: service_healthy）。
+func healthyDeps(projects []*projectInfo) map[string][]string {
+	out := map[string][]string{}
+	for _, p := range projects {
+		addProjectDeps(p, func(it, dep *item) {
+			if dep != it && dep.c.State.Running && !slices.Contains(out[it.c.ID], dep.c.ID) {
+				out[it.c.ID] = append(out[it.c.ID], dep.c.ID)
+			}
+		}, func(s compose.Service) []string { return s.NeedsHealthy() })
+	}
+	return out
+}
+
+func addProjectDeps(p *projectInfo, onEdge func(it, dep *item), needsOf func(compose.Service) []string) {
+	if p == nil || len(p.services) == 0 {
+		return
+	}
+	bySvc := map[string][]*item{}
+	for _, it := range p.u.items {
+		if svc := it.c.Config.Labels[labelService]; svc != "" {
+			bySvc[svc] = append(bySvc[svc], it)
+		}
+	}
+	for _, it := range p.u.items {
+		svc := it.c.Config.Labels[labelService]
+		for _, need := range needsOf(p.services[svc]) {
+			for _, dep := range bySvc[need] {
+				onEdge(it, dep)
+			}
+		}
+	}
 }
 
 // stopContainers 按批停止容器（同一批同时停，各自用自己的停止等待时间），
@@ -115,31 +154,33 @@ func stopOne(ctx context.Context, dc *docker.Client, c StoppedContainer, screen 
 }
 
 // layerState 检查容器的镜像和可写层：moved 说明原来的镜像名为什么不能用（已经指向
-// 别的版本或已删除）；keep、deleted 是要迁移的新增或修改的路径、删除的路径。
-func layerState(ctx context.Context, dc *docker.Client, it *item) (moved string, keep, deleted []string, err error) {
+// 别的版本或已删除）；keep、dirs、deleted 是要迁移的新增/修改路径、仅保留元数据的修改父目录和删除路径。
+func layerState(ctx context.Context, dc *docker.Client, it *item) (moved string, keep, dirs, deleted []string, err error) {
 	img, err := dc.InspectImage(ctx, it.c.Config.Image)
 	switch {
 	case err != nil && docker.IsNotFound(err):
 		moved = "镜像名 " + it.c.Config.Image + " 已经不存在"
 	case err != nil:
-		return "", nil, nil, err
+		return "", nil, nil, nil, err
 	case img.ID != it.c.Image:
 		moved = "镜像名 " + it.c.Config.Image + " 已经指向别的版本"
 	}
 	if it.c.HostConfig.ReadonlyRootfs {
-		return moved, nil, nil, nil // 只读的容器里不会有改动
+		return moved, nil, nil, nil, nil // 只读的容器里不会有改动
 	}
 	changes, err := dc.ContainerChanges(ctx, it.c.ID)
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, nil, err
 	}
-	keep, deleted = spec.LayerChanges(changes, spec.MountDestinations(it.c))
-	return moved, keep, deleted, nil
+	mounts := spec.MountDestinations(it.c)
+	keep, deleted = spec.LayerChanges(changes, mounts)
+	dirs = spec.LayerParentDirs(changes, mounts)
+	return moved, keep, dirs, deleted, nil
 }
 
-// changesStream 把容器里改动过的路径打成一个 tar（路径相对于根目录），通过 Docker
-// 接口读取，容器停着也能读。
-func changesStream(ctx context.Context, dc *docker.Client, id string, paths []string) io.ReadCloser {
+// changesStream 把容器里改动过的路径（及可选的仅元数据父目录）打成一个 tar（路径相对于根目录），
+// 通过 Docker 接口读取，容器停着也能读。
+func changesStream(ctx context.Context, dc *docker.Client, id string, paths []string, dirMeta ...string) io.ReadCloser {
 	pr, pw := io.Pipe()
 	go func() {
 		tw := tar.NewWriter(pw)
@@ -149,11 +190,46 @@ func changesStream(ctx context.Context, dc *docker.Client, id string, paths []st
 					return err
 				}
 			}
+			for _, d := range dirMeta {
+				if err := copyDirHeader(ctx, dc, id, d, tw); err != nil {
+					return err
+				}
+			}
 			return tw.Close()
 		}()
 		pw.CloseWithError(err)
 	}()
 	return pr
+}
+
+// copyDirHeader 只读取容器目录 p 自身的第一个 tar 目录头（保留 mode/uid/gid/mtime），不递归打包其子项，
+// 避免父目录因有子文件变化而被 LayerChanges 跳过时丢失 chmod/chown 权限改动。
+func copyDirHeader(ctx context.Context, dc *docker.Client, id, p string, tw *tar.Writer) error {
+	dctx, cancel := context.WithCancel(ctx)
+	rc, err := dc.GetArchive(dctx, id, p)
+	if docker.IsNotFound(err) {
+		cancel()
+		return nil
+	}
+	if err != nil {
+		cancel()
+		return fmt.Errorf("读取容器目录 %s 的权限信息失败：%v", p, err)
+	}
+	h, rerr := tar.NewReader(rc).Next()
+	cancel()
+	_ = rc.Close()
+	if rerr == io.EOF {
+		return nil
+	}
+	if rerr != nil {
+		return fmt.Errorf("解析容器目录 %s 的权限信息失败：%v", p, rerr)
+	}
+	if h.Typeflag != tar.TypeDir {
+		return nil
+	}
+	h.Name = strings.TrimPrefix(path.Clean(p), "/") + "/"
+	h.Size = 0
+	return tw.WriteHeader(h)
 }
 
 // copyChanged 把容器 id 里的 p（文件或目录）抄进 tw。接口返回的路径相对于 p 的上级目录，改成相对于根目录；

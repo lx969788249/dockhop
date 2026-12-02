@@ -141,11 +141,18 @@ func (r *run) stopSources(ctx context.Context, col *collected) error {
 	var stopList []StoppedContainer
 	var waves [][]StoppedContainer
 	all := append(append([]*item(nil), col.shared...), col.sel.items...)
-	for _, wave := range stopWaves(&inventory{byName: indexByName(all), byID: indexByID(all)}, all) {
+	waitHealth := healthyDeps(col.projects)
+	for wi, wave := range stopWaves(&inventory{byName: indexByName(all), byID: indexByID(all)}, all, col.projects...) {
 		var w []StoppedContainer
 		for _, it := range wave {
 			if it.c.State.Running {
-				w = append(w, StoppedContainer{Name: it.name(), ID: it.c.ID, State: stateName("running", it.c.State.Paused)})
+				w = append(w, StoppedContainer{
+					Name:       it.name(),
+					ID:         it.c.ID,
+					State:      stateName("running", it.c.State.Paused),
+					Wave:       wi + 1, // 1 起始：恢复时按最大批次往批次 1 逆序并发拉起
+					WaitHealth: waitHealth[it.c.ID],
+				})
 			}
 		}
 		if len(w) > 0 {
@@ -192,7 +199,7 @@ func (r *run) packContainers(ctx context.Context, w *bundle.Writer, m *bundle.Ma
 	var packed int64
 	for i, it := range col.sel.items {
 		s.Count("检查容器里的改动", i+1, len(col.sel.items), it.name())
-		moved, keep, deleted, err := layerState(ctx, dc, it)
+		moved, keep, dirs, deleted, err := layerState(ctx, dc, it)
 		if err != nil {
 			return 0, &ui.Failure{Reason: "检查容器 " + it.name() + " 的改动失败", Err: err}
 		}
@@ -208,16 +215,16 @@ func (r *run) packContainers(ctx context.Context, w *bundle.Writer, m *bundle.Ma
 			mc.OldImage = "dockhop-image:" + tag
 			s.Detail("容器 %s 的%s，迁移它实际用的旧版本镜像", it.name(), moved)
 		}
-		if len(keep)+len(deleted) > 0 {
+		if len(keep)+len(dirs)+len(deleted) > 0 {
 			s.Detail("容器 %s 里有没挂载出来的改动：%d 处新增或修改、%d 处删除，一起迁移", it.name(), len(keep), len(deleted))
-			rc := changesStream(ctx, dc, it.c.ID, keep)
+			rc := changesStream(ctx, dc, it.c.ID, keep, dirs...)
 			parts, n, err := r.addStream(w, "changes/"+it.name(), "容器 "+it.name()+" 里的改动", rc, col.layerBytes[it])
 			rc.Close()
 			if err != nil {
 				return 0, &ui.Failure{Reason: "打包容器 " + it.name() + " 里的改动失败", Err: err}
 			}
 			packed += n
-			mc.Changes = &bundle.Changes{Paths: keep, Deleted: deleted, Bytes: n, Parts: parts}
+			mc.Changes = &bundle.Changes{Paths: keep, Dirs: dirs, Deleted: deleted, Bytes: n, Parts: parts}
 		}
 		m.Containers = append(m.Containers, mc)
 	}
@@ -348,8 +355,8 @@ func (r *run) exportImages(ctx context.Context, link crypto.Link, refSet map[str
 			p.Done(err)
 			return nil, 0, err
 		}
-		f.Pull = r.pullRef(ctx, f.ID, refs)
-		n, size, sum, err := r.exportImage(ctx, link, refs, f.ID, filepath.Join(dir, f.File), p)
+		f.Pull, f.Platform = r.pullRefAndPlatform(ctx, f.ID, refs)
+		n, size, sum, cfgID, err := r.exportImage(ctx, link, refs, f.ID, filepath.Join(dir, f.File), p)
 		if err != nil {
 			p.Done(err)
 			return nil, 0, err
@@ -358,6 +365,7 @@ func (r *run) exportImages(ctx context.Context, link crypto.Link, refSet map[str
 			p.Done(err)
 			return nil, 0, err
 		}
+		f.ConfigID = cfgID
 		f.Bytes, f.Size, f.SHA256, total = size, n, sum, total+n
 		files = append(files, f)
 	}
@@ -392,69 +400,72 @@ func shortDigest(id string) string {
 	return s
 }
 
-// exportImage 导出一个镜像到 path，返回导出的字节数（压缩前）、文件大小和文件的 SHA-256。
+// exportImage 导出一个镜像到 path，返回导出的字节数（压缩前）、文件大小、文件 SHA-256 及配置摘要。
 // 边导出边核对 tar 里的 manifest.json / index.json 是否与 wantID 一致，防止导出期间标签漂移产出错误版本。
-func (r *run) exportImage(ctx context.Context, link crypto.Link, refs []string, wantID, path string, progress io.Writer) (int64, int64, string, error) {
+func (r *run) exportImage(ctx context.Context, link crypto.Link, refs []string, wantID, path string, progress io.Writer) (int64, int64, string, string, error) {
 	rc, err := r.Docker.SaveImages(ctx, refs)
 	if err != nil {
-		return 0, 0, "", err
+		return 0, 0, "", "", err
 	}
 	defer rc.Close()
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 	if err != nil {
-		return 0, 0, "", err
+		return 0, 0, "", "", err
+	}
+	type verifyRes struct {
+		cfgID string
+		err   error
 	}
 	pr, pw := io.Pipe()
-	verifyDone := make(chan error, 1)
+	verifyDone := make(chan verifyRes, 1)
 	go func() {
-		verr := verifyImageTarID(pr, wantID, refs)
+		cfgID, verr := inspectImageTarID(pr, wantID, refs)
 		_, _ = io.Copy(io.Discard, pr)
 		pr.Close()
-		verifyDone <- verr
+		verifyDone <- verifyRes{cfgID: cfgID, err: verr}
 	}()
 	var n countWriter
 	sum := sha256.New()
 	err = bundle.WriteImageFile(io.MultiWriter(f, sum), link, io.TeeReader(rc, io.MultiWriter(progress, &n, pw)))
 	pw.CloseWithError(err)
-	verr := <-verifyDone
+	vres := <-verifyDone
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if err == nil {
-		err = verr
+		err = vres.err
 	}
 	if err != nil {
 		_ = os.Remove(path)
-		return 0, 0, "", err
+		return 0, 0, "", "", err
 	}
 	st, err := os.Stat(path)
 	if err != nil {
-		return 0, 0, "", err
+		return 0, 0, "", "", err
 	}
-	return int64(n), st.Size(), hex.EncodeToString(sum.Sum(nil)), nil
+	return int64(n), st.Size(), hex.EncodeToString(sum.Sum(nil)), vres.cfgID, nil
 }
 
-// verifyImageTarID 检查 docker save 输出的 tar 完整性（全零结束块、无损坏）及 manifest.json（经典存储/OCI 混合布局）
-// 或 index.json（containerd 镜像存储）记下的摘要是否包含 wantID；元数据缺失或归档截断时一律拒绝生成镜像文件。
-func verifyImageTarID(r io.Reader, wantID string, refs []string) error {
+// inspectImageTarID 检查 docker save 输出的 tar 完整性（全零结束块、无损坏）及 manifest.json / index.json 与 wantID 一致，并返回配置摘要。
+func inspectImageTarID(r io.Reader, wantID string, refs []string) (string, error) {
 	if !strings.HasPrefix(wantID, "sha256:") {
-		return nil
+		return "", nil
 	}
 	trk := bundle.NewTarEOFChecker(r)
 	tr := tar.NewReader(trk)
 	var afterData int64
-	var found []string
+	var found, configs []string
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
 			if !trk.EndedWithZeroBlock(afterData) {
-				return &ui.Failure{Reason: fmt.Sprintf("导出的镜像 %s 归档提前结束（缺少 tar 结束标记），已拒绝生成迁移包", strings.Join(refs, "、")),
+				return "", &ui.Failure{Reason: fmt.Sprintf("导出的镜像 %s 归档提前结束（缺少 tar 结束标记），已拒绝生成迁移包", strings.Join(refs, "、")),
 					Hint: "Docker 导出连接可能异常断开，请重新运行迁出"}
 			}
 			break
 		}
 		if err != nil {
-			return &ui.Failure{Reason: fmt.Sprintf("导出的镜像 %s 归档损坏，已拒绝生成迁移包", strings.Join(refs, "、")), Err: err,
+			return "", &ui.Failure{Reason: fmt.Sprintf("导出的镜像 %s 归档损坏，已拒绝生成迁移包", strings.Join(refs, "、")), Err: err,
 				Hint: "请确认 Docker 正常运行后重新运行迁出"}
 		}
 		afterData = trk.BytesRead() + ((h.Size + 511) / 512 * 512)
@@ -462,29 +473,35 @@ func verifyImageTarID(r io.Reader, wantID string, refs []string) error {
 		case "manifest.json":
 			b, err := io.ReadAll(io.LimitReader(tr, 4<<20))
 			if err != nil {
-				return &ui.Failure{Reason: fmt.Sprintf("读取镜像 %s 清单失败，已拒绝生成迁移包", strings.Join(refs, "、")), Err: err,
+				return "", &ui.Failure{Reason: fmt.Sprintf("读取镜像 %s 清单失败，已拒绝生成迁移包", strings.Join(refs, "、")), Err: err,
 					Hint: "请重新运行迁出"}
 			}
-			found = append(found, manifestConfigIDs(b)...)
+			cids := manifestConfigIDs(b)
+			configs = append(configs, cids...)
+			found = append(found, cids...)
 		case "index.json":
 			b, err := io.ReadAll(io.LimitReader(tr, 4<<20))
 			if err != nil {
-				return &ui.Failure{Reason: fmt.Sprintf("读取镜像 %s 索引失败，已拒绝生成迁移包", strings.Join(refs, "、")), Err: err,
+				return "", &ui.Failure{Reason: fmt.Sprintf("读取镜像 %s 索引失败，已拒绝生成迁移包", strings.Join(refs, "、")), Err: err,
 					Hint: "请重新运行迁出"}
 			}
 			found = append(found, indexManifestIDs(b)...)
 		}
 	}
 	if len(found) == 0 {
-		return &ui.Failure{Reason: fmt.Sprintf("导出的镜像 %s 缺少有效的 manifest.json / index.json 元数据，归档可能不完整", strings.Join(refs, "、")),
+		return "", &ui.Failure{Reason: fmt.Sprintf("导出的镜像 %s 缺少有效的 manifest.json / index.json 元数据，归档可能不完整", strings.Join(refs, "、")),
 			Hint: "请确认镜像未损坏后重新运行迁出"}
+	}
+	cfgID := ""
+	if len(configs) > 0 {
+		cfgID = configs[0]
 	}
 	for _, id := range found {
 		if id == wantID {
-			return nil
+			return cfgID, nil
 		}
 	}
-	return &ui.Failure{Reason: fmt.Sprintf("导出的镜像 %s 内容与清单版本不一致（期望 %s，实际 %s），已拒绝生成迁移包",
+	return "", &ui.Failure{Reason: fmt.Sprintf("导出的镜像 %s 内容与清单版本不一致（期望 %s，实际 %s），已拒绝生成迁移包",
 		strings.Join(refs, "、"), shortDigest(wantID), shortDigest(found[0])),
 		Hint: "镜像标签可能在导出期间被改动，请重新运行迁出"}
 }
@@ -528,13 +545,15 @@ func indexManifestIDs(b []byte) []string {
 	return out
 }
 
-// pullRef 返回能从镜像仓库拉到这个镜像的引用（名字@sha256:摘要），优先用和容器的镜像名
-// 同一个仓库的；镜像是自己构建、导入的（没有仓库摘要）时返回空。按摘要拉到的一定是同一个
-// 镜像，不会因为镜像名后来指向了新版本而拉错。
-func (r *run) pullRef(ctx context.Context, id string, refs []string) string {
+// pullRefAndPlatform 返回镜像可从仓库按摘要拉取的引用和源端实际平台（Os/Architecture/Variant）。
+func (r *run) pullRefAndPlatform(ctx context.Context, id string, refs []string) (pull, platform string) {
 	img, err := r.Docker.InspectImage(ctx, id)
-	if err != nil || len(img.RepoDigests) == 0 {
-		return ""
+	if err != nil {
+		return "", ""
+	}
+	platform = img.Platform()
+	if len(img.RepoDigests) == 0 {
+		return "", platform
 	}
 	for _, d := range img.RepoDigests {
 		i := strings.LastIndex(d, "@")
@@ -544,11 +563,11 @@ func (r *run) pullRef(ctx context.Context, id string, refs []string) string {
 		repo := d[:i]
 		for _, ref := range refs {
 			if repoOf(ref) == repo {
-				return d
+				return d, platform
 			}
 		}
 	}
-	return img.RepoDigests[0]
+	return img.RepoDigests[0], platform
 }
 
 // repoOf 去掉镜像名里的标签或摘要，只留仓库名（registry.example.com:5000/app:1.0 → registry.example.com:5000/app）。

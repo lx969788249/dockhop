@@ -38,7 +38,7 @@ func TestImageSources(t *testing.T) {
 	link, _ := crypto.NewLink("127.0.0.1", ln.Addr().(*net.TCPAddr).Port)
 	files := []bundle.ImageFile{
 		{File: "image-1", ID: "sha256:here", Refs: []string{"local:1"}, Pull: "local@sha256:11"},
-		{File: "image-2", ID: "sha256:pulled", Refs: []string{"web:1.25", "web:latest"}, Pull: "web@sha256:22"},
+		{File: "image-2", ID: "sha256:pulled", Platform: "linux/amd64", Refs: []string{"web:1.25", "web:latest"}, Pull: "web@sha256:22"},
 		{File: "image-3", ID: "sha256:limited", Refs: []string{"db:16"}, Pull: "db@sha256:33"},
 		{File: "image-4", ID: "sha256:built", Refs: []string{"mine:dev"}},
 		{File: "image-5", ID: "sha256:stuck", Refs: []string{"slow:1"}, Pull: "slow@sha256:55"},
@@ -87,7 +87,7 @@ func TestImageSources(t *testing.T) {
 				http.Error(w, `{"message":"No such image"}`, http.StatusNotFound)
 				break
 			}
-			io.WriteString(w, `{"Id":"sha256:pulled-here"}`)
+			io.WriteString(w, `{"Id":"sha256:22","Os":"linux","Architecture":"amd64"}`)
 		case strings.Contains(p, "/images/") && strings.HasSuffix(p, "/json"):
 			http.Error(w, `{"message":"No such image"}`, http.StatusNotFound)
 		case strings.Contains(p, "/distribution/gone@"):
@@ -153,7 +153,7 @@ func TestImageSources(t *testing.T) {
 		t.Errorf("应从旧服务器下载并原样加载的镜像不对：%v", loaded)
 	}
 	sort.Strings(tags)
-	if strings.Join(tags, "；") != "sha256:here → local:1；sha256:pulled-here → web:1.25；sha256:pulled-here → web:latest" {
+	if strings.Join(tags, "；") != "sha256:22 → web:1.25；sha256:22 → web:latest；sha256:here → local:1" {
 		t.Errorf("加的名字不对：%v", tags)
 	}
 	if left, _ := filepath.Glob(filepath.Join(r.pkg.workdir, "images", "*")); len(left) > 0 {
@@ -389,5 +389,90 @@ func TestFullTag(t *testing.T) {
 				t.Errorf("fullTag(%q) = %q，应为 %q", ref, got, want)
 			}
 		}
+	}
+}
+
+// 多平台镜像索引（OCI Index）在目标机缓存或拉取到不同平台/不同配置变体时，
+// localImage 与 pullImage 绝不能接受错误变体，必须回退使用源端导出的镜像文件。
+func TestImageIndexDifferentVariantRejected(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, _ := crypto.NewLink("127.0.0.1", ln.Addr().(*net.TCPAddr).Port)
+	f := bundle.ImageFile{
+		File:     "image-1",
+		ID:       "sha256:b7c873bdarm64",
+		ConfigID: "sha256:b7c873bdarm64",
+		Platform: "linux/arm64",
+		Refs:     []string{"busybox:1.36.1"},
+		Pull:     "busybox@sha256:indexmultiarch",
+	}
+	dir := t.TempDir()
+	imgPath := filepath.Join(dir, f.File)
+	data := []byte("arm64-busybox-tar")
+	outF, _ := os.Create(imgPath)
+	if err := bundle.WriteImageFile(outF, link, bytes.NewReader(data)); err != nil {
+		t.Fatal(err)
+	}
+	outF.Close()
+	st, _ := os.Stat(imgPath)
+	f.Bytes, f.Size = st.Size(), int64(len(data))
+	os.WriteFile(filepath.Join(dir, "bundle"), []byte("b"), 0o600)
+	srv, err := transfer.NewServer(ln, link, filepath.Join(dir, "bundle"), "", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.SetImages(map[string]string{f.File: imgPath})
+	go srv.Serve()
+	t.Cleanup(func() { srv.Shutdown(context.Background()) })
+
+	// 场景 1 & 2：目标缓存或拉取同一索引摘要后，得到的是 amd64 变体（b116e155）而非源端 arm64（b7c873bd）。
+	var loaded, pulledPlatforms []string
+	var tagged []string
+	fake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/images/busybox@sha256:indexmultiarch/json"):
+			io.WriteString(w, `{"Id":"sha256:b116e155amd64","Os":"linux","Architecture":"amd64"}`)
+		case strings.Contains(r.URL.Path, "/images/") && strings.HasSuffix(r.URL.Path, "/json"):
+			http.Error(w, `{"message":"no such image"}`, http.StatusNotFound)
+		case strings.Contains(r.URL.Path, "/distribution/"):
+			io.WriteString(w, `{}`)
+		case strings.HasSuffix(r.URL.Path, "/images/create"):
+			pulledPlatforms = append(pulledPlatforms, r.URL.Query().Get("platform"))
+			io.WriteString(w, `{"status":"Pull complete"}`+"\n")
+		case strings.HasSuffix(r.URL.Path, "/images/load"):
+			b, _ := io.ReadAll(r.Body)
+			loaded = append(loaded, string(b))
+			io.WriteString(w, `{"stream":"Loaded"}`+"\n")
+		case strings.HasSuffix(r.URL.Path, "/tag"):
+			tagged = append(tagged, r.URL.Path)
+			w.WriteHeader(http.StatusCreated)
+		default:
+			return false
+		}
+		return true
+	})
+	var out bytes.Buffer
+	mg := testMigrate(t, Deps{Docker: fake.Client(), Screen: ui.New(&out, false, nil)}, Options{Link: link})
+	mg.pkg.workdir = t.TempDir()
+	mg.pkg.m = &bundle.Manifest{ImageFiles: []bundle.ImageFile{f}}
+	mg.j = testJournal(t)
+
+	if got := mg.localImage(context.Background(), f); got != "" {
+		t.Fatalf("缓存里是不同平台的变体，localImage 绝不能复用：%q", got)
+	}
+	mg.chk.images = map[string]imageSource{f.File: {pull: true}}
+	if err := mg.loadImageFiles(context.Background()); err != nil {
+		t.Fatalf("拉取变体不符时应回退源端镜像文件并成功：%v", err)
+	}
+	if len(pulledPlatforms) != 1 || pulledPlatforms[0] != "linux/arm64" {
+		t.Fatalf("拉取时应携带源平台 linux/arm64：%v", pulledPlatforms)
+	}
+	if len(tagged) != 0 {
+		t.Fatalf("错误变体绝不能被打上源镜像标签：%v", tagged)
+	}
+	if len(loaded) != 1 || loaded[0] != string(data) {
+		t.Fatalf("变体不符后应回退加载源端导出的镜像文件：%v", loaded)
 	}
 }

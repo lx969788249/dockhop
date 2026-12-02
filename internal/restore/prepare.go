@@ -33,28 +33,41 @@ func (r *migrate) prepare(ctx context.Context) error {
 		stopped++
 	}
 
-	// 和迁入的容器同名、不随 Compose 项目一起备份的已有容器（见 decide）：停止、改名备份、断开网络
-	// （释放固定 IP），失败时改回来。
+	// 和迁入的容器同名、不随 Compose 项目一起备份的已有容器（见 decide）：严格按批准时的不可变 ID
+	// 读取完整配置与网络信息（绝不按名重查、绝不吞错），再停止、记日志、改名备份并断开网络释放固定 IP。
 	backedUp := 0
 	for _, it := range r.sc.items {
-		if !r.sc.targets[it.m.Name] {
+		wantID := r.sc.targets[it.m.Name]
+		if wantID == "" {
 			continue
 		}
 		r.in("c:" + it.m.Name)
-		c, _, err := dc.InspectContainer(ctx, it.m.Name)
+		c, raw, err := dc.InspectContainer(ctx, wantID)
+		if docker.IsNotFound(err) {
+			return &ui.Failure{Kind: errChanged, Reason: "新服务器上的容器 " + it.m.Name + " 在检查之后已被移除或重建，为了安全没有替换它",
+				Hint: "重新运行迁入，会按新服务器现在的样子重新检查"}
+		}
 		if err != nil {
 			return &ui.Failure{Reason: "读取已有容器 " + it.m.Name + " 失败", Err: err}
 		}
-		if err := r.stopContainer(ctx, Entry{Op: opStop, Name: c.ShortName(), ID: c.ID, State: stateOf(c)}); err != nil {
-			return err
+		if c.ID != wantID || c.ShortName() != it.m.Name {
+			return &ui.Failure{Kind: errChanged, Reason: "新服务器上的容器 " + it.m.Name + " 在检查之后有了变化，为了安全没有替换它",
+				Hint: "重新运行迁入，会按新服务器现在的样子重新检查"}
 		}
 		var nets struct {
 			NetworkSettings struct {
 				Networks json.RawMessage `json:"Networks"`
 			} `json:"NetworkSettings"`
 		}
-		_, raw, _ := dc.InspectContainer(ctx, c.ID)
-		_ = json.Unmarshal(raw, &nets)
+		if err := json.Unmarshal(raw, &nets); err != nil {
+			return &ui.Failure{Reason: "解析已有容器 " + it.m.Name + " 的网络配置失败", Err: err}
+		}
+		if len(c.NetworkSettings.Networks) > 0 && len(nets.NetworkSettings.Networks) == 0 {
+			return &ui.Failure{Reason: "未能保存已有容器 " + it.m.Name + " 的网络配置，为了安全没有断开其网络"}
+		}
+		if err := r.stopContainer(ctx, Entry{Op: opStop, Name: c.ShortName(), ID: c.ID, State: stateOf(c)}); err != nil {
+			return err
+		}
 		backup := it.m.Name + ".dockhop-backup-" + runID
 		if err := r.j.add(Entry{Op: opRename, Name: it.m.Name, ID: c.ID, Backup: backup, Networks: nets.NetworkSettings.Networks}); err != nil {
 			return err
@@ -125,8 +138,16 @@ func (r *migrate) backupProject(ctx context.Context, project string, list []dock
 	var old []OldContainer
 	for _, c := range list {
 		full, raw, err := dc.InspectForRebuild(ctx, c.ID) // 带上用户指定的 MAC 地址：回滚时原样重建
+		if docker.IsNotFound(err) {
+			return &ui.Failure{Kind: errChanged, Reason: "新服务器上的 Compose 容器 " + c.Name() + " 在检查之后已被移除或重建，为了安全没有替换它",
+				Hint: "重新运行迁入，会按新服务器现在的样子重新检查"}
+		}
 		if err != nil {
 			return &ui.Failure{Reason: "读取已有的 Compose 容器 " + c.Name() + " 失败", Err: err}
+		}
+		if full.ID != c.ID || full.ShortName() != c.Name() {
+			return &ui.Failure{Kind: errChanged, Reason: "新服务器上的 Compose 容器 " + c.Name() + " 在检查之后有了变化，为了安全没有替换它",
+				Hint: "重新运行迁入，会按新服务器现在的样子重新检查"}
 		}
 		o := OldContainer{Name: full.ShortName(), ID: full.ID, State: stateOf(full), Raw: raw, Volumes: map[string]string{}}
 		for _, m := range full.Mounts {

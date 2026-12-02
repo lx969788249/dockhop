@@ -186,6 +186,8 @@ func (r *Runner) resolve(i Issue, d *Decisions, n, total int, auto bool) error {
 		return q.networkIsolation()
 	case "volume_mismatch":
 		return q.volume()
+	case "volume_remote":
+		return q.remoteVolume()
 	case "digest":
 		return q.digest()
 	case "disk_base":
@@ -438,6 +440,23 @@ func (q *question) volume() error {
 	return nil
 }
 
+// remoteVolume 处理挂载了外部/远端共享存储（如 NFS/CIFS/分布式插件卷）的数据卷：
+// 绝不静默把旧快照写回共享存储，也绝不随 --yes 自动放行，必须由用户显式决定。
+func (q *question) remoteVolume() error {
+	note := "若两台服务器都能访问同一份远端存储，写回迁移包里的旧快照会覆写旧服务器之后写入的新数据。"
+	c, err := q.manual(note,
+		"取消迁入，先确认独立存储或先停旧服务再接管（推荐）",
+		"仅在新服务器挂载原远端存储，不写回迁移包里的旧快照（请先确认旧服务器已停止写入）")
+	if err != nil {
+		return err
+	}
+	if c != 2 {
+		return errCancel
+	}
+	q.d.AttachVolumes = add(q.d.AttachVolumes, q.i.Volume)
+	return nil
+}
+
 // digest 处理按摘要固定了版本、新服务器又没法按摘要拉到的镜像：改用迁移包里的。
 func (q *question) digest() error {
 	c, err := q.choose("改用迁移包里的镜像（推荐：内容和旧服务器完全相同，只是配置里的镜像名去掉 @sha256 部分）", "取消迁入")
@@ -531,6 +550,9 @@ func (d *Decisions) Summary() []string {
 	}
 	for _, v := range d.KeepVolumes {
 		out = append(out, "保留已有数据卷、没有写入迁移的数据："+v)
+	}
+	for _, v := range d.AttachVolumes {
+		out = append(out, "仅挂载原远端存储、未写回旧快照数据："+v)
 	}
 	for _, img := range d.BundleImages {
 		out = append(out, "改用迁移包里的镜像："+shortRef(img)+" → "+StripDigest(img))

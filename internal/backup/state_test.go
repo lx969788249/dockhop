@@ -11,8 +11,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/lx969788249/dockhop/internal/compose"
 	"github.com/lx969788249/dockhop/internal/docker"
 	"github.com/lx969788249/dockhop/internal/docker/dockertest"
 	"github.com/lx969788249/dockhop/internal/host"
@@ -337,5 +340,173 @@ func TestRecoverInterruptedEngineIDAndRestartingSecondPass(t *testing.T) {
 	failed := restoreStates(context.Background(), restarting.Client(), []StoppedContainer{{Name: "web", ID: "abc", State: "running"}}, ui.New(&out, false, nil))
 	if len(failed) != 1 || failed[0] != "web" {
 		t.Fatalf("restarting（Running=true）在二次恢复时也必须判失败，实际：%v", failed)
+	}
+}
+
+// 一个容器的 /start 响应头卡住时：
+//  1. 单次控制调用受 ControlTimeout 约束，绝不无限挂死；
+//  2. 同批次独立的另一个服务并发立即恢复；
+//  3. 若卡住的启动其实已在 Docker 后台生效，超时后按原 ID 复查能确认其已恢复；仍未启动则记失败留记录。
+func TestRestoreStatesStalledContainerDoesNotBlockIndependent(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		slowActuallyUp bool
+		wantFailed     string
+	}{
+		{"超时但实际未启动", false, "slow"},
+		{"超时但后台已启动", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			fastUp := false
+			slowUp := false
+			release := make(chan struct{})
+			defer close(release)
+
+			fake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+				switch r.URL.Path {
+				case "/containers/id-slow/start":
+					if tc.slowActuallyUp {
+						mu.Lock()
+						slowUp = true
+						mu.Unlock()
+					}
+					select {
+					case <-r.Context().Done():
+					case <-release:
+					}
+					return true
+				case "/containers/id-fast/start":
+					mu.Lock()
+					fastUp = true
+					mu.Unlock()
+					w.WriteHeader(http.StatusNoContent)
+				case "/containers/id-slow/json":
+					mu.Lock()
+					up := slowUp
+					mu.Unlock()
+					if up {
+						io.WriteString(w, `{"Id":"id-slow","Name":"/slow","State":{"Status":"running","Running":true}}`)
+					} else {
+						io.WriteString(w, `{"Id":"id-slow","Name":"/slow","State":{"Status":"exited","Running":false}}`)
+					}
+				case "/containers/id-fast/json":
+					mu.Lock()
+					up := fastUp
+					mu.Unlock()
+					if up {
+						io.WriteString(w, `{"Id":"id-fast","Name":"/fast","State":{"Status":"running","Running":true}}`)
+					} else {
+						io.WriteString(w, `{"Id":"id-fast","Name":"/fast","State":{"Status":"exited","Running":false}}`)
+					}
+				default:
+					http.NotFound(w, r)
+				}
+				return true
+			})
+			dc, err := docker.New(context.Background(), docker.WithHost(fake.Host()), docker.WithControlTimeout(150*time.Millisecond))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			start := time.Now()
+			failed := restoreStates(context.Background(), dc, []StoppedContainer{
+				{Name: "slow", ID: "id-slow", State: "running", Wave: 1},
+				{Name: "fast", ID: "id-fast", State: "running", Wave: 1},
+			}, ui.New(&out, false, nil))
+			if time.Since(start) > 3*time.Second {
+				t.Fatalf("应受 ControlTimeout 约束快速结束，实际耗时 %v", time.Since(start))
+			}
+			mu.Lock()
+			if !fastUp {
+				mu.Unlock()
+				t.Fatal("独立的 fast 容器必须已恢复运行")
+			}
+			mu.Unlock()
+			if strings.Join(failed, ",") != tc.wantFailed {
+				t.Fatalf("failed=%v，期望=%q", failed, tc.wantFailed)
+			}
+		})
+	}
+}
+
+// 源机停机与恢复遵守 Compose depends_on（含 condition: service_healthy）：
+// stopWaves 先停 worker 再停 db；恢复时先启 db、等 db 从 starting 变为 healthy 后再启 worker。
+func TestStopWavesAndRestoreWaitHealth(t *testing.T) {
+	dbC := &docker.Container{ID: "id-db", Name: "/app-db-1"}
+	dbC.Config.Labels = map[string]string{labelProject: "app", labelService: "db"}
+	dbC.State.Running = true
+	workerC := &docker.Container{ID: "id-worker", Name: "/app-worker-1"}
+	workerC.Config.Labels = map[string]string{labelProject: "app", labelService: "worker"}
+	workerC.State.Running = true
+
+	all := []*item{{c: workerC}, {c: dbC}}
+	proj := &projectInfo{
+		u: &unit{project: "app", items: all},
+		services: map[string]compose.Service{
+			"db":     {Image: "postgres:16"},
+			"worker": {Image: "worker:1", DependsOn: map[string]any{"db": map[string]any{"condition": "service_healthy"}}},
+		},
+	}
+	waves := stopWaves(&inventory{byName: indexByName(all), byID: indexByID(all)}, all, proj)
+	if len(waves) != 2 || waves[0][0].name() != "app-worker-1" || waves[1][0].name() != "app-db-1" {
+		t.Fatalf("stopWaves 应先停 worker（波次 0）再停 db（波次 1）：%+v", waves)
+	}
+	hdeps := healthyDeps([]*projectInfo{proj})
+	if strings.Join(hdeps["id-worker"], ",") != "id-db" {
+		t.Fatalf("worker 应等待 db 健康：%v", hdeps)
+	}
+
+	var mu sync.Mutex
+	var dbRunning, dbHealthy, workerRunning bool
+	var dbChecks int
+	var startOrder []string
+	fake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/containers/id-db/start":
+			dbRunning = true
+			startOrder = append(startOrder, "db")
+			w.WriteHeader(http.StatusNoContent)
+		case "/containers/id-worker/start":
+			startOrder = append(startOrder, "worker")
+			if dbHealthy {
+				workerRunning = true
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case "/containers/id-db/json":
+			if !dbRunning {
+				io.WriteString(w, `{"Id":"id-db","Name":"/app-db-1","State":{"Status":"exited","Running":false}}`)
+				return true
+			}
+			dbChecks++
+			status := "starting"
+			if dbChecks >= 4 {
+				dbHealthy = true
+				status = "healthy"
+			}
+			io.WriteString(w, `{"Id":"id-db","Name":"/app-db-1","State":{"Status":"running","Running":true,"Health":{"Status":"`+status+`"}}}`)
+		case "/containers/id-worker/json":
+			if workerRunning {
+				io.WriteString(w, `{"Id":"id-worker","Name":"/app-worker-1","State":{"Status":"running","Running":true}}`)
+			} else {
+				io.WriteString(w, `{"Id":"id-worker","Name":"/app-worker-1","State":{"Status":"exited","Running":false,"ExitCode":1}}`)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+		return true
+	})
+	var out bytes.Buffer
+	failed := restoreStates(context.Background(), fake.Client(), []StoppedContainer{
+		{Name: "app-worker-1", ID: "id-worker", State: "running", Wave: 1, WaitHealth: []string{"id-db"}},
+		{Name: "app-db-1", ID: "id-db", State: "running", Wave: 2},
+	}, ui.New(&out, false, nil))
+	if len(failed) != 0 {
+		t.Fatalf("等 db 健康后再启 worker 应全部一次恢复，失败：%v", failed)
+	}
+	if strings.Join(startOrder, ",") != "db,worker" {
+		t.Fatalf("启动顺序应为 db,worker，实际：%v", startOrder)
 	}
 }

@@ -658,16 +658,27 @@ func isForeignOccupant(c *docker.Container, hasCreated bool, proj, wantImage str
 	return false
 }
 
-// reconnect 按记录重新连上网络（包括固定 IP 和别名）。
+// reconnect 按记录重新连上网络（包括固定 IP 和别名），并在接网后复核网络成员关系；
+// 任何读取或解析失败都必须通过 note 记录回滚问题，绝不静默跳过并删掉事务日志。
 func reconnect(ctx context.Context, dc *docker.Client, id string, raw json.RawMessage, note func(string, ...any), name string) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return
+	}
 	var nets map[string]map[string]any
-	if json.Unmarshal(raw, &nets) != nil {
+	if err := json.Unmarshal(raw, &nets); err != nil {
+		note("旧容器 %s 的网络记录损坏，没能确认网络是否接回：%v", name, err)
+		return
+	}
+	if len(nets) == 0 {
 		return
 	}
 	cur, _, err := dc.InspectContainer(ctx, id)
 	if err != nil {
+		note("读不到旧容器 %s 的当前网络状态，没能确认业务网络是否接回：%v", name, err)
 		return
 	}
+	var connectedAny bool
+	var failedNets []string
 	for n, ep := range nets {
 		if _, ok := cur.NetworkSettings.Networks[n]; ok || n == "host" || n == "none" {
 			continue
@@ -676,10 +687,7 @@ func reconnect(ctx context.Context, dc *docker.Client, id string, raw json.RawMe
 		if ipam, ok := ep["IPAMConfig"].(map[string]any); ok && len(ipam) > 0 {
 			endpoint["IPAMConfig"] = ipam
 		}
-		short := id
-		if len(short) > 12 {
-			short = short[:12]
-		}
+		short := shortContainerID(id)
 		var aliases []string
 		if list, ok := ep["Aliases"].([]any); ok {
 			for _, a := range list {
@@ -693,6 +701,25 @@ func reconnect(ctx context.Context, dc *docker.Client, id string, raw json.RawMe
 		}
 		if err := dc.ConnectNetwork(ctx, n, id, endpoint); err != nil {
 			note("旧容器 %s 没能重新连上网络 %s：%v", name, n, err)
+			failedNets = append(failedNets, n)
+			continue
+		}
+		connectedAny = true
+	}
+	if !connectedAny {
+		return
+	}
+	after, _, err := dc.InspectContainer(ctx, id)
+	if err != nil {
+		note("接回网络后读不到旧容器 %s 的状态，没能确认网络已就位：%v", name, err)
+		return
+	}
+	for n := range nets {
+		if n == "host" || n == "none" || slices.Contains(failedNets, n) {
+			continue
+		}
+		if _, ok := after.NetworkSettings.Networks[n]; !ok {
+			note("旧容器 %s 尚未连上原业务网络 %s，请检查后手动连接", name, n)
 		}
 	}
 }

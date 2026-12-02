@@ -311,15 +311,15 @@ func validReadEntry(e Entry, origOp Op) bool {
 	return opRules[e.Op].check(e)
 }
 
-// safeJournalPaths 复核会删改宿主机路径的日志记录：路径必须是绝对路径、绝不能是根目录或系统敏感前缀，
+// safeJournalPaths 复核会删改宿主机路径的日志记录：路径必须是绝对路径、绝不能是根目录或系统敏感路径，
 // 且 opFile/opVolume 的备份文件必须落在回滚目录内，防止损坏或被篡改的事务日志在自动恢复时误删或越权写系统文件。
 func safeJournalPaths(e Entry, dir string) bool {
 	rbRoot := filepath.Dir(filepath.Clean(dir))
 	switch e.Op {
 	case opStage, opBind, opContents, opLink, opMkdir:
-		return filepath.IsAbs(e.Path) && filepath.Clean(e.Path) != "/" && !spec.IsSystemPrefix(e.Path)
+		return filepath.IsAbs(e.Path) && filepath.Clean(e.Path) != "/" && !spec.IsSystemPath(e.Path)
 	case opFile:
-		if !filepath.IsAbs(e.Path) || filepath.Clean(e.Path) == "/" || spec.IsSystemPrefix(e.Path) {
+		if !filepath.IsAbs(e.Path) || filepath.Clean(e.Path) == "/" || spec.IsSystemPath(e.Path) {
 			return false
 		}
 		return e.Backup == "" || (filepath.IsAbs(e.Backup) && spec.Within(e.Backup, rbRoot))

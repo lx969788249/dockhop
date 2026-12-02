@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path"
 	"sort"
 	"strings"
 	"time"
@@ -82,10 +83,26 @@ func (t *Tool) args(p Project, withDir bool, extra ...string) []string {
 
 // VolumeMount 是 Compose 配置里一个服务的挂载声明（由 docker compose config --format json 展开）。
 type VolumeMount struct {
-	Type   string `json:"type"`   // volume、bind、tmpfs 等
-	Source string `json:"source"` // 卷键名或宿主机路径；匿名卷为空
-	Target string `json:"target"` // 容器内挂载路径
-	Volume string `json:"-"`      // type=="volume" 时解析后的实际 Docker 卷名；匿名卷为空
+	Type      string `json:"type"`      // volume、bind、tmpfs 等
+	Source    string `json:"source"`    // 卷键名或宿主机路径；匿名卷为空
+	Target    string `json:"target"`    // 容器内挂载路径
+	ReadOnly  bool   `json:"read_only"` // 只读挂载
+	VolumeOpt *struct {
+		Subpath string `json:"subpath"`
+	} `json:"volume"`
+	Volume string `json:"-"` // type=="volume" 时解析后的实际 Docker 卷名；匿名卷为空
+}
+
+// Subpath 返回卷内子路径（去掉多余斜杠和前导斜杠）；未指定时为空。
+func (v VolumeMount) Subpath() string {
+	if v.VolumeOpt == nil || v.VolumeOpt.Subpath == "" {
+		return ""
+	}
+	s := strings.TrimPrefix(path.Clean(strings.ReplaceAll(v.VolumeOpt.Subpath, "\\", "/")), "/")
+	if s == "." {
+		return ""
+	}
+	return s
 }
 
 // Service 是按现在的文件算出来的一个服务的配置（只取用到的部分）。
@@ -113,6 +130,26 @@ func (s Service) Needs() []string {
 			if n, ok := name.(string); ok {
 				out = append(out, n)
 			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// NeedsHealthy 返回 depends_on 里明确要求 condition: service_healthy 的依赖服务名（按名字排好）。
+func (s Service) NeedsHealthy() []string {
+	m, ok := s.DependsOn.(map[string]any)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for name, raw := range m {
+		cfg, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if cond, _ := cfg["condition"].(string); cond == "service_healthy" {
+			out = append(out, name)
 		}
 	}
 	sort.Strings(out)

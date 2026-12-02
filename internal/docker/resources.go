@@ -10,10 +10,27 @@ import (
 
 // Image 是镜像详情里 DockHop 需要读取的部分。
 type Image struct {
-	ID          string   `json:"Id"`
-	RepoTags    []string `json:"RepoTags"`
-	RepoDigests []string `json:"RepoDigests"`
-	Size        int64    `json:"Size"`
+	ID           string   `json:"Id"`
+	RepoTags     []string `json:"RepoTags"`
+	RepoDigests  []string `json:"RepoDigests"`
+	Size         int64    `json:"Size"`
+	Os           string   `json:"Os"`
+	Architecture string   `json:"Architecture"`
+	Variant      string   `json:"Variant"`
+	Config       struct {
+		Volumes map[string]struct{} `json:"Volumes"`
+	} `json:"Config"`
+}
+
+// Platform 返回镜像的目标平台（如 linux/amd64、linux/arm64/v8）；缺少字段时为空。
+func (img Image) Platform() string {
+	if img.Os == "" || img.Architecture == "" {
+		return ""
+	}
+	if img.Variant != "" {
+		return img.Os + "/" + img.Architecture + "/" + img.Variant
+	}
+	return img.Os + "/" + img.Architecture
 }
 
 // InspectImage 读取镜像详情；ref 可以是名字、名字@digest 或镜像 ID。

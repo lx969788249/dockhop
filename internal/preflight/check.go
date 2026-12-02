@@ -89,6 +89,7 @@ type Decisions struct {
 	ReplaceProjects   []string     `json:"replace_projects,omitempty"`
 	ReplaceContainers []string     `json:"replace_containers,omitempty"`
 	KeepVolumes       []string     `json:"keep_volumes,omitempty"`
+	AttachVolumes     []string     `json:"attach_volumes,omitempty"` // 远端/外部共享卷：仅在新服务器挂载原存储，不回灌旧快照
 	AutoSubnet        []string     `json:"auto_subnet,omitempty"`
 	ReuseNetwork      []string     `json:"reuse_network,omitempty"`
 	AutoIP            []NetRef     `json:"auto_ip,omitempty"`
@@ -144,6 +145,9 @@ func (d *Decisions) UseBundleImage(ref string) bool { return slices.Contains(d.B
 
 // KeepVolume 表示是否保留新服务器上已有的这个卷、不写入迁移过来的数据。
 func (d *Decisions) KeepVolume(name string) bool { return slices.Contains(d.KeepVolumes, name) }
+
+// AttachVolume 表示是否仅在新服务器挂载远端/外部共享卷、不回灌迁移包里的旧快照。
+func (d *Decisions) AttachVolume(name string) bool { return slices.Contains(d.AttachVolumes, name) }
 
 // ReuseExisting 表示是否沿用新服务器上已有的同名网络。
 func (d *Decisions) ReuseExisting(network string) bool {
@@ -336,7 +340,7 @@ func WritesOf(plan *bundle.Plan, d *Decisions, migrating []bundle.PlanContainer)
 		}
 	}
 	for _, v := range plan.Volumes {
-		if usedV[v.Name] && !d.KeepVolume(v.Name) {
+		if usedV[v.Name] && !d.KeepVolume(v.Name) && !d.AttachVolume(v.Name) {
 			w.Volumes = append(w.Volumes, v.Name)
 			if dev := spec.LocalBindDevice(v.Driver, v.Opts); dev != "" {
 				if w.VolumeDevices == nil {
@@ -394,7 +398,7 @@ func Evaluate(plan *bundle.Plan, t *Target, d *Decisions, o Options) *Result {
 				Hint:  "请在 Docker 所在的服务器上直接运行 DockHop"})
 		}
 	}
-	hardwareIssues(plan, t, containers, usedVolumes, addIssue)
+	hardwareIssues(plan, t, d, containers, usedVolumes, addIssue)
 	homeIssues(plan, o.Home, addIssue)
 	res.NeedBytes = diskIssues(plan, t, d, o, usedVolumes, usedBinds, addIssue)
 	held := existingContainerIssues(plan, t, d, o, match, addIssue)
@@ -435,7 +439,7 @@ func dockerIssues(plan *bundle.Plan, t *Target, containers []bundle.PlanContaine
 }
 
 // hardwareIssues 检查要迁入的容器要用的运行环境、显卡、设备和卷插件新服务器上有没有，内存够不够。
-func hardwareIssues(plan *bundle.Plan, t *Target, containers []bundle.PlanContainer, usedVolumes map[string]bool, addIssue func(Issue)) {
+func hardwareIssues(plan *bundle.Plan, t *Target, d *Decisions, containers []bundle.PlanContainer, usedVolumes map[string]bool, addIssue func(Issue)) {
 	for _, c := range containers {
 		if c.Runtime != "" && len(t.Runtimes) > 0 && !t.Runtimes[c.Runtime] {
 			addIssue(Issue{Level: Stop, Kind: "runtime", Container: c.Name,
@@ -463,12 +467,13 @@ func hardwareIssues(plan *bundle.Plan, t *Target, containers []bundle.PlanContai
 			addIssue(Issue{Level: Stop, Kind: "volume_plugin", Volume: v.Name,
 				Title: fmt.Sprintf("数据卷 %s 使用 %s 插件存储，新服务器没有安装这个插件", v.Name, v.Driver),
 				Hint:  "先在新服务器安装 " + v.Driver + " 卷插件再重试"})
-		} else if (v.Driver == "" || v.Driver == "local") && spec.LocalBindDevice(v.Driver, v.Opts) == "" {
-			if fsType := v.Opts["type"]; fsType != "" && fsType != "none" && fsType != "tmpfs" {
-				addIssue(Issue{Level: Info, Kind: "volume_mount", Volume: v.Name,
-					Title: fmt.Sprintf("数据卷 %s 使用 local 驱动挂载外部文件系统（type=%s，device=%s），需要新服务器能访问该存储并已安装对应的挂载工具",
-						v.Name, fsType, v.Opts["device"])})
-			}
+			continue
+		}
+		if spec.IsRemoteVolume(v.Driver, v.Opts) && !d.KeepVolume(v.Name) && !d.AttachVolume(v.Name) {
+			addIssue(Issue{Level: Ask, Kind: "volume_remote", Volume: v.Name,
+				Title: fmt.Sprintf("数据卷 %s 使用外部/远端存储（%s），直接写入旧快照可能覆盖旧服务器正在使用的同一份共享数据",
+					v.Name, spec.RemoteVolumeDesc(v.Driver, v.Opts)),
+				Hint: "确认源端已停止写入后再仅挂载原存储，或改用独立存储后迁移"})
 		}
 	}
 	var memNeed int64
@@ -598,7 +603,7 @@ func existingVolumeIssues(plan *bundle.Plan, t *Target, d *Decisions, usedVolume
 			if driverOf(cur.Driver) != driverOf(v.Driver) || !maps.Equal(cur.Options, v.Opts) {
 				addIssue(Issue{Level: Ask, Kind: "volume_mismatch", Volume: v.Name,
 					Title: "新服务器已有同名数据卷 " + v.Name + "，但它的存储方式和旧服务器不同"})
-			} else {
+			} else if !d.AttachVolume(v.Name) && !spec.IsRemoteVolume(v.Driver, v.Opts) {
 				addIssue(Issue{Level: Info, Kind: "volume_replace", Volume: v.Name,
 					Title: "数据卷 " + v.Name + " 已存在，迁移过来的数据会替换它（失败时放回原来的）"})
 			}
@@ -833,7 +838,7 @@ func keptDataIssues(plan *bundle.Plan, t *Target, d *Decisions, containers []bun
 
 func sharedWithKept(c bundle.PlanContainer, d *Decisions, volDev, keptVolumes map[string]string, keptBinds []pathOwner) (who, what string) {
 	for _, v := range c.Volumes {
-		if d.KeepVolume(v) {
+		if d.KeepVolume(v) || d.AttachVolume(v) {
 			continue
 		}
 		if w, ok := keptVolumes[v]; ok {
@@ -871,7 +876,7 @@ func diskIssues(plan *bundle.Plan, t *Target, d *Decisions, o Options, usedVolum
 	var keptVolumes, backups int64
 	for _, v := range plan.Volumes {
 		switch {
-		case d.KeepVolume(v.Name) || !usedVolumes[v.Name]:
+		case d.KeepVolume(v.Name) || d.AttachVolume(v.Name) || !usedVolumes[v.Name]:
 			keptVolumes += v.Bytes
 		case t.Volumes[v.Name] != nil && t.VolumeBytes != nil:
 			// 替换已有的数据卷之前，先把原来的数据整份备份到回滚资料里，提交之后才删。

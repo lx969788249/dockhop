@@ -82,6 +82,8 @@ func (c *Client) Containers(ctx context.Context, all bool) ([]ContainerSummary, 
 
 // InspectContainerRaw 返回容器的完整配置（原始 JSON），供原样重建。
 func (c *Client) InspectContainerRaw(ctx context.Context, id string) (json.RawMessage, error) {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	var raw json.RawMessage
 	err := c.Get(ctx, "/containers/"+url.PathEscape(id)+"/json", nil, &raw)
 	return raw, err

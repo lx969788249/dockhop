@@ -672,3 +672,147 @@ func TestComposeConfigFailureStaysLocalOnly(t *testing.T) {
 		t.Fatalf("上传脱敏日志泄露了 Compose 配置原值 %q：\n%s", marker, uploaded)
 	}
 }
+
+// 远端/外部共享卷（如 NFS）绝不允许静默建卷并把旧快照写回源端正在使用的共享存储；
+// 只有在用户明确选择仅挂载原存储（AttachVolumes）时才登记卷且零写入，回滚时仅移除目标卷登记。
+func TestRestoreVolumeBlocksRemoteSharedStorageAndAllowsExplicitAttach(t *testing.T) {
+	makeEnv := func(t *testing.T, attach bool) (*migrate, *[]string, *[]string) {
+		t.Helper()
+		root := t.TempDir()
+		dataDir := filepath.Join(root, "data")
+		os.MkdirAll(filepath.Join(dataDir, "volumes", "nfsvol"), 0o755)
+		os.WriteFile(filepath.Join(dataDir, "volumes", "nfsvol.json"),
+			[]byte(`{"Name":"nfsvol","Driver":"local","Options":{"type":"nfs","o":"addr=10.0.0.1,rw","device":":/export/orders"}}`), 0o600)
+		os.WriteFile(filepath.Join(dataDir, "volumes", "nfsvol", "part-000001"), []byte("stale-order-100"), 0o600)
+
+		var created, putCalls []string
+		fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+			switch {
+			case req.Method == http.MethodGet && req.URL.Path == "/volumes/nfsvol":
+				http.Error(w, `{"message":"no such volume"}`, http.StatusNotFound)
+			case req.Method == http.MethodPost && req.URL.Path == "/volumes/create":
+				b, _ := io.ReadAll(req.Body)
+				created = append(created, string(b))
+				w.WriteHeader(http.StatusCreated)
+			case req.Method == http.MethodPut && strings.HasSuffix(req.URL.Path, "/archive"):
+				putCalls = append(putCalls, req.URL.Path)
+				w.WriteHeader(http.StatusOK)
+			default:
+				http.NotFound(w, req)
+			}
+			return true
+		})
+		var out bytes.Buffer
+		mg := testMigrate(t, Deps{Docker: fake.Client(), Screen: ui.New(&out, false, nil), Home: root}, Options{})
+		mg.pkg.dataDir = dataDir
+		mg.j = testJournal(t)
+		if attach {
+			mg.chk.d.AttachVolumes = []string{"nfsvol"}
+		}
+		return mg, &created, &putCalls
+	}
+
+	t.Run("未经确认拒绝建卷也绝不回灌旧快照", func(t *testing.T) {
+		mg, created, puts := makeEnv(t, false)
+		err := mg.restoreVolume(context.Background(), bundle.Volume{Name: "nfsvol", Driver: "local", Parts: 1})
+		if err == nil || !strings.Contains(err.Error(), "远端/外部存储") {
+			t.Fatalf("未确认远端共享卷时必须拒绝：%v", err)
+		}
+		if len(*created) != 0 || len(*puts) != 0 {
+			t.Fatalf("拒绝时绝不能建卷或写入：created=%v puts=%v", *created, *puts)
+		}
+	})
+
+	t.Run("明确确认 AttachVolumes 后只登记卷绝不写回旧快照", func(t *testing.T) {
+		mg, created, puts := makeEnv(t, true)
+		if err := mg.restoreVolume(context.Background(), bundle.Volume{Name: "nfsvol", Driver: "local", Parts: 1}); err != nil {
+			t.Fatalf("确认仅挂载原远端存储时应成功登记卷：%v", err)
+		}
+		if len(*created) != 1 || len(*puts) != 0 {
+			t.Fatalf("应仅创建卷登记且零写入：created=%d puts=%d", len(*created), len(*puts))
+		}
+	})
+}
+
+// Compose 挂载校验调用点与最终防线：拦截删挂载、同卷子目录（subpath）变更、目标目录残留 .env 改写卷名，
+// 以及在容器创建后通过 verifyCreatedMounts 兜底拦截实际挂载与源容器不符（覆盖 legacy Compose 跳过 Services 的路径）。
+func TestCheckProjectAndCreateProjectMountGuards(t *testing.T) {
+	// 1. 删挂载与 subpath 变更：经真实 checkProject 调用点拦截（删掉 checkProjectMountsAt 调用会导致本用例失败）。
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	os.MkdirAll(binDir, 0o755)
+	os.WriteFile(filepath.Join(binDir, "docker"), []byte(`#!/bin/sh
+if [ "$1" = compose ] && [ "$2" = version ]; then echo v2.27.0; exit 0; fi
+case " $* " in
+  *" config -q "*) exit 0 ;;
+  *" config --format json "*)
+    if [ -n "$FAKE_COMPOSE_JSON" ]; then cat "$FAKE_COMPOSE_JSON"; exit 0; fi
+    echo '{"services":{"app":{"image":"alpine","volumes":[]}}}'
+    exit 0 ;;
+esac
+exit 0
+`), 0o755)
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	tool, err := compose.Detect(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeStageBundle := func(t *testing.T, proj string) *bundleFiles {
+		t.Helper()
+		dataDir := filepath.Join(t.TempDir(), "data")
+		os.MkdirAll(filepath.Join(dataDir, "compose", proj, "dir"), 0o755)
+		var tb bytes.Buffer
+		tw := tar.NewWriter(&tb)
+		body := []byte("services:\n  app:\n    image: alpine\n")
+		_ = tw.WriteHeader(&tar.Header{Name: "compose.yml", Mode: 0o644, Size: int64(len(body))})
+		_, _ = tw.Write(body)
+		_ = tw.Close()
+		os.WriteFile(filepath.Join(dataDir, "compose", proj, "dir", "part-000001"), tb.Bytes(), 0o600)
+		return &bundleFiles{workdir: filepath.Join(t.TempDir(), "work"), dataDir: dataDir}
+	}
+
+	srcWithSubpath := &docker.Container{
+		Name:   "/demo-app-1",
+		Mounts: []docker.Mount{{Type: "volume", Name: "shared", Source: "/var/lib/docker/volumes/shared/_data/tenant-a", Destination: "/records", RW: true}},
+	}
+	sc := &scope{
+		projects: []bundle.Project{{Name: "demo", WorkingDir: "/opt/demo", ConfigArgs: []string{"compose.yml"}, DirParts: 1}},
+		items:    []*citem{{m: bundle.Container{Name: "demo-app-1", Project: "demo", Service: "app"}, c: srcWithSubpath}},
+	}
+	r := testRun(t, Deps{Home: root}, Options{})
+
+	// 1a. YAML 删掉了 /records 挂载：checkProject 必须拦下
+	if err := r.checkProject(context.Background(), tool, makeStageBundle(t, "demo"), sc, sc.projects[0]); err == nil || !strings.Contains(err.Error(), "已移除该挂载") {
+		t.Fatalf("YAML 删掉原命名卷挂载时 checkProject 必须拦下：%v", err)
+	}
+
+	// 1b. YAML 将同一命名卷的 subpath 从 tenant-a 改为 tenant-b：checkProject 必须拦下
+	subJSON := filepath.Join(root, "sub.json")
+	os.WriteFile(subJSON, []byte(`{"services":{"app":{"image":"alpine","volumes":[{"type":"volume","source":"shared","target":"/records","volume":{"subpath":"tenant-b"}}]}},"volumes":{"shared":{"name":"shared"}}}`), 0o600)
+	t.Setenv("FAKE_COMPOSE_JSON", subJSON)
+	if err := r.checkProject(context.Background(), tool, makeStageBundle(t, "demo"), sc, sc.projects[0]); err == nil || !strings.Contains(err.Error(), "tenant-b") {
+		t.Fatalf("同一命名卷 subpath 由 tenant-a 改为 tenant-b 时必须拦下：%v", err)
+	}
+
+	// 2. 创建后 verifyCreatedMounts 兜底：模拟创建出的新容器缺少原匿名卷或挂载了不同卷/子目录
+	anon := strings.Repeat("a", 64)
+	srcAnon := &citem{
+		m: bundle.Container{Name: "demo-app-1", Project: "demo", Service: "app"},
+		c: &docker.Container{Mounts: []docker.Mount{
+			{Type: "volume", Name: anon, Destination: "/records", RW: true},
+		}},
+	}
+	missingMountNew := &docker.Container{Mounts: nil}
+	if err := verifyCreatedMounts("demo", srcAnon, missingMountNew); err == nil || !strings.Contains(err.Error(), "/records") {
+		t.Fatalf("新创建的容器缺少旧匿名卷挂载时 verifyCreatedMounts 必须拦下：%v", err)
+	}
+	wrongVolNew := &docker.Container{Mounts: []docker.Mount{{Type: "volume", Name: "other_records", Destination: "/records", RW: true}}}
+	if err := verifyCreatedMounts("demo", srcAnon, wrongVolNew); err == nil || !strings.Contains(err.Error(), "other_records") {
+		t.Fatalf("新创建的容器将匿名卷挂载为命名卷时 verifyCreatedMounts 必须拦下：%v", err)
+	}
+	sameAnonNew := &docker.Container{Mounts: []docker.Mount{{Type: "volume", Name: strings.Repeat("b", 64), Destination: "/records", RW: true}}}
+	if err := verifyCreatedMounts("demo", srcAnon, sameAnonNew); err != nil {
+		t.Fatalf("新创建的容器同样挂载匿名卷时应放行：%v", err)
+	}
+}

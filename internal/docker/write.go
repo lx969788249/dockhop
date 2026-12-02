@@ -88,7 +88,16 @@ func (c *Client) LoadImages(ctx context.Context, r io.Reader) error {
 // PullImage 拉取镜像（ref 可以带 @sha256 摘要），没有登录信息，只用于公开镜像。progress
 // 不为 nil 时收到已经下载的字节数，以及下载和解压合起来的进展：拉取卡住时两者都不再增加。
 func (c *Client) PullImage(ctx context.Context, ref string, progress func(downloaded, activity int64)) error {
-	rc, err := c.Stream(ctx, http.MethodPost, "/images/create", url.Values{"fromImage": {ref}}, nil, "")
+	return c.PullImagePlatform(ctx, ref, "", progress)
+}
+
+// PullImagePlatform 按指定平台（如 linux/arm64，为空时由引擎默认选择）拉取镜像。
+func (c *Client) PullImagePlatform(ctx context.Context, ref, platform string, progress func(downloaded, activity int64)) error {
+	q := url.Values{"fromImage": {ref}}
+	if platform != "" {
+		q.Set("platform", platform)
+	}
+	rc, err := c.Stream(ctx, http.MethodPost, "/images/create", q, nil, "")
 	if err != nil {
 		return err
 	}

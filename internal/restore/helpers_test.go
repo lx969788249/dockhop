@@ -47,7 +47,7 @@ func testRun(t *testing.T, d Deps, o Options) *run {
 func testMigrate(t *testing.T, d Deps, o Options) *migrate {
 	t.Helper()
 	return &migrate{run: testRun(t, d, o), chk: &checked{}, pkg: &bundleFiles{},
-		sc:      &scope{targets: map[string]bool{}, anonVolumes: map[string]bundle.Volume{}},
+		sc:      &scope{targets: map[string]string{}, anonVolumes: map[string]bundle.Volume{}},
 		imageAs: map[string]string{}, noted: map[string]bool{}}
 }
 

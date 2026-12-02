@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lx969788249/dockhop/internal/docker"
@@ -23,9 +25,11 @@ const stateFile = "out-stopped.json"
 
 // StoppedContainer 是一个被临时停止的容器。
 type StoppedContainer struct {
-	Name  string `json:"name"`
-	ID    string `json:"id"`
-	State string `json:"state"` // 原来的状态：running 或 paused
+	Name       string   `json:"name"`
+	ID         string   `json:"id"`
+	State      string   `json:"state"`                 // 原来的状态：running 或 paused
+	Wave       int      `json:"wave,omitempty"`        // 依赖批次（1 起）：大号批次先启动，同批次互不依赖并发启动
+	WaitHealth []string `json:"wait_health,omitempty"` // 启动前需等待健康就绪的上游容器 ID（depends_on service_healthy）
 }
 
 type stoppedRecord struct {
@@ -93,7 +97,7 @@ func RecoverInterrupted(ctx context.Context, dc *docker.Client, home string, scr
 			return fmt.Errorf("上次迁出的停机记录 %s 绑定了 Docker 引擎，但现在读不到当前 Docker 的引擎 ID（%v），为了安全停机记录保留，请确认 Docker 正常后重试", statePath(home), err)
 		}
 		if info.ID != rec.EngineID {
-			return fmt.Errorf("上次迁出的停机记录 %s 属于另一台 Docker 引擎，与当前连接的 Docker 不一致，为了安全停机记录保留；请切回原 DOCKER_HOST 后再运行", statePath(home))
+			return fmt.Errorf("上次迁出的停机记录 %s 属于另一台 Docker 引擎，与当前连接的 Docker 不一致，为了安全停机记录保留；请切回原 DOCKER_HOST 后再运行（若本机重装过 Docker 或 /etc/docker/key.json 曾重建，请确认容器状态后手动删除该文件）", statePath(home))
 		}
 	}
 	var still []StoppedContainer
@@ -151,43 +155,137 @@ func restored(c StoppedContainer, ct *docker.Container) bool {
 	return c.State != "paused" || ct.State.Paused
 }
 
-// restoreCheckDelay 是恢复源容器启动后二次确认稳定状态的短暂间隔。
-const restoreCheckDelay = 50 * time.Millisecond
+// restoreCheckDelay 是恢复源容器启动后二次确认稳定状态的短暂间隔；
+// restoreHealthTimeout / restoreHealthPoll 控制等待 depends_on service_healthy 上游就绪的上限与轮询间隔。
+const (
+	restoreCheckDelay    = 50 * time.Millisecond
+	restoreHealthTimeout = 60 * time.Second
+	restoreHealthPoll    = 50 * time.Millisecond
+)
 
 // restoreStates 按记录把容器恢复成原来的状态（运行或暂停），返回没能恢复的容器名。
-// 逆序恢复：停机时先停依赖别人的容器，恢复时先启动被依赖的。
-// 即使容器当前 Running=true（例如反复重启中，或清理阶段二次调用），也要走同一套稳态核验，
-// 防止把重启循环中的源容器误判为已恢复并删掉停机记录。
+// 带批次信息（Wave >= 1）时按最大批次向批次 1 逆序恢复，同批次互不依赖的容器并发启动，
+// 单次 Docker 控制调用受 Client.ControlTimeout 约束并在超时后按原 ID 复查，避免单个卡死拖住独立服务；
+// 若容器记录了 WaitHealth（Compose depends_on service_healthy），先等上游健康就绪再启动。
 func restoreStates(ctx context.Context, dc *docker.Client, list []StoppedContainer, screen *ui.Screen) []string {
+	waves := restoreWaves(list)
+	var mu sync.Mutex
 	var failed []string
-	for i := len(list) - 1; i >= 0; i-- {
-		c := list[i]
-		ct, _, err := dc.InspectContainer(ctx, c.ID)
-		if err != nil {
-			failed = append(failed, c.Name)
+	recordFail := func(name string) {
+		mu.Lock()
+		failed = append(failed, name)
+		mu.Unlock()
+	}
+	for _, wave := range waves {
+		if len(wave) == 1 {
+			if !restoreOneSource(ctx, dc, wave[0], screen) {
+				recordFail(wave[0].Name)
+			}
 			continue
 		}
-		if !ct.State.Running {
-			if err := dc.StartContainer(ctx, c.ID); err != nil {
-				screen.Detail("启动 %s 失败：%v", c.Name, err)
-				failed = append(failed, c.Name)
-				continue
+		var wg sync.WaitGroup
+		for _, c := range wave {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if !restoreOneSource(ctx, dc, c, screen) {
+					recordFail(c.Name)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+	sort.Strings(failed)
+	return failed
+}
+
+// restoreWaves 把停机列表分成恢复批次：有 Wave 字段时按 Wave 降序分批（同批并发）；
+// 兼容无 Wave 的旧记录时按原列表逆序逐个单批恢复（单次调用仍有 ControlTimeout 兜底）。
+func restoreWaves(list []StoppedContainer) [][]StoppedContainer {
+	maxWave := 0
+	for _, c := range list {
+		if c.Wave > maxWave {
+			maxWave = c.Wave
+		}
+	}
+	if maxWave == 0 {
+		out := make([][]StoppedContainer, 0, len(list))
+		for i := len(list) - 1; i >= 0; i-- {
+			out = append(out, []StoppedContainer{list[i]})
+		}
+		return out
+	}
+	byWave := map[int][]StoppedContainer{}
+	for _, c := range list {
+		w := c.Wave
+		if w <= 0 {
+			w = 1
+		}
+		byWave[w] = append(byWave[w], c)
+	}
+	var waves [][]StoppedContainer
+	for w := maxWave; w >= 1; w-- {
+		if len(byWave[w]) > 0 {
+			waves = append(waves, byWave[w])
+		}
+	}
+	return waves
+}
+
+func restoreOneSource(ctx context.Context, dc *docker.Client, c StoppedContainer, screen *ui.Screen) bool {
+	for _, depID := range c.WaitHealth {
+		waitSourceHealthy(ctx, dc, depID, c.Name, screen)
+	}
+	ct, _, err := dc.InspectContainer(ctx, c.ID)
+	if err != nil {
+		screen.Detail("恢复源容器 %s 前读不到状态：%v", c.Name, err)
+		return false
+	}
+	if !ct.State.Running {
+		if err := dc.StartContainer(ctx, c.ID); err != nil {
+			// 超时等不确定结果时按原 ID 复查：Docker 可能已在后台把容器启动起来。
+			screen.Detail("启动 %s 返回错误（%v），复查容器当前状态", c.Name, err)
+			if !verifySourceStarted(ctx, dc, c, screen) {
+				return false
 			}
 		}
-		if !verifySourceStarted(ctx, dc, c, screen) {
-			failed = append(failed, c.Name)
-			continue
-		}
-		if c.State == "paused" && !ct.State.Paused {
+	}
+	if !verifySourceStarted(ctx, dc, c, screen) {
+		return false
+	}
+	if c.State == "paused" {
+		cur, _, err := dc.InspectContainer(ctx, c.ID)
+		if err != nil || !cur.State.Paused {
 			if err := dc.PauseContainer(ctx, c.ID); err != nil {
 				screen.Detail("暂停 %s 失败：%v", c.Name, err)
-				failed = append(failed, c.Name)
-				continue
+				return false
 			}
 		}
-		screen.Detail("源容器已恢复：%s（%s）", c.Name, c.State)
 	}
-	return failed
+	screen.Detail("源容器已恢复：%s（%s）", c.Name, c.State)
+	return true
+}
+
+func waitSourceHealthy(ctx context.Context, dc *docker.Client, depID, waiter string, screen *ui.Screen) {
+	deadline := time.Now().Add(restoreHealthTimeout)
+	for {
+		ct, _, err := dc.InspectContainer(ctx, depID)
+		if err != nil || !ct.State.Running || ct.State.Health == nil {
+			return
+		}
+		if ct.State.Health.Status == "healthy" {
+			return
+		}
+		if time.Now().After(deadline) {
+			screen.Detail("等待上游容器 %s 健康就绪超时（当前 %s），继续恢复 %s", ct.ShortName(), ct.State.Health.Status, waiter)
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(restoreHealthPoll):
+		}
+	}
 }
 
 // verifySourceStarted 确认源容器启动后确实处于稳定运行状态：

@@ -20,6 +20,10 @@ import (
 // begin 开始事务：从这里起，对新服务器的每一处改动都先记进事务日志，失败、中断时按日志撤销。之后的几步
 // 都在返回的 migrate 上。
 func (r *run) begin(tool *compose.Tool, chk *checked, pkg *bundleFiles, sc *scope) (*migrate, error) {
+	if _, err := os.Stat(filepath.Join(r.rbDir, "journal.jsonl")); err == nil {
+		return nil, &ui.Failure{Reason: "上一次事务日志仍在 " + r.rbDir + "，为了避免丢失恢复或清理记录已中止新事务",
+			Hint: "请先重新运行迁入完成上次恢复，或人工确认后再清理该目录"}
+	}
 	if err := os.RemoveAll(r.rbDir); err != nil {
 		return nil, &ui.Failure{Reason: "无法清理回滚资料目录 " + r.rbDir, Err: err}
 	}
@@ -212,7 +216,7 @@ func (r *run) checkJournalEngine(ctx context.Context, entries []Entry, dir strin
 	if cur != want {
 		return &ui.Failure{
 			Reason: "上次迁入的事务日志属于另一台 Docker 引擎，与当前连接的 Docker 不是同一个引擎，为了安全已中止恢复",
-			Hint:   "请切回上次迁入所用的 DOCKER_HOST 后再运行，或确认无误后手动处理 " + dir,
+			Hint:   "请切回上次迁入所用的 DOCKER_HOST 后再运行（若本机重装过 Docker 或 /etc/docker/key.json 曾重建，请确认容器状态后手动处理 " + dir + "）",
 		}
 	}
 	return nil
