@@ -646,7 +646,7 @@ func (s *Screen) PrintReport(r Report) {
 		}
 		if r.LogPath != "" {
 			b.WriteString("日志：" + r.LogPath + "\n")
-			b.WriteString("      本地日志保留容器输出以便排查（已隐藏密钥密码）；公开反馈请优先使用脱敏上报编号或发帖前核对。\n")
+			b.WriteString("      本地日志保留容器输出以便排查（已隐藏密钥密码）；若手动贴到公开 Issue，发帖前请先核对。\n")
 		}
 	}
 	b.WriteString(strings.Repeat("━", 20+displayWidth(middle)) + "\n")

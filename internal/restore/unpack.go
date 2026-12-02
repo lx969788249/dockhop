@@ -142,11 +142,7 @@ func (r *run) scan(pkg *bundleFiles) error {
 	check := func(prefix string, parts int, what string, roots ...string) error {
 		rc := bundle.OpenStream(pkg.dataDir, prefix, parts)
 		defer rc.Close()
-		scan := bundle.ScanArchive
-		if strings.HasPrefix(prefix, "changes/") {
-			scan = bundle.ScanChanges
-		}
-		if err := scan(rc, roots...); err != nil {
+		if err := bundle.ScanArchive(rc, roots...); err != nil {
 			return fmt.Errorf("%s的数据有问题，已拒绝迁入（还没有改动任何东西）：%v", what, err)
 		}
 		return nil
@@ -160,14 +156,17 @@ func (r *run) scan(pkg *bundleFiles) error {
 		if c.Changes == nil {
 			continue
 		}
-		for _, p := range append(append([]string(nil), c.Changes.Paths...), c.Changes.Deleted...) {
+		for _, p := range append(append(append([]string(nil), c.Changes.Paths...), c.Changes.Dirs...), c.Changes.Deleted...) {
 			if !filepath.IsAbs(p) || filepath.Clean(p) == "/" || strings.Contains(p, "..") {
 				return fmt.Errorf("容器 %s 里改动的路径不对：%q", c.Name, p)
 			}
 		}
-		if len(c.Changes.Paths) > 0 {
-			if err := check("changes/"+c.Name, c.Changes.Parts, "容器 "+c.Name+" 里改动", c.Changes.Paths...); err != nil {
-				return err
+		if len(c.Changes.Paths)+len(c.Changes.Dirs) > 0 {
+			rc := bundle.OpenStream(pkg.dataDir, "changes/"+c.Name, c.Changes.Parts)
+			err := bundle.ScanChangesWithDirs(rc, c.Changes.Paths, c.Changes.Dirs)
+			rc.Close()
+			if err != nil {
+				return fmt.Errorf("容器 %s 里改动的数据有问题，已拒绝迁入（还没有改动任何东西）：%v", c.Name, err)
 			}
 		}
 	}

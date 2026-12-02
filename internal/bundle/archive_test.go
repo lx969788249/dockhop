@@ -214,3 +214,38 @@ func TestScanArchiveRejectsTruncatedAtEntryBoundary(t *testing.T) {
 		t.Fatalf("成员边界截断的归档必须被拒绝：%v", err)
 	}
 }
+
+func TestScanChangesWithDirsAllowsExactDirOnly(t *testing.T) {
+	makeTar := func(entries []tar.Header) []byte {
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		for _, h := range entries {
+			hh := h
+			if err := tw.WriteHeader(&hh); err != nil {
+				t.Fatal(err)
+			}
+			if hh.Typeflag == tar.TypeReg && hh.Size > 0 {
+				_, _ = tw.Write(bytes.Repeat([]byte("x"), int(hh.Size)))
+			}
+		}
+		tw.Close()
+		return buf.Bytes()
+	}
+	// 允许 exactDirs 中精确匹配的目录头（如 etc/nginx/conf.d/），配合声明的子文件
+	good := makeTar([]tar.Header{
+		{Name: "etc/nginx/conf.d/default.conf", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2},
+		{Name: "etc/nginx/conf.d/", Typeflag: tar.TypeDir, Mode: 0o755},
+	})
+	if err := ScanChangesWithDirs(bytes.NewReader(good), []string{"/etc/nginx/conf.d/default.conf"}, []string{"/etc/nginx/conf.d"}); err != nil {
+		t.Fatalf("精确目录头与声明子文件应通过校验：%v", err)
+	}
+	// 不允许借 exactDirs 偷偷夹带未声明的兄弟文件
+	sneaky := makeTar([]tar.Header{
+		{Name: "etc/nginx/conf.d/default.conf", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2},
+		{Name: "etc/nginx/conf.d/evil.conf", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2},
+		{Name: "etc/nginx/conf.d/", Typeflag: tar.TypeDir, Mode: 0o755},
+	})
+	if err := ScanChangesWithDirs(bytes.NewReader(sneaky), []string{"/etc/nginx/conf.d/default.conf"}, []string{"/etc/nginx/conf.d"}); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("exactDirs 绝不能放行未声明的兄弟文件：%v", err)
+	}
+}

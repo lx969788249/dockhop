@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -66,11 +67,17 @@ func FileHeader(path string, info fs.FileInfo, link string) (*tar.Header, error)
 //   - 硬链接只能指向包里的普通文件；同一个路径不能出现两次（目录除外）。
 //
 // 软链接本身原样保留，指向哪里（外部、悬空、循环）都不跟随。
-func ScanArchive(r io.Reader, roots ...string) error { return scan(r, roots, true) }
+func ScanArchive(r io.Reader, roots ...string) error { return scan(r, roots, nil, true) }
 
 // ScanChanges 和 ScanArchive 一样，只是不要求每个根都在包里、也允许根是软链接
 // （容器里改动的路径：打包时可能已经被删掉，也可能本身就是软链接）。
-func ScanChanges(r io.Reader, roots ...string) error { return scan(r, roots, false) }
+func ScanChanges(r io.Reader, roots ...string) error { return scan(r, roots, nil, false) }
+
+// ScanChangesWithDirs 在 ScanChanges 基础上，额外允许 exactDirs 中精确匹配的目录头（仅限 TypeDir），
+// 用来放行仅保留父目录权限/属主元数据的目录项，绝不放行这些父目录下的任意未声明文件。
+func ScanChangesWithDirs(r io.Reader, roots, exactDirs []string) error {
+	return scan(r, roots, exactDirs, false)
+}
 
 // TarEOFChecker 跟踪 tar 底层读取的字节数和最后 512 字节：Go 的 tar.NewReader 在成员边界提前
 // 遇到 io.EOF 时也会安静地返回 io.EOF，靠它核验流确实读到了至少一个全零结束块，避免截断归档蒙混过关。
@@ -117,11 +124,27 @@ func (c *TarEOFChecker) EndedWithZeroBlock(afterData int64) bool {
 	return true
 }
 
-func scan(r io.Reader, roots []string, rootsMustExist bool) error {
-	roots = append([]string(nil), roots...)
-	for i, root := range roots {
-		roots[i] = strings.Trim(path.Clean("/"+root), "/")
+func cleanRoots(list []string) []string {
+	out := make([]string, len(list))
+	for i, root := range list {
+		out[i] = strings.Trim(path.Clean("/"+root), "/")
 	}
+	return out
+}
+
+func allowedMember(name string, typeflag byte, roots, exactDirs []string) bool {
+	if len(roots) == 0 && len(exactDirs) == 0 {
+		return true
+	}
+	if underAny(name, roots) {
+		return true
+	}
+	return typeflag == tar.TypeDir && slices.Contains(exactDirs, name)
+}
+
+func scan(r io.Reader, roots, exactDirs []string, rootsMustExist bool) error {
+	roots = cleanRoots(roots)
+	exactDirs = cleanRoots(exactDirs)
 	kinds := map[string]byte{}
 	links := map[string]string{}
 	trk := NewTarEOFChecker(r)
@@ -143,7 +166,7 @@ func scan(r io.Reader, roots []string, rootsMustExist bool) error {
 		if err != nil {
 			return err
 		}
-		if len(roots) > 0 && !underAny(name, roots) {
+		if !allowedMember(name, h.Typeflag, roots, exactDirs) {
 			return fmt.Errorf("%w：%q 不在 %s 下面", ErrUnsafe, h.Name, strings.Join(roots, "、"))
 		}
 		if name == "" && h.Typeflag != tar.TypeDir {

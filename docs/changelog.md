@@ -4,7 +4,7 @@
 
 ## v1.3.5
 
-依据 `v1.3.4` 独立复审结果，集中修复远端共享存储卷防回灌、Compose 挂载最终硬核对、同名容器替换不可变 ID 绑定、回滚网络重连吞错、部分提交恢复残留保护、Docker 单次控制超时与源机按 `depends_on` 恢复、多平台镜像变体核对、可写层父目录权限保留及 Worker 升级脚本/探活校验，并简化日志上传后的感谢提示文案。发布前结构体检（`internal/codecheck`）：1008 个函数，认知复杂度中位 3 / 95% 20 / 99% 33 / 最大 64，最深嵌套 4 层，例外表仍仅保留原有 `spec Rebuild.Build`（零新增）。
+依据 `v1.3.4` 独立复审结果，集中修复远端共享存储卷防回灌、Compose 挂载最终硬核对、同名容器替换不可变 ID 绑定、回滚网络重连吞错、部分提交恢复残留保护、Docker 单次控制超时与源机按 `depends_on` 恢复、多平台镜像变体核对、可写层父目录权限保留及 Worker 升级脚本/探活校验，并简化日志上传后的感谢提示文案。发布前结构体检（`internal/codecheck`）：1011 个函数，认知复杂度中位 3 / 95% 20 / 99% 33 / 最大 64，最深嵌套 4 层，例外表仍仅保留原有 `spec Rebuild.Build`（零新增）。
 
 - 修复（P0）：新增 `spec.IsRemoteVolume` 统一识别 `local` 外部网络文件系统（如 NFS/CIFS）及非 `local` 卷插件。预检改为需人工确认的 `volume_remote`（`--yes` 绝不静默放行），迁入执行端 `restoreVolume` fail-closed 拦截未经确认的远端共享卷；仅在用户明确选择 `AttachVolumes` 时创建目标卷登记且绝不向共享存储回灌旧快照（回滚仅移除目标卷登记），彻底避免新机覆写源机正在使用的共享存储数据。
 - 修复（P0）：补全 Compose 挂载校验的全部盲区——`compose.VolumeMount` 与 `docker.Mount`/`HostConfig.Mounts` 补齐 `subpath` 与读写模式；源端 `mountDrift`（结合镜像 `Config.Volumes` 区分 Dockerfile 匿名卷）与目标端 `checkProjectMountsAt` 改为双向比对，拦截删挂载、新增挂载、子路径 `tenant-a → tenant-b` 及绑定目录变更；`createProject` 在项目文件合并进真实目录后复核一次配置（拦住目标目录残留 `.env` 污染），并在 `up --no-start` 创建出容器后、回填匿名卷与启动前，通过 `verifyCreatedMounts` 直接双向核对 Docker 实际挂载（同时兜底 legacy Compose v1 与 `Services` 解析失败路径）。
