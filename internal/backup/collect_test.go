@@ -478,3 +478,47 @@ func TestRecheckDetectsLiveContainerMutation(t *testing.T) {
 		t.Fatalf("同 ID 在线修改内存/重启策略/网络时 recheck 必须返回 errChanged：%v", err)
 	}
 }
+
+// 源端 confirmDrift 与目标端挂载硬校验保持同一口径：
+// 1. 存在挂载漂移（卷 A → 卷 B）时，无论交互（即使用户选第 2 项）还是非交互都必须在停机前直接拦截；
+// 2. 仅镜像或环境变量漂移时，仍允许用户确认按现在的文件启动（非交互警告后继续）。
+func TestConfirmDriftBlocksMountDriftAllowsConfigDrift(t *testing.T) {
+	mountCol := &collected{projects: []*projectInfo{{
+		u:          &unit{project: "demo", workingDir: "/opt/demo"},
+		mountDrift: []string{"app（/data：由数据卷 vol_a 变为数据卷 vol_b）"},
+	}}}
+	// 非交互：直接拦截
+	rNonInt := testRun(t, Deps{}, Options{})
+	if err := rNonInt.confirmDrift(mountCol); err == nil || !strings.Contains(err.Error(), "vol_b") {
+		t.Fatalf("非交互模式遇到挂载漂移必须直接拦截：%v", err)
+	}
+	// 交互（输入 "2\n" 试图选择继续）：仍直接拦截且绝不询问
+	var out bytes.Buffer
+	rInt := testRun(t, Deps{
+		Screen: ui.New(&out, false, nil),
+		Prompt: ui.NewPrompter(strings.NewReader("2\n"), &out),
+	}, Options{})
+	if err := rInt.confirmDrift(mountCol); err == nil || !strings.Contains(err.Error(), "vol_b") {
+		t.Fatalf("交互模式遇到挂载漂移必须直接拦截而非提供不可兑现的选择：%v", err)
+	}
+	if strings.Contains(out.String(), "仍然迁移") {
+		t.Fatalf("挂载漂移不应再展示“仍然迁移”选项：%s", out.String())
+	}
+
+	// 仅镜像/环境变量漂移：非交互警告并放行，交互选 2 放行
+	cfgCol := &collected{projects: []*projectInfo{{
+		u:     &unit{project: "demo", workingDir: "/opt/demo"},
+		drift: []string{"app（镜像不一致）"},
+	}}}
+	if err := rNonInt.confirmDrift(cfgCol); err != nil {
+		t.Fatalf("仅镜像/环境变量漂移在非交互模式应警告并继续：%v", err)
+	}
+	out.Reset()
+	rInt2 := testRun(t, Deps{
+		Screen: ui.New(&out, false, nil),
+		Prompt: ui.NewPrompter(strings.NewReader("2\n"), &out),
+	}, Options{})
+	if err := rInt2.confirmDrift(cfgCol); err != nil {
+		t.Fatalf("仅镜像/环境变量漂移在用户选择继续时应放行：%v", err)
+	}
+}

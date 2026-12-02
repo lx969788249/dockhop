@@ -2,6 +2,8 @@ package restore
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -157,15 +159,8 @@ func (r *migrate) restoreVolume(ctx context.Context, v bundle.Volume) error {
 	if err := r.prepareVolume(ctx, v.Name, cur, meta.Driver, meta.Options, meta.Labels, existed, dev, devExisted); err != nil {
 		return err
 	}
-	rc := bundle.OpenStream(r.pkg.dataDir, "volumes/"+v.Name, v.Parts)
 	p := s.StartProgress("卷 "+v.Name, v.Bytes, "")
-	var werr error
-	if mustClear(v.Name, existed || devExisted) {
-		werr = r.volumes(ctx).replace(ctx, v.Name, io.TeeReader(rc, p))
-	} else {
-		werr = r.volumes(ctx).write(ctx, v.Name, io.TeeReader(rc, p))
-	}
-	rc.Close()
+	werr := r.writeVolumeStream(ctx, v, v.Name, mustClear(v.Name, existed || devExisted), p)
 	p.Done(werr)
 	if werr == nil && r.Test.Fails("volume:"+v.Name) {
 		werr = errors.New("（测试）模拟写入失败")
@@ -174,6 +169,35 @@ func (r *migrate) restoreVolume(ctx context.Context, v bundle.Volume) error {
 		return &ui.Failure{Reason: "数据卷 " + v.Name + " 写入失败", Err: werr, Hint: "执行 df -h 检查磁盘空间"}
 	}
 	_ = os.RemoveAll(filepath.Join(r.pkg.dataDir, "volumes", v.Name))
+	return nil
+}
+
+// writeVolumeStream 流式把迁移包里数据卷 v 的归档写入目标卷 target，并在同一遍读取中核对流 SHA-256 与源端清单一致。
+func (r *migrate) writeVolumeStream(ctx context.Context, v bundle.Volume, target string, clear bool, progress io.Writer) error {
+	rc := bundle.OpenStream(r.pkg.dataDir, "volumes/"+v.Name, v.Parts)
+	defer rc.Close()
+	sum := sha256.New()
+	tee := io.TeeReader(rc, sum)
+	var src io.Reader = tee
+	if progress != nil {
+		src = io.TeeReader(tee, progress)
+	}
+	var err error
+	if clear {
+		err = r.volumes(ctx).replace(ctx, target, src)
+	} else {
+		err = r.volumes(ctx).write(ctx, target, src)
+	}
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, tee)
+	if v.Stats != nil {
+		if v.Stats.Digest != "" && hex.EncodeToString(sum.Sum(nil)) != v.Stats.Digest {
+			return fmt.Errorf("数据卷 %s 写入时的归档校验和与源端清单不一致", v.Name)
+		}
+		r.out.verified.addVolume(*v.Stats)
+	}
 	return nil
 }
 
@@ -302,9 +326,12 @@ func (r *migrate) restoreBind(ctx context.Context, b bundle.Bind) error {
 	defer os.RemoveAll(swap.stage)
 	rc := bundle.OpenStream(r.pkg.dataDir, "binds/"+b.ID, b.Parts)
 	p := r.Screen.StartProgress("目录 "+ui.ShortPath(b.Path), b.Bytes, "")
-	lost, err := bundle.ExtractTree(io.TeeReader(rc, p), swap.stage)
+	lost, stats, err := bundle.ExtractTreeWithStats(io.TeeReader(rc, p), swap.stage)
 	rc.Close()
 	p.Done(err)
+	if err == nil && b.Stats != nil && !b.Stats.Equal(stats) {
+		err = fmt.Errorf("目录 %s 解压时的清点结果与源端清单不一致", b.Path)
+	}
 	if err == nil && r.Test.Fails("bind:"+b.Path) {
 		err = errors.New("（测试）模拟写入失败")
 	}
@@ -321,6 +348,9 @@ func (r *migrate) restoreBind(ctx context.Context, b bundle.Bind) error {
 	}
 	if err := r.swapIn(swap, staged); err != nil {
 		return err
+	}
+	if b.Stats != nil {
+		r.out.verified.addBind(stats)
 	}
 	_ = os.RemoveAll(filepath.Join(r.pkg.dataDir, "binds", b.ID))
 	for _, l := range b.AllLinks() {

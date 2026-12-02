@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -40,6 +41,11 @@ func (r *run) pack(ctx context.Context, col *collected, link crypto.Link, path s
 		return nil, 0, "", &ui.Failure{Reason: "无法创建迁移包", Err: err}
 	}
 	m := r.newManifest(ctx)
+	if len(col.systemOnly) > 0 {
+		sys := append([]string(nil), col.systemOnly...)
+		slices.Sort(sys)
+		m.SystemOnly = slices.Compact(sys)
+	}
 	if err := addConfigs(w, m, col); err != nil {
 		return nil, 0, "", &ui.Failure{Reason: "写入迁移包失败", Err: err}
 	}
@@ -108,9 +114,11 @@ func (r *run) packData(ctx context.Context, w *bundle.Writer, m *bundle.Manifest
 		return err
 	}
 	downStart := time.Now()
-	if err := r.stopSources(ctx, col); err != nil {
+	forced, err := r.stopSources(ctx, col)
+	if err != nil {
 		return err
 	}
+	m.ForceStopped = forced
 	changes, err := r.packContainers(ctx, w, m, col)
 	if err != nil {
 		return err
@@ -135,8 +143,8 @@ func (r *run) packData(ctx context.Context, w *bundle.Writer, m *bundle.Manifest
 }
 
 // stopSources 停下要打包的容器和与它们共用数据的容器（col.shared），按依赖分批（见 stopWaves）。
-// 先登记再停，程序在任何时候被强制结束，下次运行都能恢复它们。
-func (r *run) stopSources(ctx context.Context, col *collected) error {
+// 先登记再停，程序在任何时候被强制结束，下次运行都能恢复它们。返回停止超时被强杀的容器名。
+func (r *run) stopSources(ctx context.Context, col *collected) ([]string, error) {
 	s := r.Screen
 	var stopList []StoppedContainer
 	var waves [][]StoppedContainer
@@ -161,17 +169,18 @@ func (r *run) stopSources(ctx context.Context, col *collected) error {
 		}
 	}
 	if len(stopList) == 0 {
-		return nil
+		return nil, nil
 	}
 	if err := writeStopped(r.Home, r.engineID, stopList); err != nil {
-		return &ui.Failure{Reason: "无法写入停机记录，为了安全没有停止任何容器", Err: err, Hint: "检查 " + r.Home + " 是否可写"}
+		return nil, &ui.Failure{Reason: "无法写入停机记录，为了安全没有停止任何容器", Err: err, Hint: "检查 " + r.Home + " 是否可写"}
 	}
 	r.stopped, r.toRestore = stopList, len(stopList)
-	if err := stopContainers(ctx, r.Docker, waves, s); err != nil {
-		return &ui.Failure{Err: err, Hint: "执行 docker ps 检查容器状态"}
+	forced, err := stopContainers(ctx, r.Docker, waves, s)
+	if err != nil {
+		return nil, &ui.Failure{Err: err, Hint: "执行 docker ps 检查容器状态"}
 	}
 	r.Test.PauseAt(ctx, r.Home, "after-stop")
-	return nil
+	return forced, nil
 }
 
 // resumeSources 在数据都已经打包之后立即恢复停下的源容器：后面的镜像导出、压缩和下载都不需要停机。
@@ -232,8 +241,8 @@ func (r *run) packContainers(ctx context.Context, w *bundle.Writer, m *bundle.Ma
 }
 
 // packVolumes 打包选中的数据卷，记进清单。返回打包的大小。
-// 边打包边校验卷的 tar 完整性（见 verifyVolumeTar）：Docker 归档流在成员边界提前断开时，
-// 旧服务器当场报错，绝不生成可交付的残缺迁移包。
+// 边打包边校验卷的 tar 完整性并统计文件清点与流摘要（见 addVerifiedStream）：Docker 归档流在成员边界
+// 提前断开时，旧服务器当场报错，绝不生成可交付的残缺迁移包。
 func (r *run) packVolumes(ctx context.Context, w *bundle.Writer, m *bundle.Manifest, col *collected) (int64, error) {
 	var packed int64
 	for i, v := range col.volumes {
@@ -241,50 +250,65 @@ func (r *run) packVolumes(ctx context.Context, w *bundle.Writer, m *bundle.Manif
 		if err != nil {
 			return 0, &ui.Failure{Err: err}
 		}
-		parts, n, err := r.packVolumeStream(w, v, rc)
+		parts, n, stats, err := r.addVerifiedStream(w, "volumes/"+v.name, "卷 "+displayVolume(v), rc, max(v.bytes, 0), "dockhop-data")
 		rc.Close()
 		if err != nil {
 			return 0, &ui.Failure{Reason: "打包数据卷 " + displayVolume(v) + " 失败", Err: err}
 		}
 		packed += n
-		m.Volumes = append(m.Volumes, bundle.Volume{Name: v.name, Driver: v.driver, Anonymous: v.anonymous, Bytes: n, Parts: parts})
+		st := stats
+		m.Volumes = append(m.Volumes, bundle.Volume{Name: v.name, Driver: v.driver, Anonymous: v.anonymous, Bytes: n, Parts: parts, Stats: &st})
 	}
 	return packed, nil
 }
 
-// packVolumeStream 流式把卷归档写入迁移包，同时复用 bundle.ScanArchive 校验整个 tar 流的完整性
-// （包含 tar 结束标记与成员安全），不额外落盘、不二次读取。
-func (r *run) packVolumeStream(w *bundle.Writer, v *volumeInfo, rc io.Reader) (int, int64, error) {
+// addVerifiedStream 流式把 tar 归档写入迁移包，同时复用 bundle.ScanArchiveWithStats 校验整个 tar 流的
+// 完整性（包含 tar 结束标记与成员安全）并计算条目数、普通文件数、文件字节数与流 SHA-256，不额外落盘、不二次读取。
+func (r *run) addVerifiedStream(w *bundle.Writer, prefix, label string, rc io.Reader, est int64, roots ...string) (int, int64, bundle.ArchiveStats, error) {
+	type scanRes struct {
+		stats bundle.ArchiveStats
+		err   error
+	}
 	pr, pw := io.Pipe()
-	scanDone := make(chan error, 1)
+	scanDone := make(chan scanRes, 1)
 	go func() {
-		err := bundle.ScanArchive(pr, "dockhop-data")
+		stats, err := bundle.ScanArchiveWithStats(pr, roots...)
 		if err != nil {
 			pr.CloseWithError(err)
 		} else {
 			_, _ = io.Copy(io.Discard, pr)
 			pr.Close()
 		}
-		scanDone <- err
+		scanDone <- scanRes{stats: stats, err: err}
 	}()
-	parts, n, err := r.addStream(w, "volumes/"+v.name, "卷 "+displayVolume(v), io.TeeReader(rc, pw), max(v.bytes, 0))
+	parts, n, err := r.addStream(w, prefix, label, io.TeeReader(rc, pw), est)
 	pw.CloseWithError(err)
-	scanErr := <-scanDone
+	res := <-scanDone
 	if err != nil {
-		return parts, n, err
+		return parts, n, bundle.ArchiveStats{}, err
 	}
-	return parts, n, scanErr
+	return parts, n, res.stats, res.err
 }
 
 // packHost 打包宿主机上的数据（见 hostRoots），把挂载的目录和 Compose 项目记进清单，连同每一份分了
-// 几段。返回打包的大小。
+// 几段以及挂载目录的归档清点摘要。返回打包的大小。
 func (r *run) packHost(ctx context.Context, w *bundle.Writer, m *bundle.Manifest, col *collected) (int64, error) {
 	var packed int64
 	parts := map[string]int{}
+	stats := map[string]bundle.ArchiveStats{}
 	for _, root := range col.hostRoots() {
 		excludes := append(append([]string(nil), root.excludes...), r.ownDirs(root.paths...)...)
 		rc := hostTar{ctx: ctx, roots: root.paths, base: root.base, excludes: excludes, bigLimit: root.bigLimit, logf: r.Log.Printf}.stream()
-		n, size, err := r.addStream(w, root.stream, root.label, rc, root.bytes)
+		var n int
+		var size int64
+		var err error
+		if root.verifyRoot != "" {
+			var st bundle.ArchiveStats
+			n, size, st, err = r.addVerifiedStream(w, root.stream, root.label, rc, root.bytes, root.verifyRoot)
+			stats[root.stream] = st
+		} else {
+			n, size, err = r.addStream(w, root.stream, root.label, rc, root.bytes)
+		}
 		rc.Close()
 		if err != nil {
 			return 0, &ui.Failure{Reason: root.fail, Err: err}
@@ -293,7 +317,12 @@ func (r *run) packHost(ctx context.Context, w *bundle.Writer, m *bundle.Manifest
 		packed += size
 	}
 	for _, b := range col.binds {
-		m.Binds = append(m.Binds, bundle.Bind{ID: b.id, Path: b.path, Link: b.link(), Links: b.links, Dir: b.dir, Bytes: b.bytes, Parts: parts[bindStream(b)]})
+		var st *bundle.ArchiveStats
+		if got, ok := stats[bindStream(b)]; ok {
+			cp := got
+			st = &cp
+		}
+		m.Binds = append(m.Binds, bundle.Bind{ID: b.id, Path: b.path, Link: b.link(), Links: b.links, Dir: b.dir, Bytes: b.bytes, Parts: parts[bindStream(b)], Stats: st})
 	}
 	for _, p := range col.projects {
 		mp := bundle.Project{Name: p.u.project, WorkingDir: p.u.workingDir, ConfigFiles: p.u.files, ConfigArgs: p.u.fileArgs,

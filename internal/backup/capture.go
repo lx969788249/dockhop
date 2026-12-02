@@ -105,52 +105,61 @@ func addProjectDeps(p *projectInfo, onEdge func(it, dep *item), needsOf func(com
 }
 
 // stopContainers 按批停止容器（同一批同时停，各自用自己的停止等待时间），
-// 并逐个确认确实停了。
-func stopContainers(ctx context.Context, dc *docker.Client, waves [][]StoppedContainer, screen *ui.Screen) error {
+// 并逐个确认确实停了；返回停止超时被强杀（退出码 137 或 OOM）的容器名列表。
+func stopContainers(ctx context.Context, dc *docker.Client, waves [][]StoppedContainer, screen *ui.Screen) ([]string, error) {
 	total := 0
 	for _, w := range waves {
 		total += len(w)
 	}
 	var done atomic.Int32
+	var forced []string
 	for _, wave := range waves {
 		errs := make([]error, len(wave))
+		waveForced := make([]bool, len(wave))
 		var wg sync.WaitGroup
 		for i, c := range wave {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				errs[i] = stopOne(ctx, dc, c, screen)
+				waveForced[i], errs[i] = stopOne(ctx, dc, c, screen)
 				screen.Count("停止容器", int(done.Add(1)), total, c.Name)
 			}()
 		}
 		wg.Wait()
 		if err := errors.Join(errs...); err != nil {
-			return err
+			return nil, err
+		}
+		for i, f := range waveForced {
+			if f {
+				forced = append(forced, wave[i].Name)
+			}
 		}
 	}
-	return nil
+	slices.Sort(forced)
+	return forced, nil
 }
 
-func stopOne(ctx context.Context, dc *docker.Client, c StoppedContainer, screen *ui.Screen) error {
+func stopOne(ctx context.Context, dc *docker.Client, c StoppedContainer, screen *ui.Screen) (bool, error) {
 	if c.State == "paused" {
 		if err := dc.UnpauseContainer(ctx, c.ID); err != nil {
-			return fmt.Errorf("容器 %s 没能从暂停中恢复，无法停止：%v", c.Name, err)
+			return false, fmt.Errorf("容器 %s 没能从暂停中恢复，无法停止：%v", c.Name, err)
 		}
 	}
 	if err := dc.StopContainer(ctx, c.ID, nil); err != nil {
-		return fmt.Errorf("容器 %s 没能停止：%v", c.Name, err)
+		return false, fmt.Errorf("容器 %s 没能停止：%v", c.Name, err)
 	}
 	ct, _, err := dc.InspectContainer(ctx, c.ID)
 	if err != nil {
-		return fmt.Errorf("停止后读不到容器 %s 的状态：%v", c.Name, err)
+		return false, fmt.Errorf("停止后读不到容器 %s 的状态：%v", c.Name, err)
 	}
 	if ct.State.Running {
-		return fmt.Errorf("容器 %s 停止后仍在运行", c.Name)
+		return false, fmt.Errorf("容器 %s 停止后仍在运行", c.Name)
 	}
 	if ct.State.ExitCode == 137 || ct.State.OOMKilled {
 		screen.Warn("容器 %s 停止超时被强制结束（退出码 %d），若它使用了非崩溃安全的数据文件，迁入后请检查数据完整性", c.Name, ct.State.ExitCode)
+		return true, nil
 	}
-	return nil
+	return false, nil
 }
 
 // layerState 检查容器的镜像和可写层：moved 说明原来的镜像名为什么不能用（已经指向

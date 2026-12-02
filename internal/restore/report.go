@@ -7,9 +7,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lx969788249/dockhop/internal/bundle"
 	"github.com/lx969788249/dockhop/internal/transfer"
 	"github.com/lx969788249/dockhop/internal/ui"
 )
+
+const snapshotReminder = "提醒：本次迁移的是停机打包时刻的数据快照，旧服务器恢复运行后的新写入不会同步；请先在新服务器验证业务正常后再停用旧服务器"
 
 // 结果摘要：迁入成功、只迁入了一部分、失败或被中断时分别怎么说，并通知旧服务器结果（成功时
 // 它会自动结束，失败时继续提供下载，方便重试）。
@@ -162,6 +165,9 @@ func (r *run) report(ctx context.Context, end ending) error {
 	case success:
 		rep.Result = "✅ 迁入完成"
 		lines = append(lines, "迁入的服务："+sc.servicesText()+" · "+sc.countText())
+		if v := r.out.verified.line(); v != "" {
+			lines = append(lines, v)
+		}
 		if len(chk.done) > 0 {
 			lines = append(lines, "上次已经迁入："+strings.Join(chk.done, "、"))
 		}
@@ -174,6 +180,9 @@ func (r *run) report(ctx context.Context, end ending) error {
 		status.Message = "没能启动：" + labels(failed)
 	case end == endCommitted:
 		rep.Result = "⚠️ 服务和数据都已迁入，但清理没有完成"
+		if v := r.out.verified.line(); v != "" {
+			lines = append(lines, v)
+		}
 		lines = append(lines, "待清理的回滚资料："+r.rbDir)
 		status.Result = "success"
 	case r.out.rollbackDone && len(r.out.rollbackIssues) == 0:
@@ -204,6 +213,10 @@ func (r *run) report(ctx context.Context, end ending) error {
 	}
 	if chk != nil {
 		lines = append(lines, chk.d.Summary()...)
+	}
+	if success || end == endCommitted {
+		lines = append(lines, caveatLines(pkg, sc)...)
+		lines = append(lines, snapshotReminder)
 	}
 	if !success && downloaded {
 		if _, err := os.Stat(pkg.bundlePath); err == nil {
@@ -260,4 +273,69 @@ func (r *run) partialReportLines(ok, failed []*group, done []string) []string {
 		lines = append(lines, left)
 	}
 	return append(lines, "处理好问题后，用同一个链接重新迁入：已经迁入的会跳过，只迁入剩下的")
+}
+
+// line 把已核验的数据卷和挂载目录统计拼成一句摘要；没有经过清点核验的数据（如无状态容器或老版本迁移包）时为空。
+func (v verifiedData) line() string {
+	var parts []string
+	if v.volumes > 0 {
+		parts = append(parts, fmt.Sprintf("%d 个数据卷", v.volumes))
+	}
+	if v.binds > 0 {
+		parts = append(parts, fmt.Sprintf("%d 个挂载目录", v.binds))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("数据核验：已核对 %s（共 %d 个文件，%s）", strings.Join(parts, "、"), v.files, ui.HumanBytes(v.bytes))
+}
+
+// caveatLines 汇总迁入完成但仍需用户核查的注意事项（跳过的大文件、源机强杀、仅重建挂载的系统路径）。
+func caveatLines(pkg *bundleFiles, sc *scope) []string {
+	var lines []string
+	if sc != nil {
+		var skipped []string
+		for _, p := range sc.projects {
+			skipped = append(skipped, p.Skipped...)
+		}
+		if len(skipped) > 0 {
+			lines = append(lines, "⚠️ 未迁入的大文件（>100MB）："+ui.Names(skipped))
+		}
+	}
+	if pkg == nil || pkg.m == nil {
+		return lines
+	}
+	if forced := relevantForceStopped(pkg.m, sc); len(forced) > 0 {
+		lines = append(lines, "⚠️ 源机停机时超时被强杀（退出码 137）："+ui.Names(forced)+"，请核查其数据完整性")
+	}
+	if len(pkg.m.SystemOnly) > 0 {
+		lines = append(lines, "提示：宿主机系统路径仅重建挂载未覆盖内容："+ui.Names(pkg.m.SystemOnly))
+	}
+	return lines
+}
+
+// relevantForceStopped 返回本次迁入相关的被强杀容器：排除这次跳过的容器，保留实际迁入的容器以及
+// 与它们共用数据而被临时一起停止的其他源容器。
+func relevantForceStopped(m *bundle.Manifest, sc *scope) []string {
+	if len(m.ForceStopped) == 0 {
+		return nil
+	}
+	if sc == nil {
+		return m.ForceStopped
+	}
+	inManifest := make(map[string]bool, len(m.Containers))
+	for _, c := range m.Containers {
+		inManifest[c.Name] = true
+	}
+	migrated := make(map[string]bool, len(sc.items))
+	for _, it := range sc.items {
+		migrated[it.m.Name] = true
+	}
+	var out []string
+	for _, name := range m.ForceStopped {
+		if migrated[name] || !inManifest[name] {
+			out = append(out, name)
+		}
+	}
+	return out
 }

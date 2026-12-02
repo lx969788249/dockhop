@@ -783,7 +783,7 @@ exit 0
 	r := testRun(t, Deps{Home: root}, Options{})
 
 	// 1a. YAML 删掉了 /records 挂载：checkProject 必须拦下
-	if err := r.checkProject(context.Background(), tool, makeStageBundle(t, "demo"), sc, sc.projects[0]); err == nil || !strings.Contains(err.Error(), "已移除该挂载") {
+	if err := r.checkProject(context.Background(), tool, makeStageBundle(t, "demo"), sc, sc.projects[0]); err == nil || !strings.Contains(err.Error(), "已移除") {
 		t.Fatalf("YAML 删掉原命名卷挂载时 checkProject 必须拦下：%v", err)
 	}
 

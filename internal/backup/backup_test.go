@@ -140,7 +140,8 @@ func TestAdviceIsHint(t *testing.T) {
 	r := testRun(t, Deps{Docker: fake.Client()}, Options{})
 	web := &docker.Container{ID: "web-id", Name: "/web"}
 	web.State.Running = true
-	hintApart(t, "容器停不下", r.stopSources(context.Background(), &collected{sel: &selection{items: []*item{{c: web}}}}))
+	_, stopErr := r.stopSources(context.Background(), &collected{sel: &selection{items: []*item{{c: web}}}})
+	hintApart(t, "容器停不下", stopErr)
 	r.stopped = []StoppedContainer{{Name: "web", ID: "web-id", State: "running"}}
 	hintApart(t, "停下的容器恢复不了", r.resumeSources(context.Background(), time.Now()))
 }
@@ -307,12 +308,17 @@ func TestPackVolumeStreamRejectsTruncatedTar(t *testing.T) {
 				t.Fatal(err)
 			}
 			r := testRun(t, Deps{}, Options{})
-			_, _, err = r.packVolumeStream(bw, &volumeInfo{name: "data"}, tc.stream)
+			_, _, stats, err := r.addVerifiedStream(bw, "volumes/data", "卷 data", tc.stream, 0, "dockhop-data")
 			if tc.wantErr && err == nil {
 				t.Fatal("残缺卷归档必须报错")
 			}
-			if !tc.wantErr && err != nil {
-				t.Fatalf("完整卷归档不应报错：%v", err)
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("完整卷归档不应报错：%v", err)
+				}
+				if stats.Entries != 3 || stats.Files != 2 || stats.FileBytes != 10 || stats.Digest == "" {
+					t.Fatalf("完整卷归档清点摘要不对：%+v", stats)
+				}
 			}
 		})
 	}
@@ -324,5 +330,34 @@ func TestRunStepsRecoversPanic(t *testing.T) {
 	err := r.runSteps(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "内部错误") {
 		t.Fatalf("runSteps 应捕获 panic 并返回内部错误，实际：%v", err)
+	}
+}
+
+// 源机停机打包时若有容器因超时被强杀（退出码 137），stopSources 必须返回其名称供记入清单并在目标端提醒用户。
+func TestStopSourcesReturnsForceStopped(t *testing.T) {
+	fake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/containers/db-id/stop", "/containers/web-id/stop":
+			w.WriteHeader(http.StatusNoContent)
+		case "/containers/db-id/json":
+			io.WriteString(w, `{"Id":"db-id","Name":"/db","State":{"Running":false,"ExitCode":137}}`)
+		case "/containers/web-id/json":
+			io.WriteString(w, `{"Id":"web-id","Name":"/web","State":{"Running":false,"ExitCode":0}}`)
+		default:
+			http.NotFound(w, r)
+		}
+		return true
+	})
+	db := &docker.Container{ID: "db-id", Name: "/db"}
+	db.State.Running = true
+	web := &docker.Container{ID: "web-id", Name: "/web"}
+	web.State.Running = true
+	r := testRun(t, Deps{Docker: fake.Client()}, Options{})
+	forced, err := r.stopSources(context.Background(), &collected{sel: &selection{items: []*item{{c: db}, {c: web}}}})
+	if err != nil {
+		t.Fatalf("stopSources 不应报错：%v", err)
+	}
+	if len(forced) != 1 || forced[0] != "db" {
+		t.Fatalf("应只记录退出码 137 的 db，实际：%v", forced)
 	}
 }

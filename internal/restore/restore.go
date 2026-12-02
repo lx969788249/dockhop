@@ -149,6 +149,26 @@ type migrate struct {
 	noted   map[string]bool   // 已经在事务日志里记下原来指向的镜像名（见 noteTag）
 }
 
+// verifiedData 记录本次迁入实际写入并通过源端清点与流摘要核验的数据卷和宿主机挂载目录统计。
+type verifiedData struct {
+	volumes int
+	binds   int
+	files   int64
+	bytes   int64
+}
+
+func (v *verifiedData) addVolume(st bundle.ArchiveStats) {
+	v.volumes++
+	v.files += st.Files
+	v.bytes += st.FileBytes
+}
+
+func (v *verifiedData) addBind(st bundle.ArchiveStats) {
+	v.binds++
+	v.files += st.Files
+	v.bytes += st.FileBytes
+}
+
 // outcome 是一次迁入的结局：提交了没有、是不是只保留了一部分服务，撤销过迁入的内容没有、没能撤销和没能
 // 清理的地方。结果摘要（report）和迁移次数（ending）按它定。
 type outcome struct {
@@ -157,6 +177,7 @@ type outcome struct {
 	rollbackDone   bool
 	rollbackIssues []string
 	cleanupLeft    []string
+	verified       verifiedData
 }
 
 // Run 执行迁入。任何一步失败或被中断，都按事务日志回滚；不管结果如何，都会删掉临时文件和

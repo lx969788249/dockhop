@@ -2,6 +2,8 @@ package bundle
 
 import (
 	"archive/tar"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"io/fs"
@@ -60,6 +62,23 @@ func FileHeader(path string, info fs.FileInfo, link string) (*tar.Header, error)
 	return hdr, nil
 }
 
+// ArchiveStats 是单个 tar 数据流（数据卷或宿主机挂载目录）的清点摘要：
+// 源端边打包边统计记入清单，目标端在扫描与写入/解压同一份流时零额外磁盘重读地核对一致。
+type ArchiveStats struct {
+	Entries   int64  `json:"entries,omitempty"`    // 全部 tar 成员数（目录、文件、链接等）
+	Files     int64  `json:"files,omitempty"`      // 普通文件数
+	FileBytes int64  `json:"file_bytes,omitempty"` // 普通文件总字节数
+	Digest    string `json:"digest,omitempty"`     // 完整 tar 流 SHA-256（十六进制）
+}
+
+// Equal 比较两份归档清点摘要是否完全一致（仅在两方均带 Digest 时比对 Digest）。
+func (s ArchiveStats) Equal(other ArchiveStats) bool {
+	if s.Entries != other.Entries || s.Files != other.Files || s.FileBytes != other.FileBytes {
+		return false
+	}
+	return s.Digest == "" || other.Digest == "" || s.Digest == other.Digest
+}
+
 // ScanArchive 检查一个 tar 里的每个成员，在改动任何数据之前发现不安全的内容：
 //   - 路径必须是相对路径，不能有 ..，必须在某个 roots 下面（没有给 roots 时不限制）；
 //   - 不能通过软链接或普通文件“穿过去”写到别处（例如先放一个指向 /etc 的软链接 a，
@@ -67,16 +86,28 @@ func FileHeader(path string, info fs.FileInfo, link string) (*tar.Header, error)
 //   - 硬链接只能指向包里的普通文件；同一个路径不能出现两次（目录除外）。
 //
 // 软链接本身原样保留，指向哪里（外部、悬空、循环）都不跟随。
-func ScanArchive(r io.Reader, roots ...string) error { return scan(r, roots, nil, true) }
+func ScanArchive(r io.Reader, roots ...string) error {
+	_, err := scan(r, roots, nil, true)
+	return err
+}
+
+// ScanArchiveWithStats 执行与 ScanArchive 完全相同的安全与完整性检查，同时返回清点摘要与流 SHA-256。
+func ScanArchiveWithStats(r io.Reader, roots ...string) (ArchiveStats, error) {
+	return scan(r, roots, nil, true)
+}
 
 // ScanChanges 和 ScanArchive 一样，只是不要求每个根都在包里、也允许根是软链接
 // （容器里改动的路径：打包时可能已经被删掉，也可能本身就是软链接）。
-func ScanChanges(r io.Reader, roots ...string) error { return scan(r, roots, nil, false) }
+func ScanChanges(r io.Reader, roots ...string) error {
+	_, err := scan(r, roots, nil, false)
+	return err
+}
 
 // ScanChangesWithDirs 在 ScanChanges 基础上，额外允许 exactDirs 中精确匹配的目录头（仅限 TypeDir），
 // 用来放行仅保留父目录权限/属主元数据的目录项，绝不放行这些父目录下的任意未声明文件。
 func ScanChangesWithDirs(r io.Reader, roots, exactDirs []string) error {
-	return scan(r, roots, exactDirs, false)
+	_, err := scan(r, roots, exactDirs, false)
+	return err
 }
 
 // TarEOFChecker 跟踪 tar 底层读取的字节数和最后 512 字节：Go 的 tar.NewReader 在成员边界提前
@@ -142,64 +173,78 @@ func allowedMember(name string, typeflag byte, roots, exactDirs []string) bool {
 	return typeflag == tar.TypeDir && slices.Contains(exactDirs, name)
 }
 
-func scan(r io.Reader, roots, exactDirs []string, rootsMustExist bool) error {
+func scan(r io.Reader, roots, exactDirs []string, rootsMustExist bool) (ArchiveStats, error) {
 	roots = cleanRoots(roots)
 	exactDirs = cleanRoots(exactDirs)
 	kinds := map[string]byte{}
 	links := map[string]string{}
-	trk := NewTarEOFChecker(r)
+	sum := sha256.New()
+	trk := NewTarEOFChecker(io.TeeReader(r, sum))
 	tr := tar.NewReader(trk)
 	var afterData int64
+	var stats ArchiveStats
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
 			if !trk.EndedWithZeroBlock(afterData) {
-				return fmt.Errorf("%w：归档提前结束（缺少 tar 结束标记）", ErrUnsafe)
+				return ArchiveStats{}, fmt.Errorf("%w：归档提前结束（缺少 tar 结束标记）", ErrUnsafe)
 			}
+			_, _ = io.Copy(io.Discard, trk)
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("%w：数据读不了（%v）", ErrUnsafe, err)
+			return ArchiveStats{}, fmt.Errorf("%w：数据读不了（%v）", ErrUnsafe, err)
 		}
 		afterData = trk.BytesRead() + ((h.Size + 511) / 512 * 512)
 		name, err := memberPath(h.Name)
 		if err != nil {
-			return err
+			return ArchiveStats{}, err
 		}
 		if !allowedMember(name, h.Typeflag, roots, exactDirs) {
-			return fmt.Errorf("%w：%q 不在 %s 下面", ErrUnsafe, h.Name, strings.Join(roots, "、"))
+			return ArchiveStats{}, fmt.Errorf("%w：%q 不在 %s 下面", ErrUnsafe, h.Name, strings.Join(roots, "、"))
 		}
 		if name == "" && h.Typeflag != tar.TypeDir {
-			return fmt.Errorf("%w：根目录必须是目录", ErrUnsafe)
+			return ArchiveStats{}, fmt.Errorf("%w：根目录必须是目录", ErrUnsafe)
 		}
+		stats.Entries++
 		var kind byte
 		switch h.Typeflag {
 		case tar.TypeDir:
 			kind = 'd'
 		case tar.TypeReg:
 			kind = 'f'
+			stats.Files++
+			stats.FileBytes += h.Size
 		case tar.TypeSymlink:
 			if h.Linkname == "" || strings.ContainsRune(h.Linkname, 0) {
-				return fmt.Errorf("%w：软链接 %q 的目标为空", ErrUnsafe, h.Name)
+				return ArchiveStats{}, fmt.Errorf("%w：软链接 %q 的目标为空", ErrUnsafe, h.Name)
 			}
 			kind = 'l'
 		case tar.TypeLink:
 			target, err := memberPath(h.Linkname)
 			if err != nil {
-				return err
+				return ArchiveStats{}, err
 			}
 			kind = 'h'
 			links[name] = target
 		case tar.TypeFifo, tar.TypeChar, tar.TypeBlock:
 			kind = 's'
 		default:
-			return fmt.Errorf("%w：不支持的成员类型 %q（%s）", ErrUnsafe, h.Typeflag, h.Name)
+			return ArchiveStats{}, fmt.Errorf("%w：不支持的成员类型 %q（%s）", ErrUnsafe, h.Typeflag, h.Name)
 		}
 		if old, ok := kinds[name]; ok && !(old == 'd' && kind == 'd') {
-			return fmt.Errorf("%w：%q 出现了两次", ErrUnsafe, h.Name)
+			return ArchiveStats{}, fmt.Errorf("%w：%q 出现了两次", ErrUnsafe, h.Name)
 		}
 		kinds[name] = kind
 	}
+	if err := checkScanGraph(kinds, links, roots, rootsMustExist); err != nil {
+		return ArchiveStats{}, err
+	}
+	stats.Digest = hex.EncodeToString(sum.Sum(nil))
+	return stats, nil
+}
+
+func checkScanGraph(kinds map[string]byte, links map[string]string, roots []string, rootsMustExist bool) error {
 	for name := range kinds {
 		for p := path.Dir(name); p != "." && p != "/"; p = path.Dir(p) {
 			if k, ok := kinds[p]; ok && k != 'd' {
@@ -254,6 +299,12 @@ func memberPath(raw string) (string, error) {
 // 特殊文件、扩展属性和空洞（见 FileHeader）。不是 root 时没法改属主，按当前用户保存。dst 所在的文件系统
 // 不支持的扩展属性跳过，返回跳过了哪些。
 func ExtractTree(r io.Reader, dst string) (host.LostXattrs, error) {
+	lost, _, err := ExtractTreeWithStats(r, dst)
+	return lost, err
+}
+
+// ExtractTreeWithStats 解压 tar 到 dst，并在同一遍流式读取中统计条目数、普通文件数、文件总字节数与流 SHA-256。
+func ExtractTreeWithStats(r io.Reader, dst string) (host.LostXattrs, ArchiveStats, error) {
 	root := os.Geteuid() == 0
 	lost := host.LostXattrs{}
 	type dirMeta struct {
@@ -262,50 +313,57 @@ func ExtractTree(r io.Reader, dst string) (host.LostXattrs, error) {
 		mtime time.Time
 	}
 	var dirs []dirMeta
-	tr := tar.NewReader(r)
+	sum := sha256.New()
+	trSrc := io.TeeReader(r, sum)
+	tr := tar.NewReader(trSrc)
+	var stats ArchiveStats
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
+			_, _ = io.Copy(io.Discard, trSrc)
 			break
 		}
 		if err != nil {
-			return nil, wrapCorrupt(err)
+			return nil, ArchiveStats{}, wrapCorrupt(err)
 		}
 		name, err := memberPath(h.Name)
 		if err != nil {
-			return nil, err
+			return nil, ArchiveStats{}, err
 		}
+		stats.Entries++
 		p := filepath.Join(dst, filepath.FromSlash(name))
 		if name != "" {
 			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-				return nil, err
+				return nil, ArchiveStats{}, err
 			}
 		}
 		mode := os.FileMode(h.Mode & 0o777)
 		switch h.Typeflag {
 		case tar.TypeDir:
 			if err := os.MkdirAll(p, 0o700); err != nil {
-				return nil, err
+				return nil, ArchiveStats{}, err
 			}
 			dirs = append(dirs, dirMeta{p, h, h.ModTime})
 			continue
 		case tar.TypeReg:
+			stats.Files++
+			stats.FileBytes += h.Size
 			if err := writeFile(p, h, tr); err != nil {
-				return nil, err
+				return nil, ArchiveStats{}, err
 			}
 		case tar.TypeSymlink:
 			if err := os.Symlink(h.Linkname, p); err != nil {
-				return nil, err
+				return nil, ArchiveStats{}, err
 			}
 		case tar.TypeLink:
 			target, _ := memberPath(h.Linkname)
 			if err := os.Link(filepath.Join(dst, filepath.FromSlash(target)), p); err != nil {
-				return nil, err
+				return nil, ArchiveStats{}, err
 			}
 			continue
 		case tar.TypeFifo:
 			if err := unix.Mkfifo(p, uint32(mode)); err != nil {
-				return nil, err
+				return nil, ArchiveStats{}, err
 			}
 		case tar.TypeChar, tar.TypeBlock:
 			if !root {
@@ -316,22 +374,23 @@ func ExtractTree(r io.Reader, dst string) (host.LostXattrs, error) {
 				typ = unix.S_IFBLK
 			}
 			if err := unix.Mknod(p, typ|uint32(mode), int(unix.Mkdev(uint32(h.Devmajor), uint32(h.Devminor)))); err != nil {
-				return nil, err
+				return nil, ArchiveStats{}, err
 			}
 		default:
-			return nil, fmt.Errorf("%w：不支持的成员类型（%s）", ErrUnsafe, h.Name)
+			return nil, ArchiveStats{}, fmt.Errorf("%w：不支持的成员类型（%s）", ErrUnsafe, h.Name)
 		}
 		if err := lost.Note(applyMeta(p, h, root)); err != nil {
-			return nil, err
+			return nil, ArchiveStats{}, err
 		}
 	}
 	// 目录最后处理：往目录里放文件会改变它的修改时间，权限也可能不允许再写入。
 	for i := len(dirs) - 1; i >= 0; i-- {
 		if err := lost.Note(applyMeta(dirs[i].path, dirs[i].h, root)); err != nil {
-			return nil, err
+			return nil, ArchiveStats{}, err
 		}
 	}
-	return lost, nil
+	stats.Digest = hex.EncodeToString(sum.Sum(nil))
+	return lost, stats, nil
 }
 
 // writeFile 写出普通文件 p 的内容：有空洞的（见 FileHeader）全零的块不写。

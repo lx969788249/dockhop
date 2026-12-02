@@ -130,3 +130,57 @@ func TestHomeClash(t *testing.T) {
 		t.Fatalf("软链接在 DockHop 的目录里时应拦下：%+v", is)
 	}
 }
+
+// 解包后 scan 必须核对源端清单记录的数据卷/目录 ArchiveStats（条数、文件数、字节数与流 SHA-256）；
+// 老版本迁移包（Stats == nil）向后兼容放行。
+func TestScanRejectsArchiveStatsMismatch(t *testing.T) {
+	dir := t.TempDir()
+	var tb bytes.Buffer
+	tw := tar.NewWriter(&tb)
+	tw.WriteHeader(&tar.Header{Name: "dockhop-data/", Typeflag: tar.TypeDir, Mode: 0o755})
+	tw.WriteHeader(&tar.Header{Name: "dockhop-data/a.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: 5})
+	tw.Write([]byte("hello"))
+	tw.Close()
+	raw := tb.Bytes()
+	wantStats, err := bundle.ScanArchiveWithStats(bytes.NewReader(raw), "dockhop-data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	volDir := filepath.Join(dir, "volumes", "v")
+	if err := os.MkdirAll(volDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(volDir, "part-000001"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := testRun(t, Deps{}, Options{})
+
+	// 1. 清点完全匹配：放行
+	if err := r.scan(&bundleFiles{dataDir: dir, m: &bundle.Manifest{
+		Volumes: []bundle.Volume{{Name: "v", Parts: 1, Stats: &wantStats}},
+	}}); err != nil {
+		t.Fatalf("清点一致时不应报错：%v", err)
+	}
+	// 2. 老版本迁移包（Stats == nil）：放行
+	if err := r.scan(&bundleFiles{dataDir: dir, m: &bundle.Manifest{
+		Volumes: []bundle.Volume{{Name: "v", Parts: 1}},
+	}}); err != nil {
+		t.Fatalf("老版本无 Stats 清单应兼容放行：%v", err)
+	}
+	// 3. 文件数篡改：拒绝
+	wrongCount := wantStats
+	wrongCount.Files++
+	if err := r.scan(&bundleFiles{dataDir: dir, m: &bundle.Manifest{
+		Volumes: []bundle.Volume{{Name: "v", Parts: 1, Stats: &wrongCount}},
+	}}); err == nil || !strings.Contains(err.Error(), "数据清点") {
+		t.Fatalf("文件数不一致必须拒绝：%v", err)
+	}
+	// 4. 同大小但校验和篡改：拒绝
+	wrongDigest := wantStats
+	wrongDigest.Digest = strings.Repeat("f", 64)
+	if err := r.scan(&bundleFiles{dataDir: dir, m: &bundle.Manifest{
+		Volumes: []bundle.Volume{{Name: "v", Parts: 1, Stats: &wrongDigest}},
+	}}); err == nil || !strings.Contains(err.Error(), "校验和") {
+		t.Fatalf("流校验和不一致必须拒绝：%v", err)
+	}
+}

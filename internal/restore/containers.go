@@ -350,10 +350,7 @@ func (r *migrate) transplantAnonymousWith(ctx context.Context, it *citem, newID 
 			continue
 		}
 		r.Screen.Detail("匿名卷：%s 的 %s 沿用迁移过来的数据", it.m.Name, m.Destination)
-		rc := bundle.OpenStream(r.pkg.dataDir, "volumes/"+v.Name, v.Parts)
-		err := r.volumes(ctx).replace(ctx, target, rc)
-		rc.Close()
-		if err != nil {
+		if err := r.writeVolumeStream(ctx, v, target, true, nil); err != nil {
 			return fmt.Errorf("容器 %s 的匿名卷（%s）数据写入失败：%v", it.m.Name, m.Destination, err)
 		}
 	}
@@ -495,59 +492,20 @@ func (r *migrate) createProject(ctx context.Context, u *unit) error {
 	return nil
 }
 
-// verifyCreatedMounts 在容器创建后、回填匿名卷与启动之前，双向核对新容器的实际 Docker 挂载
-// （卷名、匿名/命名类型、子路径、绑定目录、读写模式及增删挂载）与旧服务器运行容器完全一致，
-// 兜底拦截 legacy Compose、目标目录残留 .env 或 YAML 删减挂载等所有配置漂移路径。
+// verifyCreatedMounts 在容器创建后、回填匿名卷与启动之前，复用 spec.CompareMounts 双向核对新容器与旧服务器运行容器的实际挂载。
 func verifyCreatedMounts(project string, it *citem, newC *docker.Container) error {
 	if it.c == nil || newC == nil {
 		return nil
 	}
-	src := mapMounts(it.c.Mounts)
-	dst := mapMounts(newC.Mounts)
-	for dest, sm := range src {
-		dm, ok := dst[dest]
-		if !ok {
-			return driftFailure(project, it.m.Service, dest, "新创建的容器缺少旧服务器原有的 "+actualMountLabel(sm, spec.ContainerMountSubpath(it.c, dest))+" 挂载")
-		}
-		if why := createdMountMismatch(dest, sm, it.c, dm, newC); why != "" {
-			return driftFailure(project, it.m.Service, dest, why)
-		}
-	}
-	for dest, dm := range dst {
-		if _, ok := src[dest]; !ok {
-			return driftFailure(project, it.m.Service, dest, "新创建的容器多出了旧服务器原本没有的 "+actualMountLabel(dm, spec.ContainerMountSubpath(newC, dest))+" 挂载")
-		}
+	mismatches := spec.CompareMounts(
+		spec.ContainerMounts(it.c),
+		spec.ContainerMounts(newC),
+		spec.MountCompareOpts{ExactRW: true},
+	)
+	if len(mismatches) > 0 {
+		return driftFailure(project, it.m.Service, mismatches[0].Target, mismatches[0].Detail)
 	}
 	return nil
-}
-
-func mapMounts(list []docker.Mount) map[string]docker.Mount {
-	out := make(map[string]docker.Mount, len(list))
-	for _, m := range list {
-		if m.Type == "volume" || m.Type == "bind" {
-			out[filepath.Clean(m.Destination)] = m
-		}
-	}
-	return out
-}
-
-func createdMountMismatch(dest string, sm docker.Mount, srcC *docker.Container, dm docker.Mount, dstC *docker.Container) string {
-	if sm.Type != dm.Type {
-		return fmt.Sprintf("挂载类型由 %s 变为 %s", sm.Type, dm.Type)
-	}
-	if sm.Type == "volume" {
-		srcAnon, dstAnon := spec.IsAnonymousVolume(sm.Name), spec.IsAnonymousVolume(dm.Name)
-		srcSub, dstSub := spec.ContainerMountSubpath(srcC, dest), spec.ContainerMountSubpath(dstC, dest)
-		if srcAnon != dstAnon || (!srcAnon && sm.Name != dm.Name) || srcSub != dstSub {
-			return fmt.Sprintf("由%s变为%s", actualMountLabel(sm, srcSub), actualMountLabel(dm, dstSub))
-		}
-	} else if !sameHostPath(sm.Source, dm.Source) {
-		return fmt.Sprintf("绑定目录由 %s 变为 %s", sm.Source, dm.Source)
-	}
-	if sm.RW != dm.RW {
-		return "读写模式与旧服务器不一致"
-	}
-	return ""
 }
 
 // replicas 是服务 svc 在旧服务器上的容器，按副本编号排好。

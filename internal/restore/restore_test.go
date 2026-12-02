@@ -1,6 +1,7 @@
 package restore
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"errors"
@@ -13,7 +14,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lx969788249/dockhop/internal/bundle"
 	"github.com/lx969788249/dockhop/internal/crypto"
+	"github.com/lx969788249/dockhop/internal/docker"
 	"github.com/lx969788249/dockhop/internal/docker/dockertest"
 	"github.com/lx969788249/dockhop/internal/host"
 	"github.com/lx969788249/dockhop/internal/ui"
@@ -236,5 +239,156 @@ func TestFailPoint(t *testing.T) {
 
 	if StepPoint(0) != "" || StepPoint(6) != "in:start" {
 		t.Errorf("StepPoint 异常：0=%q 6=%q", StepPoint(0), StepPoint(6))
+	}
+}
+
+// 迁入成功结果摘要必须输出：已核验数据统计、未迁入大文件、源机强杀容器（过滤掉本次未迁入的容器，但保留共用数据的源容器）、
+// 系统路径提示与快照切流提醒。
+func TestReportSuccessIncludesVerificationCaveatsAndSnapshotReminder(t *testing.T) {
+	var out bytes.Buffer
+	link, _ := crypto.NewLink("127.0.0.1", 1)
+	r := testRun(t, Deps{Screen: ui.New(&out, false, nil)}, Options{Link: link})
+	r.out.verified.addVolume(bundle.ArchiveStats{Files: 10, FileBytes: 4096})
+	r.out.verified.addBind(bundle.ArchiveStats{Files: 2, FileBytes: 1024})
+	r.at.chk = &checked{}
+	r.at.pkg = &bundleFiles{m: &bundle.Manifest{
+		Containers:   []bundle.Container{{Name: "db"}, {Name: "skipped-app"}},
+		ForceStopped: []string{"db", "skipped-app", "shared-worker"},
+		SystemOnly:   []string{"/etc/localtime"},
+	}}
+	r.at.sc = &scope{
+		items: []*citem{{m: bundle.Container{Name: "db", State: "running"}, c: &docker.Container{}}},
+		projects: []bundle.Project{{
+			Name:    "blog",
+			Skipped: []string{"/opt/blog/dump.sql"},
+		}},
+	}
+	if err := r.report(context.Background(), endSucceeded); err != nil {
+		t.Fatalf("成功报告不应返回错误：%v", err)
+	}
+	got := out.String()
+	for _, want := range []string{
+		"数据核验：已核对 1 个数据卷、1 个挂载目录（共 12 个文件，5KB）",
+		"⚠️ 未迁入的大文件（>100MB）：/opt/blog/dump.sql",
+		"⚠️ 源机停机时超时被强杀（退出码 137）：db、shared-worker，请核查其数据完整性",
+		"提示：宿主机系统路径仅重建挂载未覆盖内容：/etc/localtime",
+		snapshotReminder,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("成功结果摘要缺少 %q：\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "skipped-app") {
+		t.Errorf("本次未迁入的容器不应出现在强杀提醒中：\n%s", got)
+	}
+}
+
+// restoreBind 在解压同一遍流中校验 ArchiveStats：一致时登记 verified 统计，不一致时中止写入且不落盘。
+func TestRestoreBindVerifiesArchiveStats(t *testing.T) {
+	root := t.TempDir()
+	dst := filepath.Join(root, "app-data")
+	rel := strings.TrimPrefix(dst, "/")
+	var tb bytes.Buffer
+	tw := tar.NewWriter(&tb)
+	tw.WriteHeader(&tar.Header{Name: rel + "/", Typeflag: tar.TypeDir, Mode: 0o755})
+	tw.WriteHeader(&tar.Header{Name: rel + "/ok.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: 4})
+	tw.Write([]byte("good"))
+	tw.Close()
+	raw := tb.Bytes()
+	wantStats, err := bundle.ScanArchiveWithStats(bytes.NewReader(raw), rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dataDir, "binds", "b1"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "binds", "b1", "part-000001"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 校验和篡改：拒绝且目标目录未创建
+	badStats := wantStats
+	badStats.Digest = strings.Repeat("0", 64)
+	rBad := testRun(t, Deps{}, Options{})
+	mgBad, err := rBad.begin(nil, &checked{}, &bundleFiles{dataDir: dataDir}, &scope{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgBad.j.close()
+	if err := mgBad.restoreBind(context.Background(), bundle.Bind{ID: "b1", Path: dst, Dir: true, Parts: 1, Stats: &badStats}); err == nil || !strings.Contains(err.Error(), "清点结果") {
+		t.Fatalf("清点不一致时 restoreBind 必须报错：%v", err)
+	}
+	if _, err := os.Stat(dst); !os.IsNotExist(err) {
+		t.Fatalf("清点不一致时不应替换目标目录")
+	}
+
+	// 2. 清点一致：正常恢复并计入 verified 统计
+	rOK := testRun(t, Deps{}, Options{})
+	mgOK, err := rOK.begin(nil, &checked{}, &bundleFiles{dataDir: dataDir}, &scope{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgOK.j.close()
+	if err := mgOK.restoreBind(context.Background(), bundle.Bind{ID: "b1", Path: dst, Dir: true, Parts: 1, Stats: &wantStats}); err != nil {
+		t.Fatalf("清点一致时 restoreBind 不应报错：%v", err)
+	}
+	if mgOK.out.verified.binds != 1 || mgOK.out.verified.files != 1 || mgOK.out.verified.bytes != 4 {
+		t.Fatalf("verified 统计不对：%+v", mgOK.out.verified)
+	}
+}
+
+// writeVolumeStream 写入数据卷时同一遍流式校验 SHA-256：校验和一致时计入 verified，篡改时报错。
+func TestWriteVolumeStreamVerifiesDigest(t *testing.T) {
+	var tb bytes.Buffer
+	tw := tar.NewWriter(&tb)
+	tw.WriteHeader(&tar.Header{Name: "dockhop-data/", Typeflag: tar.TypeDir, Mode: 0o755})
+	tw.WriteHeader(&tar.Header{Name: "dockhop-data/db.dat", Typeflag: tar.TypeReg, Mode: 0o644, Size: 6})
+	tw.Write([]byte("123456"))
+	tw.Close()
+	raw := tb.Bytes()
+	wantStats, err := bundle.ScanArchiveWithStats(bytes.NewReader(raw), "dockhop-data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dataDir, "volumes", "vol1"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "volumes", "vol1", "part-000001"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/images/json":
+			io.WriteString(w, `[{"Id":"sha256:1","RepoTags":["alpine:latest"]}]`)
+		case r.Method == http.MethodPost && r.URL.Path == "/containers/create":
+			io.WriteString(w, `{"Id":"helper-1"}`)
+		case r.Method == http.MethodPut && r.URL.Path == "/containers/helper-1/archive":
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodDelete && r.URL.Path == "/containers/helper-1":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+		return true
+	})
+
+	badStats := wantStats
+	badStats.Digest = strings.Repeat("a", 64)
+	mgBad := testMigrate(t, Deps{Docker: fake.Client()}, Options{})
+	mgBad.pkg = &bundleFiles{dataDir: dataDir}
+	if err := mgBad.writeVolumeStream(context.Background(), bundle.Volume{Name: "vol1", Parts: 1, Stats: &badStats}, "vol1", false, nil); err == nil || !strings.Contains(err.Error(), "校验和") {
+		t.Fatalf("卷流校验和不一致必须报错：%v", err)
+	}
+
+	mgOK := testMigrate(t, Deps{Docker: fake.Client()}, Options{})
+	mgOK.pkg = &bundleFiles{dataDir: dataDir}
+	if err := mgOK.writeVolumeStream(context.Background(), bundle.Volume{Name: "vol1", Parts: 1, Stats: &wantStats}, "vol1", false, nil); err != nil {
+		t.Fatalf("卷流校验和一致不应报错：%v", err)
+	}
+	if mgOK.out.verified.volumes != 1 || mgOK.out.verified.files != 1 || mgOK.out.verified.bytes != 6 {
+		t.Fatalf("卷 verified 统计不对：%+v", mgOK.out.verified)
 	}
 }

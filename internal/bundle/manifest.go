@@ -35,18 +35,20 @@ const (
 
 // Manifest 是迁移包的清单。
 type Manifest struct {
-	Format     string      `json:"format"`
-	Version    int         `json:"version"`
-	CreatedAt  time.Time   `json:"created_at"`
-	DockHop    string      `json:"dockhop"`
-	Source     Source      `json:"source"`
-	Containers []Container `json:"containers"`
-	Projects   []Project   `json:"projects,omitempty"`
-	Networks   []string    `json:"networks,omitempty"`
-	Volumes    []Volume    `json:"volumes,omitempty"`
-	Binds      []Bind      `json:"binds,omitempty"`
-	Images     Images      `json:"images"`
-	ImageFiles []ImageFile `json:"image_files,omitempty"` // 单独提供的镜像文件（格式版本 2 起）
+	Format       string      `json:"format"`
+	Version      int         `json:"version"`
+	CreatedAt    time.Time   `json:"created_at"`
+	DockHop      string      `json:"dockhop"`
+	Source       Source      `json:"source"`
+	Containers   []Container `json:"containers"`
+	Projects     []Project   `json:"projects,omitempty"`
+	Networks     []string    `json:"networks,omitempty"`
+	Volumes      []Volume    `json:"volumes,omitempty"`
+	Binds        []Bind      `json:"binds,omitempty"`
+	Images       Images      `json:"images"`
+	ImageFiles   []ImageFile `json:"image_files,omitempty"`   // 单独提供的镜像文件（格式版本 2 起）
+	ForceStopped []string    `json:"force_stopped,omitempty"` // 源机停机打包时超时被强杀（退出码 137 / OOM）的容器名
+	SystemOnly   []string    `json:"system_only,omitempty"`   // 只重建挂载关系、未迁移内容的宿主机系统路径
 }
 
 // Source 是旧服务器的情况。迁入时用来判断哪些设置是旧服务器 Docker 自动填的默认值。
@@ -111,22 +113,24 @@ type Project struct {
 
 // Volume 是迁移的一个数据卷。
 type Volume struct {
-	Name      string `json:"name"`
-	Driver    string `json:"driver"`
-	Anonymous bool   `json:"anonymous,omitempty"`
-	Bytes     int64  `json:"bytes"`
-	Parts     int    `json:"parts"`
+	Name      string        `json:"name"`
+	Driver    string        `json:"driver"`
+	Anonymous bool          `json:"anonymous,omitempty"`
+	Bytes     int64         `json:"bytes"`
+	Parts     int           `json:"parts"`
+	Stats     *ArchiveStats `json:"stats,omitempty"` // 源端打包流清点与校验和，供目标端零重读核验
 }
 
 // Bind 是迁移的一个宿主机目录或文件。
 type Bind struct {
-	ID    string     `json:"id"`
-	Path  string     `json:"path"`            // 真实路径
-	Link  string     `json:"link,omitempty"`  // 挂载时用的一个指向 Path 的软链接（老版本只认这一个）
-	Links []BindLink `json:"links,omitempty"` // 挂载时用到的全部软链接（1.0.5 起）
-	Dir   bool       `json:"dir"`
-	Bytes int64      `json:"bytes"`
-	Parts int        `json:"parts"`
+	ID    string        `json:"id"`
+	Path  string        `json:"path"`            // 真实路径
+	Link  string        `json:"link,omitempty"`  // 挂载时用的一个指向 Path 的软链接（老版本只认这一个）
+	Links []BindLink    `json:"links,omitempty"` // 挂载时用到的全部软链接（1.0.5 起）
+	Dir   bool          `json:"dir"`
+	Bytes int64         `json:"bytes"`
+	Parts int           `json:"parts"`
+	Stats *ArchiveStats `json:"stats,omitempty"` // 源端打包流清点与校验和，供目标端零重读核验
 }
 
 // BindLink 是容器挂载时用的一个软链接：Link 指向 Target（就是 Path 或它里面的目录）。

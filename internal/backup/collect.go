@@ -84,18 +84,19 @@ type networkInfo struct {
 }
 
 type projectInfo struct {
-	u         *unit
-	excludes  []string                   // 项目目录里已经作为挂载目录迁移的路径
-	outside   []string                   // 项目目录以外被引用的文件
-	dirFiles  []string                   // sharedDir 时项目目录内实际打包的声明文件
-	sharedDir bool                       // 项目目录是共享/系统目录（如 /root、/opt、用户家目录），只打包 dirFiles
-	skipped   []string                   // 太大没有迁移的文件
-	drift     []string                   // 现在的文件和运行中的容器对不上的服务
-	services  map[string]compose.Service // 从当前配置文件展开的服务定义（含 depends_on）
-	dirBytes  int64
-	outBytes  int64
-	inBind    bool     // 项目目录本身在某个挂载目录里，随挂载目录迁移
-	check     []string // inBind 时另外打包的配置文件，迁入前检查用（见 compose.CheckFiles）
+	u          *unit
+	excludes   []string                   // 项目目录里已经作为挂载目录迁移的路径
+	outside    []string                   // 项目目录以外被引用的文件
+	dirFiles   []string                   // sharedDir 时项目目录内实际打包的声明文件
+	sharedDir  bool                       // 项目目录是共享/系统目录（如 /root、/opt、用户家目录），只打包 dirFiles
+	skipped    []string                   // 太大没有迁移的文件
+	mountDrift []string                   // 挂载配置和运行中的容器对不上的服务（停机前直接拦截，与目标端硬校验口径一致）
+	drift      []string                   // 仅镜像/环境变量和运行中的容器对不上的服务（停机前询问是否按新文件启动）
+	services   map[string]compose.Service // 从当前配置文件展开的服务定义（含 depends_on）
+	dirBytes   int64
+	outBytes   int64
+	inBind     bool     // 项目目录本身在某个挂载目录里，随挂载目录迁移
+	check      []string // inBind 时另外打包的配置文件，迁入前检查用（见 compose.CheckFiles）
 }
 
 type collected struct {
@@ -116,14 +117,15 @@ type collected struct {
 // 要从宿主机上打包什么只写在 hostRoots 这一处：打包（pack）、打包期间要一起停的容器（hostPaths）、估计的
 // 大小（dataBytes）都从它来。
 type hostRoot struct {
-	stream   string   // 迁移包里的名字（见 bindStream、projectStream）
-	label    string   // 进度里显示的
-	fail     string   // 打包失败时的说明
-	paths    []string // 要打包的路径（声明的写法）
-	base     string   // 打包后的名字从哪里算起："/"，或者 Compose 项目目录
-	excludes []string // 不打包的：已经作为挂载目录打包的子目录（DockHop 自己的目录打包时另外排除）
-	bigLimit int64    // 大于 0 时，超过它的文件不打包（Compose 项目目录）
-	bytes    int64    // 估计的大小
+	stream     string   // 迁移包里的名字（见 bindStream、projectStream）
+	label      string   // 进度里显示的
+	fail       string   // 打包失败时的说明
+	paths      []string // 要打包的路径（声明的写法）
+	base       string   // 打包后的名字从哪里算起："/"，或者 Compose 项目目录
+	excludes   []string // 不打包的：已经作为挂载目录打包的子目录（DockHop 自己的目录打包时另外排除）
+	bigLimit   int64    // 大于 0 时，超过它的文件不打包（Compose 项目目录）
+	bytes      int64    // 估计的大小
+	verifyRoot string   // 非空时边打包边做 tar 安全与清点校验（宿主机挂载目录用）
 }
 
 func bindStream(b *bindInfo) string { return "binds/" + b.id }
@@ -136,7 +138,7 @@ func (c *collected) hostRoots() []hostRoot {
 	var out []hostRoot
 	for _, b := range c.binds {
 		out = append(out, hostRoot{stream: bindStream(b), label: "目录 " + ui.ShortPath(b.path), fail: "打包目录 " + b.path + " 失败",
-			paths: []string{b.path}, base: "/", bytes: b.bytes})
+			paths: []string{b.path}, base: "/", bytes: b.bytes, verifyRoot: strings.TrimPrefix(b.path, "/")})
 	}
 	for _, p := range c.projects {
 		name := "Compose 项目 " + p.u.project
@@ -498,7 +500,10 @@ func collectProject(ctx context.Context, tool *compose.Tool, u *unit, binds []*b
 			p.services = services
 			for _, it := range u.items {
 				svc := it.c.Config.Labels[labelService]
-				if why := driftReasonWithImage(services[svc], it.c, imgVols[it.c.Image]); why != "" {
+				if md := mountDrift(services[svc].Volumes, it.c, imgVols[it.c.Image]); md != "" {
+					p.mountDrift = append(p.mountDrift, svc+"（"+md+"）")
+				}
+				if why := configDriftReason(services[svc], it.c); why != "" {
 					p.drift = append(p.drift, svc+"（"+why+"）")
 				}
 			}
@@ -838,11 +843,17 @@ func driftReason(svc compose.Service, c *docker.Container) string {
 }
 
 func driftReasonWithImage(svc compose.Service, c *docker.Container, imgVols map[string]struct{}) string {
-	if svc.Image != "" && svc.Image != c.Config.Image {
-		return "镜像 " + c.Config.Image + " → " + svc.Image
-	}
 	if md := mountDrift(svc.Volumes, c, imgVols); md != "" {
 		return md
+	}
+	return configDriftReason(svc, c)
+}
+
+// configDriftReason 只检查镜像与环境变量漂移（目标端允许按新配置文件启动）；
+// 挂载漂移由 mountDrift 单独判定并在源端直接拦截，确保源端给用户的选择与目标端规则一致。
+func configDriftReason(svc compose.Service, c *docker.Container) string {
+	if svc.Image != "" && svc.Image != c.Config.Image {
+		return "镜像 " + c.Config.Image + " → " + svc.Image
 	}
 	env := map[string]string{}
 	for _, e := range c.Config.Env {
@@ -865,102 +876,23 @@ func driftReasonWithImage(svc compose.Service, c *docker.Container, imgVols map[
 	return "环境变量 " + strings.Join(diff, "、")
 }
 
-// mountDrift 双向核对 Compose 配置声明与运行中容器的实际卷/目录挂载（含卷名、子路径、绑定目录、读写模式与增删挂载），
-// 防止配置与运行态漂移导致迁入后挂载错位、指向错误租户子目录或丢数据。
+// mountDrift 复用 spec.CompareMounts 双向核对 Compose 配置声明与运行中容器的实际卷/目录挂载。
 func mountDrift(declared []compose.VolumeMount, c *docker.Container, imgVols map[string]struct{}) string {
-	byDest := make(map[string]docker.Mount, len(c.Mounts))
-	for _, m := range c.Mounts {
-		if m.Type == "volume" || m.Type == "bind" {
-			byDest[filepath.Clean(m.Destination)] = m
-		}
-	}
-	declaredByDest := make(map[string]bool, len(declared))
-	var diffs []string
-	for _, vm := range declared {
-		if vm.Target == "" || (vm.Type != "volume" && vm.Type != "bind") {
-			continue
-		}
-		dest := filepath.Clean(vm.Target)
-		declaredByDest[dest] = true
-		cur, ok := byDest[dest]
-		if !ok {
-			diffs = append(diffs, dest+"（新增挂载）")
-			continue
-		}
-		if d := mountDiffDesc(dest, vm, cur, c); d != "" {
-			diffs = append(diffs, d)
-		}
-	}
-	if len(c.HostConfig.VolumesFrom) == 0 {
-		for dest, m := range byDest {
-			if declaredByDest[dest] {
-				continue
-			}
-			if m.Type == "volume" && spec.IsAnonymousVolume(m.Name) {
-				if imgVols == nil {
-					continue
-				}
-				if _, fromImage := imgVols[dest]; fromImage {
-					continue
-				}
-			}
-			diffs = append(diffs, dest+"（已移除挂载："+mountDesc(m)+"）")
-		}
-	}
-	if len(diffs) == 0 {
+	mismatches := spec.CompareMounts(
+		spec.ContainerMounts(c),
+		spec.ComposeMounts(declared, "", ""),
+		spec.MountCompareOpts{
+			IgnoreMissingAnon: true,
+			ImageVolumes:      imgVols,
+			SkipRemoved:       len(c.HostConfig.VolumesFrom) > 0,
+		},
+	)
+	if len(mismatches) == 0 {
 		return ""
 	}
-	sort.Strings(diffs)
+	diffs := make([]string, len(mismatches))
+	for i, mm := range mismatches {
+		diffs[i] = mm.Target + "（" + mm.Detail + "）"
+	}
 	return "挂载 " + strings.Join(diffs, "、")
-}
-
-func mountDiffDesc(dest string, vm compose.VolumeMount, cur docker.Mount, c *docker.Container) string {
-	if cur.Type != vm.Type {
-		return fmt.Sprintf("%s（%s → %s）", dest, mountDesc(cur), composeMountDesc(vm))
-	}
-	if vm.Type == "volume" {
-		wantAnon := vm.Volume == ""
-		curAnon := spec.IsAnonymousVolume(cur.Name)
-		wantSub := vm.Subpath()
-		curSub := spec.ContainerMountSubpath(c, dest)
-		if wantAnon != curAnon || (!wantAnon && cur.Name != vm.Volume) || wantSub != curSub {
-			return fmt.Sprintf("%s（%s → %s）", dest, mountDescWithSub(cur, curSub), composeMountDesc(vm))
-		}
-	} else if vm.Source != "" && host.RealPath(vm.Source) != host.RealPath(cur.Source) {
-		return fmt.Sprintf("%s（目录 %s → %s）", dest, cur.Source, vm.Source)
-	}
-	if (vm.ReadOnly && cur.RW) || (!vm.ReadOnly && !cur.RW && spec.IsReadOnlyMode(cur.Mode)) {
-		return dest + "（读写模式变化）"
-	}
-	return ""
-}
-
-func mountDesc(m docker.Mount) string {
-	return mountDescWithSub(m, "")
-}
-
-func mountDescWithSub(m docker.Mount, sub string) string {
-	if m.Type == "volume" {
-		if spec.IsAnonymousVolume(m.Name) {
-			return "匿名卷"
-		}
-		if sub != "" {
-			return "卷 " + m.Name + "/" + sub
-		}
-		return "卷 " + m.Name
-	}
-	return "目录 " + m.Source
-}
-
-func composeMountDesc(vm compose.VolumeMount) string {
-	if vm.Type == "volume" {
-		if vm.Volume == "" {
-			return "匿名卷"
-		}
-		if sub := vm.Subpath(); sub != "" {
-			return "卷 " + vm.Volume + "/" + sub
-		}
-		return "卷 " + vm.Volume
-	}
-	return "目录 " + vm.Source
 }

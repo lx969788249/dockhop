@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -247,5 +248,59 @@ func TestScanChangesWithDirsAllowsExactDirOnly(t *testing.T) {
 	})
 	if err := ScanChangesWithDirs(bytes.NewReader(sneaky), []string{"/etc/nginx/conf.d/default.conf"}, []string{"/etc/nginx/conf.d"}); !errors.Is(err, ErrUnsafe) {
 		t.Fatalf("exactDirs 绝不能放行未声明的兄弟文件：%v", err)
+	}
+}
+
+// ScanArchiveWithStats 与 ExtractTreeWithStats 必须对同一份 tar 流（含末尾额外零块填充）产出完全一致的
+// 条目数、文件数、文件字节数与流 SHA-256，供源端/目标端零额外磁盘重读地核对数据完整性。
+func TestScanAndExtractArchiveWithStats(t *testing.T) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, h := range []tar.Header{
+		{Name: "dockhop-data/", Typeflag: tar.TypeDir, Mode: 0o755},
+		{Name: "dockhop-data/a.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: 5},
+		{Name: "dockhop-data/sub/", Typeflag: tar.TypeDir, Mode: 0o755},
+		{Name: "dockhop-data/sub/b.bin", Typeflag: tar.TypeReg, Mode: 0o644, Size: 7},
+		{Name: "dockhop-data/link", Typeflag: tar.TypeSymlink, Linkname: "a.txt", Mode: 0o777},
+	} {
+		hh := h
+		if err := tw.WriteHeader(&hh); err != nil {
+			t.Fatal(err)
+		}
+		if hh.Typeflag == tar.TypeReg {
+			if _, err := tw.Write(bytes.Repeat([]byte("z"), int(hh.Size))); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// 附加 2048 字节全零块模拟 Docker 归档流按 blocking factor 对齐的尾填充。
+	padded := append(append([]byte(nil), buf.Bytes()...), make([]byte, 2048)...)
+
+	scanStats, err := ScanArchiveWithStats(bytes.NewReader(padded), "dockhop-data")
+	if err != nil {
+		t.Fatalf("ScanArchiveWithStats 失败：%v", err)
+	}
+	_, extractStats, err := ExtractTreeWithStats(bytes.NewReader(padded), t.TempDir())
+	if err != nil {
+		t.Fatalf("ExtractTreeWithStats 失败：%v", err)
+	}
+	if scanStats.Entries != 5 || scanStats.Files != 2 || scanStats.FileBytes != 12 || scanStats.Digest == "" {
+		t.Fatalf("归档统计不对：%+v", scanStats)
+	}
+	if !scanStats.Equal(extractStats) || scanStats.Digest != extractStats.Digest {
+		t.Fatalf("扫描与解压清点摘要必须完全一致：scan=%+v extract=%+v", scanStats, extractStats)
+	}
+	badDigest := scanStats
+	badDigest.Digest = strings.Repeat("0", 64)
+	if scanStats.Equal(badDigest) {
+		t.Fatal("Digest 不一致时 Equal 必须返回 false")
+	}
+	badFiles := scanStats
+	badFiles.Files--
+	if scanStats.Equal(badFiles) {
+		t.Fatal("文件数不一致时 Equal 必须返回 false")
 	}
 }
