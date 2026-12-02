@@ -298,16 +298,29 @@ function reportID() {
   return "R-" + Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 }
 
-const REQUIRED_TABLES = ["counter", "daily_stats", "failure_points", "version_failure_points", "reports"];
+const HEALTH_CHECKS = [
+  "SELECT n, failed FROM counter LIMIT 1",
+  "SELECT day, version, n, failed FROM daily_stats LIMIT 1",
+  "SELECT point, n FROM failure_points LIMIT 1",
+  "SELECT version, point, n FROM version_failure_points LIMIT 1",
+  "SELECT id, created_at, version, platform, mode, point, log FROM reports LIMIT 1",
+];
 
-// health 供外部合成监控只读探活（不写库、不污染统计），同时核验全部必需表已就绪，避免缺表降级时仍报绿灯。
+// health 供外部合成监控只读探活（不写库、不污染统计），同时核验全部必需表、必需列与 counter 计数行已就绪，
+// 避免缺表、老库升级漏 failed 列或计数行为空时静默丢统计仍报绿灯。
 async function health(env) {
   try {
-    const checks = REQUIRED_TABLES.map((t) => env.DB.prepare(`SELECT 1 AS ok FROM ${t} LIMIT 1`));
+    const checks = HEALTH_CHECKS.map((sql) => env.DB.prepare(sql));
+    let counterRow;
     if (typeof env.DB.batch === "function") {
-      await env.DB.batch(checks);
+      const res = await env.DB.batch(checks);
+      counterRow = res?.[0]?.results?.[0];
     } else {
-      for (const s of checks) await s.first();
+      counterRow = await checks[0].first();
+      for (let i = 1; i < checks.length; i++) await checks[i].first();
+    }
+    if (!counterRow || !Number.isSafeInteger(counterRow.n) || !Number.isSafeInteger(counterRow.failed)) {
+      return text("degraded\n", 503);
     }
     return text("ok\n", 200);
   } catch {

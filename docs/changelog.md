@@ -2,12 +2,23 @@
 
 现在是怎么设计的见 [design.md](design.md)，这里只记每个版本在设计上改了什么、为什么改。给用户看的更新说明在 GitHub 的发布页上（也写在 Git 的附注标签里）。
 
+## v1.3.5
+
+依据 `v1.3.4` 独立复审结果，集中修复远端共享存储卷防回灌、Compose 挂载最终硬核对、同名容器替换不可变 ID 绑定、回滚网络重连吞错、部分提交恢复残留保护、Docker 单次控制超时与源机按 `depends_on` 恢复、多平台镜像变体核对、可写层父目录权限保留及 Worker 升级脚本/探活校验，并简化日志上传后的感谢提示文案。发布前结构体检（`internal/codecheck`）：1008 个函数，认知复杂度中位 3 / 95% 20 / 99% 33 / 最大 64，最深嵌套 4 层，例外表仍仅保留原有 `spec Rebuild.Build`（零新增）。
+
+- 修复（P0）：新增 `spec.IsRemoteVolume` 统一识别 `local` 外部网络文件系统（如 NFS/CIFS）及非 `local` 卷插件。预检改为需人工确认的 `volume_remote`（`--yes` 绝不静默放行），迁入执行端 `restoreVolume` fail-closed 拦截未经确认的远端共享卷；仅在用户明确选择 `AttachVolumes` 时创建目标卷登记且绝不向共享存储回灌旧快照（回滚仅移除目标卷登记），彻底避免新机覆写源机正在使用的共享存储数据。
+- 修复（P0）：补全 Compose 挂载校验的全部盲区——`compose.VolumeMount` 与 `docker.Mount`/`HostConfig.Mounts` 补齐 `subpath` 与读写模式；源端 `mountDrift`（结合镜像 `Config.Volumes` 区分 Dockerfile 匿名卷）与目标端 `checkProjectMountsAt` 改为双向比对，拦截删挂载、新增挂载、子路径 `tenant-a → tenant-b` 及绑定目录变更；`createProject` 在项目文件合并进真实目录后复核一次配置（拦住目标目录残留 `.env` 污染），并在 `up --no-start` 创建出容器后、回填匿名卷与启动前，通过 `verifyCreatedMounts` 直接双向核对 Docker 实际挂载（同时兜底 legacy Compose v1 与 `Services` 解析失败路径）。
+- 修复（P1）：`scope.targets` 改为绑定批准替换时的不可变容器 ID（`map[string]string`），`prepare` 与 `backupProject` 严格按该 ID 读取并核对名称一致，消除 `recheck` 与 `prepare` 之间外部部署重建同名容器被误删的 TOCTOU 窗口；`prepare` 直接从首次完整 `InspectContainer` 落盘保存旧容器 `Networks`（消除吞错二次读取）；回滚 `reconnect` 不再静默吞掉 `InspectContainer`/解析错误，且接网后复核网络成员关系，任何未知状态均报告回滚问题并保留事务日志。
+- 修复（P1）：部分提交中断恢复 `finishPartial` 将 `mergeDone`（持久化 `state/in-*.json`）失败归为阻塞错误保留 `rollback/current` 原日志；清理仍有残留时 `resumePartial` 走 `parkLeftovers` 移入 `rollback/leftover-*`；`begin()` 动手前拒绝清空尚存未处理 `journal.jsonl` 的回滚目录；`safeJournalPaths` 收紧为 `spec.IsSystemPath` 拦截 `/etc`、`/root`、`/usr` 等精确系统目录。
+- 修复（P1/P2）：`docker.Client` 为容器控制与查询请求增加可配单次上限（默认 30 秒），源端 `stopWaves`/`StoppedContainer` 纳入 Compose `depends_on`（含 `service_healthy`）并按依赖批次逆序恢复（同批独立服务并发启动、单次超时后按原 ID 复查状态，单个卡死不拖住其余服务）；多平台镜像在 `ImageFile` 记录 `Platform` 与 `ConfigID`，目标端 `localImage`/`pullImage`/`resolveImage` 严格核对 ID/配置摘要与平台（拉取携带 `platform` 参数），变体不符时自动回退源端导出镜像；源端 `recheck` 重新检查已选容器的内存、重启策略与网络变更（捕获同 ID 在线修改）；新增 `spec.LayerParentDirs` 与 `copyDirHeader`，保留容器可写层中被跳过父目录自身的权限/属主头而不递归打包目录原文件。
+- Worker、文案与清理：`worker/migrate.sql` 补齐老库 `counter.failed` 升级语句，`/health` 改为核验全部必需表、必需列与 `counter` 计数行并补充真实 SQLite 升级测试；用户同意上传脱敏日志成功后终端仅提示“感谢帮助改进 DockHop！”；清理已不可达的格式版本 1 镜像加载死分支并同步 `README.md` 与 `docs/design.md`。
+
 ## v1.3.4
 
 依据 `v1.3.3` 三方独立复审结果，集中修复了 Compose 挂载漂移、独立容器 409 同名冲突回滚、可写层过滤与去重、部分提交中断重建重试清单、源机停机恢复、隔离网络复用、日志末行损坏与发布/观测门禁等问题。发布前结构体检（`internal/codecheck`）：965 个函数，认知复杂度中位 3 / 95% 20 / 99% 33 / 最大 64，最深嵌套 4 层，例外表仍仅保留原有 `spec Rebuild.Build`（零新增）。
 
-- 修复（P0）：`compose.Service` 解析并展开服务卷挂载声明，源端 `driftReason` 与目标端 `checkProjectMounts` 双向拦截“运行容器挂着匿名卷或卷 A，但 Compose 文件已改成外部命名卷或卷 B”的配置漂移；运行时 `transplantAnonymous` 严格校验 `spec.IsAnonymousVolume`，绝不清空或覆写任何有名字的数据卷。
-- 修复（P0）：独立容器创建 `createContainer` 遇到 Docker 明确 4xx 拒绝（如 `409 Conflict` 同名冲突）时记录 `opNotCreated`（同时在 `opContainer` 记录期望镜像指纹），回滚 `stopWriters` 跳过已记 `opNotCreated` 的名称，且 `removeUnrecorded` 与 `removeComposeUp` 统一归属原则——仅清理未启动（`created`）且镜像匹配的半成品，保留并报告任何运行中或不同镜像容器。
+- 修复（P0）：`compose.Service` 解析并展开服务卷挂载声明，源端 `driftReason` 与目标端 `checkProjectMounts` 在 Compose v2+ 可用时拦截“运行容器挂着匿名卷或卷 A，但 Compose 文件已改成外部命名卷或卷 B”的配置漂移（源端交互式默认取消、非交互警告继续）；运行时 `transplantAnonymous` 严格校验 `spec.IsAnonymousVolume`，绝不清空或覆写任何有名字的数据卷。
+- 修复（P0）：独立容器创建 `createContainer` 遇到 Docker 明确 4xx 拒绝（如 `409 Conflict` 同名冲突）时记录 `opNotCreated`（同时在 `opContainer` 记录期望镜像指纹），回滚 `stopWriters` 跳过已记 `opNotCreated` 的名称，且 `removeUnrecorded` 仅清理未启动（`created`）且镜像匹配的半成品（与 `removeComposeUp` 保护已运行容器的归属原则一致），保留并报告任何运行中或不同镜像容器。
 - 修复（P1）：修正 `spec.LayerChanges` 误用无末尾斜杠前缀匹配导致 `/processing`、`/system-data` 等业务目录被跳过的问题；修正 `spec.topmost` 在 ASCII 中 `'-' < '/'` 时漏判祖先导致重复打包被拒的问题；`backup/capture.go` 的 `copyChanged` 接入 `bundle.TarEOFChecker` 拒绝成员边界截断流，停机打包读取普通文件后通过 `fileUnchanged` 复核大小、修改时间与 inode 防外部进程静默改写。
 - 修复（P1）：部分提交 `opPartialCommit` 原子记录链接口令与保留容器 ID 列表，`finishPartial` 与中断恢复 `resumePartial` 均在删改事务日志前先持久化绑定 `EngineID` 的 `state/in-<token>.json`，防止中断后重试误停已保留服务；`readJournal` 仅容忍无换行符的半截末行，带换行的损坏完整行（含损坏的 `opCommit`）一律报 `ErrJournalDamaged`；`checkJournalEngine` 与源端 `RecoverInterrupted` 统一绑定 `EngineID` 并采用 fail-closed；源端 `restoreStates` 与 `restored` 对 `restarting`（`Running=true`）统一核验稳态，防止清理阶段二次调用误删 `out-stopped.json`。
 - 修复（P1/P2）：自定义网络全链路传递并校验 `Internal` 隔离属性，冲突归为需人工明确确认的 `network_isolation`（`--yes` 不静默放行）；Compose 配置校验与执行报错原始输出通过 `compose.ExecError` + `ui.Failure.Local` 与 `LocalPrintf` 隔离在本机，绝不进入可上传日志；`transfer.Client.FetchPlan` 增加无进展超时与总时限；`spec.IsSystemPrefix` 补齐高危系统安全前缀并在 `scan`/`restoreLink`/`safeJournalPaths` 强制拦截；`host.CheckHomeDir` 校验 `DOCKHOP_HOME` 安全性；回滚第一遍中止明确告知原有服务当前保持停止；清理两处死代码并校准快照与上传日志文案。

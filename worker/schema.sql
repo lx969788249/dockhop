@@ -5,7 +5,7 @@
 --   npx wrangler@4 d1 create dockhop --location apac（把输出的 database_id 写进 wrangler.toml）
 --   npx wrangler@4 d1 execute dockhop --remote --file schema.sql
 --
--- 已有数据库升级（保留 counter 数据，新增 failure_points / daily_stats / version_failure_points / reports 表）：
+-- 已有老库升级（保留 counter 数据，补齐 counter.failed 列并新增其余 4 张表）：
 --   npx wrangler@4 d1 execute dockhop --remote --file migrate.sql
 --
 -- 常用查询（仅开发者通过 D1 查看，不对公网暴露日志原文）：

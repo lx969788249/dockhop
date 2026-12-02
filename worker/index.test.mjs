@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import worker from "./src/index.js";
 
-function fakeEnv({ limitOK = true, hasNewTables = true, dbDown = false } = {}) {
+function fakeEnv({ limitOK = true, hasNewTables = true, hasFailedCol = true, hasCounterRow = true, dbDown = false } = {}) {
   const state = {
     n: 7,
     failed: 5,
@@ -14,17 +15,22 @@ function fakeEnv({ limitOK = true, hasNewTables = true, dbDown = false } = {}) {
   };
   const execute = (sql, params) => {
     if (dbDown) throw new Error("d1 unavailable");
-    if (sql.startsWith("SELECT 1 AS ok FROM ")) {
-      if (!hasNewTables && !sql.includes("FROM counter ")) {
+    if (sql === "SELECT n, failed FROM counter LIMIT 1") {
+      if (!hasFailedCol) throw new Error("no such column: failed");
+      return { success: true, results: hasCounterRow ? [{ n: state.n, failed: state.failed }] : [] };
+    }
+    if (sql.startsWith("SELECT ") && sql.endsWith(" LIMIT 1")) {
+      if (!hasNewTables) {
         throw new Error(`no such table in: ${sql}`);
       }
-      return { success: true, results: [{ ok: 1 }] };
+      return { success: true, results: [] };
     }
     if (sql.includes("UPDATE counter SET n = n + 1")) {
       state.n++;
       return { success: true };
     }
     if (sql.includes("UPDATE counter SET failed = failed + 1")) {
+      if (!hasFailedCol) throw new Error("no such column: failed");
       state.failed++;
       return { success: true };
     }
@@ -243,6 +249,12 @@ test("Worker strips ANSI/OSC control chars in /report, tracks daily version stat
   const missingTables = fakeEnv({ hasNewTables: false });
   const hMissing = await worker.fetch(new Request("https://dockhop.run/health"), missingTables.env);
   assert.equal(hMissing.status, 503);
+  const missingFailedCol = fakeEnv({ hasFailedCol: false });
+  const hMissingCol = await worker.fetch(new Request("https://dockhop.run/health"), missingFailedCol.env);
+  assert.equal(hMissingCol.status, 503);
+  const emptyCounter = fakeEnv({ hasCounterRow: false });
+  const hEmptyCounter = await worker.fetch(new Request("https://dockhop.run/health"), emptyCounter.env);
+  assert.equal(hEmptyCounter.status, 503);
 
   // 定时清理任务在零新上报时也能执行过期日志清理
   let waited = false;
@@ -286,4 +298,80 @@ test("Worker strips ANSI/OSC control chars in /report, tracks daily version stat
   );
   assert.equal(rep.status, 201);
   assert.equal(state.reports[0].log, "失败原因\n第二行\t缩进");
+});
+
+test("v1.1.2 schema upgraded via migrate.sql passes /health and records both /count and /failed", async (t) => {
+  let DatabaseSync;
+  try {
+    ({ DatabaseSync } = await import("node:sqlite"));
+  } catch {
+    t.skip("node:sqlite unavailable in this Node version");
+    return;
+  }
+  const db = new DatabaseSync(":memory:");
+  // 还原 v1.1.2 初始建表结构（counter 仅有 n 列）
+  db.exec("CREATE TABLE counter (n INTEGER NOT NULL); INSERT INTO counter (n) VALUES (5);");
+  const migrateSQL = readFileSync(new URL("./migrate.sql", import.meta.url), "utf8");
+  db.exec(migrateSQL);
+  const env = {
+    LIMIT: { async limit() { return { success: true }; } },
+    DB: {
+      prepare(sql) {
+        const stmt = {
+          _sql: sql,
+          _params: [],
+          bind(...args) {
+            stmt._params = args;
+            return stmt;
+          },
+          async run() {
+            db.prepare(stmt._sql).run(...stmt._params);
+            return { success: true };
+          },
+          async first() {
+            return db.prepare(stmt._sql).get(...stmt._params) ?? null;
+          },
+          _exec() {
+            const p = db.prepare(stmt._sql);
+            if (/^\s*SELECT\b/i.test(stmt._sql)) {
+              return { success: true, results: p.all(...stmt._params) };
+            }
+            p.run(...stmt._params);
+            return { success: true };
+          },
+        };
+        return stmt;
+      },
+      async batch(stmts) {
+        db.exec("BEGIN");
+        try {
+          const res = stmts.map((s) => s._exec());
+          db.exec("COMMIT");
+          return res;
+        } catch (err) {
+          db.exec("ROLLBACK");
+          throw err;
+        }
+      },
+    },
+  };
+  const h = await worker.fetch(new Request("https://dockhop.run/health"), env);
+  assert.equal(h.status, 200);
+  const ok = await worker.fetch(
+    new Request("https://dockhop.run/count", { method: "POST", headers: { "user-agent": "DockHop/1.3.5" } }),
+    env
+  );
+  assert.equal(ok.status, 204);
+  const fail = await worker.fetch(
+    new Request("https://dockhop.run/failed", {
+      method: "POST",
+      headers: { "user-agent": "DockHop/1.3.5", "content-type": "application/json" },
+      body: JSON.stringify({ point: "in:start" }),
+    }),
+    env
+  );
+  assert.equal(fail.status, 204);
+  const row = db.prepare("SELECT n, failed FROM counter").get();
+  assert.equal(row.n, 6);
+  assert.equal(row.failed, 1);
 });

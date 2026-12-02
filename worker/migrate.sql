@@ -1,5 +1,9 @@
--- 已有 dockhop D1 数据库的增量升级脚本（幂等，不影响已有 counter 数据）：
+-- 已有 dockhop D1 数据库（含 v1.1.2 仅含 counter(n) 的老库）的增量升级脚本（保留已有 counter.n 数据）：
 --   npx wrangler@4 d1 execute dockhop --remote --file migrate.sql
+-- 注：若当前库的 counter 表已包含 failed 列，SQLite 不支持 ADD COLUMN IF NOT EXISTS，只需执行其余建表语句即可。
+
+ALTER TABLE counter ADD COLUMN failed INTEGER NOT NULL DEFAULT 0;
+INSERT INTO counter (n, failed) SELECT 0, 0 WHERE NOT EXISTS (SELECT 1 FROM counter);
 
 CREATE TABLE IF NOT EXISTS failure_points (
   point TEXT PRIMARY KEY,
