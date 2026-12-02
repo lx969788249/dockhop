@@ -19,3 +19,7 @@ database_id = "b2041e01-9a71-4ba6-b2aa-80fe1af1d650"
 name = "LIMIT"
 namespace_id = "1001"
 simple = { limit = 5, period = 60 }
+
+# 每日定时清理超过保留期限的脱敏错误日志（即使没有新上报也按时兑现 30 天留存）。
+[triggers]
+crons = ["0 3 * * *"]

@@ -23,7 +23,10 @@ jobs:
           health_body=$(curl -fsSL --retry 3 https://dockhop.run/health)
           [[ "$health_body" == "ok" ]] || { echo "dockhop.run/health 返回异常：$health_body" >&2; exit 1; }
 
-          echo "count=$count health=200"
+          stats_code=$(curl -sS -o /dev/null -w '%{http_code}' https://dockhop.run/stats)
+          [[ "$stats_code" == "404" ]] || { echo "公开 /stats 应保持关闭（期望 404，实际 $stats_code）" >&2; exit 1; }
+
+          echo "count=$count health=200 stats=404"
       - name: 端到端验证一行命令下载与校验
         env:
           GH_TOKEN: ${{ github.token }}

@@ -105,6 +105,14 @@ export default {
       },
     });
   },
+  async scheduled(_event, env, ctx) {
+    const task = pruneReports(env);
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(task);
+      return;
+    }
+    await task;
+  },
 };
 
 // count 读出或增加成功完成迁移的次数。出了问题（例如免费额度用完）返回 503，程序会当作
@@ -114,7 +122,7 @@ async function count(request, env) {
     const n = await readCount(env);
     return n === null ? text("暂时读不到\n", 503) : text(`${n}\n`, 200);
   }
-  return bump(request, env, "n");
+  return bump(request, env);
 }
 
 // allowClient 检查请求来自 DockHop 且未触发速率限制（同一个地址一分钟合计最多 5 次）。
@@ -132,11 +140,11 @@ async function allowClient(request, env) {
 }
 
 // bump 把成功次数加 1，并按天与版本汇总（原子 batch 写入；新表尚未迁移时自动降级到只更新 counter）。
-async function bump(request, env, column) {
+async function bump(request, env) {
   try {
     const auth = await allowClient(request, env);
     if (auth.ok) {
-      const updateCounter = env.DB.prepare(`UPDATE counter SET ${column} = ${column} + 1`);
+      const updateCounter = env.DB.prepare("UPDATE counter SET n = n + 1");
       const day = utcDay();
       const version = clientVersion(auth.ua);
       const updateDaily = env.DB.prepare(
@@ -262,15 +270,9 @@ async function recordReport(request, env) {
       .bind(id, createdAt, version, platform, mode, point, log)
       .run();
 
-    // 自动清理超过 30 天或超出最近 500 条的旧日志，避免占满 D1 免费额度。
+    // 写入后顺带清理过期记录；另外由定时任务（scheduled）每日独立清理，确保零上报时也兑现 30 天留存。
     try {
-      const cutoff = new Date(Date.now() - REPORT_TTL_DAYS * 86400 * 1000).toISOString();
-      await env.DB.prepare(
-        `DELETE FROM reports WHERE created_at < ?
-         OR id NOT IN (SELECT id FROM reports ORDER BY created_at DESC LIMIT ${MAX_REPORTS_KEEP})`
-      )
-        .bind(cutoff)
-        .run();
+      await pruneReports(env);
     } catch {
       // 清理失败不影响返回编号
     }
@@ -280,16 +282,33 @@ async function recordReport(request, env) {
   }
 }
 
+async function pruneReports(env) {
+  const cutoff = new Date(Date.now() - REPORT_TTL_DAYS * 86400 * 1000).toISOString();
+  await env.DB.prepare(
+    `DELETE FROM reports WHERE created_at < ?
+     OR id NOT IN (SELECT id FROM reports ORDER BY created_at DESC LIMIT ${MAX_REPORTS_KEEP})`
+  )
+    .bind(cutoff)
+    .run();
+}
+
 function reportID() {
   const b = new Uint8Array(4);
   crypto.getRandomValues(b);
   return "R-" + Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 }
 
-// health 供外部合成监控只读探活（不写库、不污染统计）。
+const REQUIRED_TABLES = ["counter", "daily_stats", "failure_points", "version_failure_points", "reports"];
+
+// health 供外部合成监控只读探活（不写库、不污染统计），同时核验全部必需表已就绪，避免缺表降级时仍报绿灯。
 async function health(env) {
   try {
-    await env.DB.prepare("SELECT 1 AS ok").first();
+    const checks = REQUIRED_TABLES.map((t) => env.DB.prepare(`SELECT 1 AS ok FROM ${t} LIMIT 1`));
+    if (typeof env.DB.batch === "function") {
+      await env.DB.batch(checks);
+    } else {
+      for (const s of checks) await s.first();
+    }
     return text("ok\n", 200);
   } catch {
     return text("degraded\n", 503);

@@ -2,6 +2,17 @@
 
 现在是怎么设计的见 [design.md](design.md)，这里只记每个版本在设计上改了什么、为什么改。给用户看的更新说明在 GitHub 的发布页上（也写在 Git 的附注标签里）。
 
+## v1.3.4
+
+依据 `v1.3.3` 三方独立复审结果，集中修复了 Compose 挂载漂移、独立容器 409 同名冲突回滚、可写层过滤与去重、部分提交中断重建重试清单、源机停机恢复、隔离网络复用、日志末行损坏与发布/观测门禁等问题。发布前结构体检（`internal/codecheck`）：965 个函数，认知复杂度中位 3 / 95% 20 / 99% 33 / 最大 64，最深嵌套 4 层，例外表仍仅保留原有 `spec Rebuild.Build`（零新增）。
+
+- 修复（P0）：`compose.Service` 解析并展开服务卷挂载声明，源端 `driftReason` 与目标端 `checkProjectMounts` 双向拦截“运行容器挂着匿名卷或卷 A，但 Compose 文件已改成外部命名卷或卷 B”的配置漂移；运行时 `transplantAnonymous` 严格校验 `spec.IsAnonymousVolume`，绝不清空或覆写任何有名字的数据卷。
+- 修复（P0）：独立容器创建 `createContainer` 遇到 Docker 明确 4xx 拒绝（如 `409 Conflict` 同名冲突）时记录 `opNotCreated`（同时在 `opContainer` 记录期望镜像指纹），回滚 `stopWriters` 跳过已记 `opNotCreated` 的名称，且 `removeUnrecorded` 与 `removeComposeUp` 统一归属原则——仅清理未启动（`created`）且镜像匹配的半成品，保留并报告任何运行中或不同镜像容器。
+- 修复（P1）：修正 `spec.LayerChanges` 误用无末尾斜杠前缀匹配导致 `/processing`、`/system-data` 等业务目录被跳过的问题；修正 `spec.topmost` 在 ASCII 中 `'-' < '/'` 时漏判祖先导致重复打包被拒的问题；`backup/capture.go` 的 `copyChanged` 接入 `bundle.TarEOFChecker` 拒绝成员边界截断流，停机打包读取普通文件后通过 `fileUnchanged` 复核大小、修改时间与 inode 防外部进程静默改写。
+- 修复（P1）：部分提交 `opPartialCommit` 原子记录链接口令与保留容器 ID 列表，`finishPartial` 与中断恢复 `resumePartial` 均在删改事务日志前先持久化绑定 `EngineID` 的 `state/in-<token>.json`，防止中断后重试误停已保留服务；`readJournal` 仅容忍无换行符的半截末行，带换行的损坏完整行（含损坏的 `opCommit`）一律报 `ErrJournalDamaged`；`checkJournalEngine` 与源端 `RecoverInterrupted` 统一绑定 `EngineID` 并采用 fail-closed；源端 `restoreStates` 与 `restored` 对 `restarting`（`Running=true`）统一核验稳态，防止清理阶段二次调用误删 `out-stopped.json`。
+- 修复（P1/P2）：自定义网络全链路传递并校验 `Internal` 隔离属性，冲突归为需人工明确确认的 `network_isolation`（`--yes` 不静默放行）；Compose 配置校验与执行报错原始输出通过 `compose.ExecError` + `ui.Failure.Local` 与 `LocalPrintf` 隔离在本机，绝不进入可上传日志；`transfer.Client.FetchPlan` 增加无进展超时与总时限；`spec.IsSystemPrefix` 补齐高危系统安全前缀并在 `scan`/`restoreLink`/`safeJournalPaths` 强制拦截；`host.CheckHomeDir` 校验 `DOCKHOP_HOME` 安全性；回滚第一遍中止明确告知原有服务当前保持停止；清理两处死代码并校准快照与上传日志文案。
+- 发布门禁与 Worker 观测：`release.yml` 手动补跑门禁改为逐项核验 `apps.yml` 全部矩阵任务的“迁移 …”步骤真实执行并通过（封堵单应用 `workflow_dispatch` 绕过）；`monitor.yml` 恢复断言公开 `/stats` 返回 404；Worker `/health` 改为探活全部必需 D1 表，`wrangler.toml` 与 `worker/src/index.js` 新增每日 `scheduled` 定时清理兑现 30 天留存承诺。
+
 ## v1.3.3
 
 依据 `v1.3.2` 三方独立复审结果，补齐底层存储建模、回滚状态机、Compose 归属与跨引擎保护、隐私三处绕过以及发布/监控收口。发布前结构体检（`internal/codecheck`）：947 个函数，认知复杂度中位 3 / 95% 19 / 99% 33 / 最大 64，最深嵌套 4 层，例外表仍仅保留原有 `spec Rebuild.Build`（零新增）。

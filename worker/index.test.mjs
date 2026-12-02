@@ -10,9 +10,16 @@ function fakeEnv({ limitOK = true, hasNewTables = true, dbDown = false } = {}) {
     daily: new Map(), // `${day}|${version}` -> { day, version, n, failed }
     verPoints: new Map(),
     reports: [],
+    prunes: 0,
   };
   const execute = (sql, params) => {
     if (dbDown) throw new Error("d1 unavailable");
+    if (sql.startsWith("SELECT 1 AS ok FROM ")) {
+      if (!hasNewTables && !sql.includes("FROM counter ")) {
+        throw new Error(`no such table in: ${sql}`);
+      }
+      return { success: true, results: [{ ok: 1 }] };
+    }
     if (sql.includes("UPDATE counter SET n = n + 1")) {
       state.n++;
       return { success: true };
@@ -57,6 +64,7 @@ function fakeEnv({ limitOK = true, hasNewTables = true, dbDown = false } = {}) {
       return { success: true };
     }
     if (sql.includes("DELETE FROM reports")) {
+      state.prunes++;
       return { success: true };
     }
     throw new Error(`unexpected run sql: ${sql}`);
@@ -232,6 +240,20 @@ test("Worker strips ANSI/OSC control chars in /report, tracks daily version stat
   const down = fakeEnv({ dbDown: true });
   const hDown = await worker.fetch(new Request("https://dockhop.run/health"), down.env);
   assert.equal(hDown.status, 503);
+  const missingTables = fakeEnv({ hasNewTables: false });
+  const hMissing = await worker.fetch(new Request("https://dockhop.run/health"), missingTables.env);
+  assert.equal(hMissing.status, 503);
+
+  // 定时清理任务在零新上报时也能执行过期日志清理
+  let waited = false;
+  await worker.scheduled(null, env, {
+    waitUntil(p) {
+      waited = true;
+      return p;
+    },
+  });
+  assert.equal(waited, true);
+  assert.equal(state.prunes, 1);
 
   // 成功和失败均按天+版本原子汇总
   await worker.fetch(new Request("https://dockhop.run/count", { method: "POST", headers: { "user-agent": "DockHop/1.3.2" } }), env);

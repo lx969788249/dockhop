@@ -72,19 +72,21 @@ jobs:
           apps_push=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/apps.yml/runs?head_sha=${SHA}&per_page=20" \
             --jq '[.workflow_runs[] | select(.event == "push" and .status == "completed" and .conclusion == "success")] | length')
           if [[ "$apps_push" -eq 0 ]]; then
-            # 允许手动全量重跑，但拒绝单应用 workflow_dispatch 绕过全矩阵（要求至少 20 个成功任务）。
+            # 允许手动全量重跑，但必须逐项核验 apps.yml 全矩阵每个任务的“迁移 …”步骤真正执行并通过，
+            # 防止单应用 workflow_dispatch（跳过步骤但 job 仍为 success）绕过全矩阵门禁。
+            want_jobs=$(grep -cE '^[[:space:]]*-[[:space:]]*\{[[:space:]]*app:' .github/workflows/apps.yml)
             full_dispatch=0
             for rid in $(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/apps.yml/runs?head_sha=${SHA}&per_page=20" \
               --jq '.workflow_runs[] | select(.status == "completed" and .conclusion == "success") | .id'); do
               jobs_ok=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${rid}/jobs?per_page=50" \
-                --jq '[.jobs[] | select(.conclusion == "success")] | length')
-              if [[ "$jobs_ok" -ge 20 ]]; then
+                --jq '[.jobs[] | select(.conclusion == "success" and any(.steps[]; (.name | startswith("迁移 ")) and .conclusion == "success"))] | length')
+              if [[ "$jobs_ok" -ge "$want_jobs" ]]; then
                 full_dispatch=1
                 break
               fi
             done
             if [[ "$full_dispatch" -eq 0 ]]; then
-              echo "拒绝发布：${SHA} 尚未通过全矩阵 apps.yml 验收（单应用手动运行不能替代全矩阵门禁）" >&2
+              echo "拒绝发布：${SHA} 尚未通过全矩阵 apps.yml 验收（要求全部 ${want_jobs} 项迁移步骤真实执行并通过）" >&2
               exit 1
             fi
           fi
