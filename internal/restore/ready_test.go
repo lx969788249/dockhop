@@ -1,6 +1,7 @@
 package restore
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/lx969788249/dockhop/internal/bundle"
+	"github.com/lx969788249/dockhop/internal/compose"
 	"github.com/lx969788249/dockhop/internal/docker"
 	"github.com/lx969788249/dockhop/internal/docker/dockertest"
 	"github.com/lx969788249/dockhop/internal/logging"
@@ -541,5 +543,132 @@ func TestPrivacyBoundariesAcrossHintCrossHostAndHelper(t *testing.T) {
 		if strings.Contains(uploaded, secret) {
 			t.Errorf("上传脱敏日志泄露了 %q：\n%s", secret, uploaded)
 		}
+	}
+}
+
+// 匿名卷迁移若因 Compose 配置漂移在新机上匹配到了有名字的数据卷，transplantAnonymous 必须拒绝写入且零清空；
+// 同时 checkProjectMounts 在改动新机之前就应拦截匿名→命名卷或卷 A→卷 B 的配置漂移。
+func TestTransplantAnonymousRefusesNamedVolumeAndMountDrift(t *testing.T) {
+	anon := strings.Repeat("a", 64)
+	var writes []string
+	fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+		if req.Method == http.MethodGet && req.URL.Path == "/containers/new-web/json" {
+			io.WriteString(w, `{"Id":"new-web","Name":"/web","Mounts":[{"Type":"volume","Name":"audit-existing-data","Destination":"/state"}]}`)
+			return true
+		}
+		if req.Method != http.MethodGet {
+			writes = append(writes, req.Method+" "+req.URL.Path)
+		}
+		http.NotFound(w, req)
+		return true
+	})
+	mg := testMigrate(t, Deps{Docker: fake.Client()}, Options{})
+	mg.sc.anonVolumes = map[string]bundle.Volume{anon: {Name: anon, Anonymous: true}}
+	it := &citem{
+		m:   bundle.Container{Name: "web"},
+		raw: json.RawMessage(`{"Mounts":[{"Type":"volume","Name":"` + anon + `","Destination":"/state"}]}`),
+	}
+	err := mg.transplantAnonymous(context.Background(), it, "new-web")
+	if err == nil || !strings.Contains(err.Error(), "audit-existing-data") {
+		t.Fatalf("目标挂了有名字的卷时必须拒绝覆写：%v", err)
+	}
+	if len(writes) != 0 {
+		t.Fatalf("拒绝覆写时绝不能发出任何清空/写入请求：%v", writes)
+	}
+
+	// checkProjectMounts 动手前拦截：匿名卷→外部命名卷 与 卷 A→卷 B。
+	items := []*citem{{
+		m: bundle.Container{Name: "proj-app-1", Project: "proj", Service: "app"},
+		c: &docker.Container{Mounts: []docker.Mount{
+			{Type: "volume", Name: anon, Destination: "/state"},
+			{Type: "volume", Name: "proj_a", Destination: "/data"},
+		}},
+	}}
+	if err := checkProjectMounts("proj", map[string]compose.Service{
+		"app": {Volumes: []compose.VolumeMount{{Type: "volume", Source: "ext", Volume: "audit-existing-data", Target: "/state"}}},
+	}, items); err == nil || !strings.Contains(err.Error(), "audit-existing-data") {
+		t.Fatalf("匿名卷漂移为外部命名卷必须在改动前拦下：%v", err)
+	}
+	if err := checkProjectMounts("proj", map[string]compose.Service{
+		"app": {Volumes: []compose.VolumeMount{{Type: "volume", Source: "b", Volume: "proj_b", Target: "/data"}}},
+	}, items); err == nil || !strings.Contains(err.Error(), "proj_b") {
+		t.Fatalf("命名卷 A 漂移为 B 必须在改动前拦下：%v", err)
+	}
+}
+
+// 目标机已有同名同网段网络但 Internal 隔离属性不同时，未经明确许可 ensureNetwork 必须拒绝静默复用。
+func TestEnsureNetworkRejectsIsolationMismatch(t *testing.T) {
+	raw := json.RawMessage(`{"Name":"isolated","Driver":"bridge","Internal":true,"IPAM":{"Config":[{"Subnet":"172.22.0.0/16"}]}}`)
+	fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+		if req.URL.Path == "/networks/isolated" {
+			io.WriteString(w, `{"Name":"isolated","Driver":"bridge","Internal":false,"IPAM":{"Config":[{"Subnet":"172.22.0.0/16"}]}}`)
+			return true
+		}
+		http.NotFound(w, req)
+		return true
+	})
+	mg := testMigrate(t, Deps{Docker: fake.Client()}, Options{})
+	if err := mg.ensureNetwork(context.Background(), "isolated", raw); err == nil || !strings.Contains(err.Error(), "隔离设置") {
+		t.Fatalf("Internal 属性不一致时必须拒绝静默复用：%v", err)
+	}
+}
+
+// Compose 配置校验失败时，原始错误输出里的 .env 值只显示在本机并进入 LocalBlock，绝不进入可上传日志与 Failure.Reason。
+func TestComposeConfigFailureStaysLocalOnly(t *testing.T) {
+	root := t.TempDir()
+	rd := &logging.Redactor{}
+	log, err := logging.Open(filepath.Join(root, "logs"), "in", rd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var screenOut bytes.Buffer
+	sc := ui.New(&screenOut, false, log)
+
+	// 假的 compose 命令：config -q 输出含未入容器 .env 标记值的报错。
+	marker := "ENV_SENTINEL_UNDEPLOYED_98765"
+	fakeBin := filepath.Join(root, "fake-compose")
+	os.WriteFile(fakeBin, []byte("#!/bin/sh\necho 'invalid interpolation: "+marker+"' >&2\nexit 1\n"), 0o755)
+	// 通过临时目录造真实 docker compose 可执行文件供 Detect 探测。
+	binDir := filepath.Join(root, "bin")
+	os.MkdirAll(binDir, 0o755)
+	os.WriteFile(filepath.Join(binDir, "docker"), []byte("#!/bin/sh\n"+
+		"if [ \"$1\" = compose ] && [ \"$2\" = version ]; then echo v2.27.0; exit 0; fi\n"+
+		"exec "+fakeBin+" \"$@\"\n"), 0o755)
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	tool, err := compose.Detect(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 打一个包含 compose.yml 的最小 tar 供 checkProject 解压检查。
+	dataDir := filepath.Join(root, "data")
+	os.MkdirAll(filepath.Join(dataDir, "compose", "demo", "dir"), 0o755)
+	var tb bytes.Buffer
+	tw := tar.NewWriter(&tb)
+	body := []byte("services:\n  web:\n    image: alpine\n")
+	_ = tw.WriteHeader(&tar.Header{Name: "compose.yml", Mode: 0o644, Size: int64(len(body))})
+	_, _ = tw.Write(body)
+	_ = tw.Close()
+	os.WriteFile(filepath.Join(dataDir, "compose", "demo", "dir", "part-000001"), tb.Bytes(), 0o600)
+
+	r := testRun(t, Deps{Screen: sc, Log: log, Redactor: rd, Home: root}, Options{})
+	pkg := &bundleFiles{workdir: filepath.Join(root, "work"), dataDir: dataDir}
+	scope := &scope{projects: []bundle.Project{{Name: "demo", WorkingDir: "/opt/demo", ConfigArgs: []string{"compose.yml"}, DirParts: 1}}}
+	checkErr := r.checkCompose(context.Background(), tool, pkg, scope)
+	if checkErr == nil {
+		t.Fatal("Compose 报错时 checkCompose 应返回失败")
+	}
+	sc.StepFailed(checkErr)
+	if !strings.Contains(screenOut.String(), marker) {
+		t.Fatalf("本地终端应显示 Compose 报错以便排障：\n%s", screenOut.String())
+	}
+	if f := sc.Failure(); f == nil || strings.Contains(f.Reason, marker) {
+		t.Fatalf("Screen.Failure().Reason 不应含 Compose 原始输出：%+v", f)
+	}
+	log.Finish(logging.Failed, true)
+	raw, _ := os.ReadFile(log.Path())
+	uploaded := logging.SanitizeForUpload(string(raw), rd, logging.UploadPrivacy{})
+	if strings.Contains(uploaded, marker) {
+		t.Fatalf("上传脱敏日志泄露了 Compose 配置原值 %q：\n%s", marker, uploaded)
 	}
 }

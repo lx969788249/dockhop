@@ -417,3 +417,25 @@ func TestLostXattrs(t *testing.T) {
 		t.Errorf("说明：%s", got)
 	}
 }
+
+func TestCheckHomeDir(t *testing.T) {
+	dir := t.TempDir()
+	if err := CheckHomeDir(filepath.Join(dir, "not-yet-created")); err != nil {
+		t.Fatalf("不存在的目录应允许创建：%v", err)
+	}
+	if err := CheckHomeDir(dir); err != nil {
+		t.Fatalf("正常临时目录应通过：%v", err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckHomeDir(link); err == nil || !strings.Contains(err.Error(), "软链接") {
+		t.Fatalf("软链接工作目录应被拒绝：%v", err)
+	}
+	file := filepath.Join(dir, "plain")
+	os.WriteFile(file, []byte("x"), 0o600)
+	if err := CheckHomeDir(file); err == nil || !strings.Contains(err.Error(), "不是目录") {
+		t.Fatalf("普通文件工作目录应被拒绝：%v", err)
+	}
+}

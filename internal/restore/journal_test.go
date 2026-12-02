@@ -36,6 +36,35 @@ func TestJournalTornLastLine(t *testing.T) {
 	if err != nil || len(entries) != 2 || entries[1].Op != opVolume || committed(entries) {
 		t.Fatalf("应忽略写了一半的最后一行：%+v %v", entries, err)
 	}
+
+	// 最后一行带换行符却解析失败（例如 opCommit 损坏）：必须报 ErrJournalDamaged，绝不能静默丢弃导致误回滚。
+	f, _ = os.OpenFile(journalPath(dir), os.O_APPEND|os.O_WRONLY, 0o600)
+	f.WriteString("\n")
+	f.Close()
+	if _, err := readJournal(dir); !errors.Is(err, ErrJournalDamaged) {
+		t.Fatalf("带换行的损坏最后一行必须报错，不能静默忽略：%v", err)
+	}
+}
+
+// 损坏或被篡改的事务日志若指向系统敏感目录或将备份路径指到回滚目录之外，读回时必须拒绝。
+func TestJournalRejectsUnsafePathsAndExternalBackup(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		line string
+	}{
+		{"写系统敏感目录", `{"op":"file","path":"/etc/sudoers.d/evil"}`},
+		{"备份文件落在回滚目录之外", `{"op":"file","path":"/opt/app/compose.yml","existed":true,"backup":"/tmp/attacker-payload"}`},
+		{"卷备份落在回滚目录之外", `{"op":"volume","name":"db","existed":true,"backup":"/tmp/attacker-vol.tar"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "rollback", "current")
+			os.MkdirAll(dir, 0o700)
+			os.WriteFile(journalPath(dir), []byte(`{"op":"start","pid":1}`+"\n"+tc.line+"\n"), 0o600)
+			if _, err := readJournal(dir); !errors.Is(err, ErrJournalDamaged) {
+				t.Fatalf("%s 应拒绝：%v", tc.name, err)
+			}
+		})
+	}
 }
 
 func TestEntryJSON(t *testing.T) {

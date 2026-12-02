@@ -52,7 +52,7 @@ func (u *undo) rollback(ctx context.Context, entries []Entry) []string {
 		note("（测试）模拟新容器没能删除")
 	}
 	if len(problems) > 0 {
-		note("有容器没能删除或停下，为了安全没有动数据，回滚资料全部保留")
+		note("有容器没能删除或停下，为了安全没有动数据，原有服务当前保持停止，回滚资料全部保留")
 		return problems
 	}
 	u.undoData(ctx, entries, note)
@@ -113,17 +113,21 @@ func journalOwnership(entries []Entry) ownership {
 // stopWriters 是回滚的第 1 遍：删除这次新建的容器，停下临时停过、又被启动了的容器。
 func (u *undo) stopWriters(ctx context.Context, entries []Entry, note func(string, ...any)) {
 	own := journalOwnership(entries)
+	resolved := map[string]bool{} // 倒序遍历中已明确有 opCreated 或 opNotCreated 落点的容器名
 	u.screen.Note("删除这次新建的容器")
 	for i := len(entries) - 1; i >= 0; i-- {
 		e := entries[i]
 		switch e.Op {
 		case opContainer:
-			// 建好了的按记下的 ID 删（opCreated），不按名字：名字可能被别的容器占着。
-			if !own.createdByName[e.Name] {
+			// 建好了的按记下的 ID 删（opCreated），明确创建失败的跳过（opNotCreated），都不再按名字动。
+			if !resolved[e.Name] {
 				u.removeUnrecorded(ctx, e, own.oldIDs, note)
 			}
 		case opCreated:
+			resolved[e.Name] = true
 			u.removeCreated(ctx, e.Name, e.ID, note)
+		case opNotCreated:
+			resolved[e.Name] = true
 		case opHelper:
 			u.removeHelper(ctx, e, note)
 		case opStop:
@@ -181,7 +185,7 @@ func (u *undo) undoData(ctx context.Context, entries []Entry, note func(string, 
 			tags = append(tags, e)
 		case opImages:
 			had = e.Names
-		case opStart, opStop, opRename, opComposeOld, opOldImages, opContainer, opCreated, opHelper, opRebuilt, opCommit,
+		case opStart, opStop, opRename, opComposeOld, opOldImages, opContainer, opCreated, opNotCreated, opHelper, opRebuilt, opCommit,
 			opPartialCommit:
 			// 这一遍不用管：容器在第 1 遍，原来的服务在第 3 遍
 		default:
@@ -432,21 +436,38 @@ func (u *undo) removeCreated(ctx context.Context, name, id string, note func(str
 	}
 }
 
-// removeUnrecorded 删除新建时没记下 ID 的容器（opContainer 之后没有 opCreated）：可能没建成（名字被
-// 别的容器占着），也可能建好了还没来得及记就被强制结束（或者日志是升级之前的版本写的）。只删在这条
-// 记录之后才建的同名容器，之前就有的不是这次建的。
+// removeUnrecorded 删除新建时没记下 ID 的独立容器（opContainer 之后既无 opCreated 也无 opNotCreated）：
+// 仅在“创建时间晚于 opContainer、不属于 oldIDs、从未启动（状态为 created）且镜像匹配（若有记录）”时才删除；
+// 已运行或镜像不符的同名容器（例如 409 竞争或崩溃后管理员手工创建的应急服务）一律保留并明确报告。
 func (u *undo) removeUnrecorded(ctx context.Context, e Entry, oldIDs map[string]bool, note func(string, ...any)) {
 	c, _, err := u.dc.InspectContainer(ctx, e.Name)
 	switch {
 	case docker.IsNotFound(err):
+		return
 	case err != nil:
 		note("没法确认本次新建的容器 %s 已经删除：%v", e.Name, err)
+		return
 	case oldIDs[c.ID]:
+		return
 	case !c.Created.After(e.Time):
 		u.logf("回滚：容器 %s 在迁入要新建它之前就有了，不是这次建的，没有删除", e.Name)
-	default:
-		u.removeCreated(ctx, e.Name, c.ID, note)
+		return
 	}
+	status := c.State.Status
+	if status == "" && c.State.Running {
+		status = "running"
+	}
+	if status != "" && status != "created" {
+		note("容器 %s（%s）不在本次新建记录中且状态为 %s，为避免误删其他容器已保留，请确认后手动处理",
+			e.Name, shortContainerID(c.ID), status)
+		return
+	}
+	if e.Image != "" && c.Image != "" && c.Image != e.Image {
+		note("容器 %s（%s）的镜像与本次迁入不一致，为避免误删其他容器已保留，请确认后手动处理",
+			e.Name, shortContainerID(c.ID))
+		return
+	}
+	u.removeCreated(ctx, e.Name, c.ID, note)
 }
 
 // removeHelper 删除 DockHop 自己的临时容器（按日志里记下的名字，名字里带着进程号）。
@@ -814,7 +835,7 @@ func (u *undo) cleanupCommitted(ctx context.Context, entries []Entry) []string {
 			if err := os.RemoveAll(e.Path); err != nil {
 				left = append(left, fmt.Sprintf("解压用的临时目录 %s：%v", e.Path, err))
 			}
-		case opStart, opStop, opVolume, opLink, opFile, opMkdir, opNetwork, opContainer, opCreated, opImages, opTag,
+		case opStart, opStop, opVolume, opLink, opFile, opMkdir, opNetwork, opContainer, opCreated, opNotCreated, opImages, opTag,
 			opComposeUp, opRebuilt, opCommit, opPartialCommit:
 			// 没有要删的回滚资料：数据卷、文件的备份在回滚资料目录里，跟着目录一起删
 		default:

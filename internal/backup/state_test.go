@@ -55,7 +55,7 @@ func stoppedDocker(t *testing.T) (*docker.Client, func() []string) {
 func TestRecoverInterruptedUsesLock(t *testing.T) {
 	home := t.TempDir()
 	write := func() {
-		if err := writeStopped(home, []StoppedContainer{{Name: "web", ID: "abc", State: "running"}}); err != nil {
+		if err := writeStopped(home, "", []StoppedContainer{{Name: "web", ID: "abc", State: "running"}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -102,7 +102,7 @@ func TestRecoverInterruptedUsesLock(t *testing.T) {
 // Docker 临时出错、读不到停下的容器时，不能当作容器已经删掉、把停机记录删了。
 func TestRecoverInterruptedKeepsRecordOnDockerError(t *testing.T) {
 	home := t.TempDir()
-	if err := writeStopped(home, []StoppedContainer{{Name: "web", ID: "abc", State: "running"}}); err != nil {
+	if err := writeStopped(home, "", []StoppedContainer{{Name: "web", ID: "abc", State: "running"}}); err != nil {
 		t.Fatal(err)
 	}
 	fake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
@@ -124,7 +124,7 @@ func TestRecoverInterruptedKeepsRecordOnDockerError(t *testing.T) {
 // 恢复上次停下的容器时按 Ctrl+C：照样全部恢复，不能让剩下的一直停着。
 func TestRecoverInterruptedFinishesWhenCancelled(t *testing.T) {
 	home := t.TempDir()
-	if err := writeStopped(home, []StoppedContainer{{Name: "db", ID: "db", State: "running"}, {Name: "web", ID: "web", State: "running"}}); err != nil {
+	if err := writeStopped(home, "", []StoppedContainer{{Name: "db", ID: "db", State: "running"}, {Name: "web", ID: "web", State: "running"}}); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -181,7 +181,7 @@ func TestRecoverInterruptedStates(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			home := t.TempDir()
-			if err := writeStopped(home, []StoppedContainer{{Name: "web", ID: "abc", State: c.recorded}}); err != nil {
+			if err := writeStopped(home, "", []StoppedContainer{{Name: "web", ID: "abc", State: c.recorded}}); err != nil {
 				t.Fatal(err)
 			}
 			now := c.now
@@ -298,5 +298,44 @@ func TestRestoreStatesDetectsImmediateExit(t *testing.T) {
 				t.Fatalf("异常容器应判为恢复失败，实际：%v", failed)
 			}
 		})
+	}
+}
+
+// 切到另一台 Docker 引擎时，不能因为另一台引擎对源容器返回 404 就删掉停机记录；
+// 且容器处于 restarting（Running=true）时，cleanup 二次调用 restoreStates 也不能误判恢复并销账。
+func TestRecoverInterruptedEngineIDAndRestartingSecondPass(t *testing.T) {
+	home := t.TempDir()
+	if err := writeStopped(home, "ENGINE-SRC", []StoppedContainer{{Name: "web", ID: "abc", State: "running"}}); err != nil {
+		t.Fatal(err)
+	}
+	other := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/info" {
+			io.WriteString(w, `{"ID":"ENGINE-OTHER"}`)
+			return true
+		}
+		http.NotFound(w, r)
+		return true
+	})
+	var out bytes.Buffer
+	err := RecoverInterrupted(context.Background(), other.Client(), home, ui.New(&out, false, nil), ui.NewPrompter(nil, &out))
+	if err == nil || !strings.Contains(err.Error(), "另一台 Docker 引擎") {
+		t.Fatalf("切换引擎时必须拒绝并保留停机记录：%v", err)
+	}
+	if _, serr := os.Stat(statePath(home)); serr != nil {
+		t.Fatal("切错引擎时绝不能删除停机记录")
+	}
+
+	// 容器一直处于 restarting（Running=true）：即使已经不再调用 /start（模拟 cleanup 二次调 restoreStates），也必须判定失败。
+	restarting := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/containers/abc/json" {
+			io.WriteString(w, `{"Id":"abc","Name":"/web","State":{"Status":"restarting","Running":true}}`)
+			return true
+		}
+		http.NotFound(w, r)
+		return true
+	})
+	failed := restoreStates(context.Background(), restarting.Client(), []StoppedContainer{{Name: "web", ID: "abc", State: "running"}}, ui.New(&out, false, nil))
+	if len(failed) != 1 || failed[0] != "web" {
+		t.Fatalf("restarting（Running=true）在二次恢复时也必须判失败，实际：%v", failed)
 	}
 }

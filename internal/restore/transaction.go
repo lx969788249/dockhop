@@ -125,8 +125,8 @@ func (r *run) recoverInterrupted(ctx context.Context) error {
 		return err
 	}
 	r.undo.vio, _ = r.newVolumeIO(ctx)
-	if kept, ok := partialCommit(entries); ok {
-		return r.resumePartial(ctx, entries, kept)
+	if pc, ok := partialCommitEntry(entries); ok {
+		return r.resumePartial(ctx, entries, pc)
 	}
 	if committed(entries) {
 		if left := r.undo.cleanupCommitted(ctx, entries); len(left) > 0 {
@@ -190,6 +190,7 @@ func (r *run) parkLeftovers(left []string) error {
 }
 
 // checkJournalEngine 确认事务日志记录的 Docker 引擎 ID 与当前连接的引擎一致，防止切到另一台引擎后误删同名资源。
+// 当日志绑定了引擎 ID 时采用 fail-closed：读不到当前引擎 ID 或两者不一致一律中止恢复。
 func (r *run) checkJournalEngine(ctx context.Context, entries []Entry, dir string) error {
 	want := journalEngineID(entries)
 	if want == "" {
@@ -202,7 +203,13 @@ func (r *run) checkJournalEngine(ctx context.Context, entries []Entry, dir strin
 			r.engineID = cur
 		}
 	}
-	if cur != "" && cur != want {
+	if cur == "" {
+		return &ui.Failure{
+			Reason: "上次迁入的事务日志绑定了 Docker 引擎，但现在读不到当前 Docker 的引擎 ID，为了安全已中止恢复",
+			Hint:   "请确认当前连接的 Docker 正常运行后重试，或确认无误后手动处理 " + dir,
+		}
+	}
+	if cur != want {
 		return &ui.Failure{
 			Reason: "上次迁入的事务日志属于另一台 Docker 引擎，与当前连接的 Docker 不是同一个引擎，为了安全已中止恢复",
 			Hint:   "请切回上次迁入所用的 DOCKER_HOST 后再运行，或确认无误后手动处理 " + dir,

@@ -157,7 +157,7 @@ func changesStream(ctx context.Context, dc *docker.Client, id string, paths []st
 }
 
 // copyChanged 把容器 id 里的 p（文件或目录）抄进 tw。接口返回的路径相对于 p 的上级目录，改成相对于根目录；
-// 打包时已经没了的跳过。
+// 打包时已经没了的跳过。用 TarEOFChecker 确认上游归档带全零结束块，避免成员边界截断时被重写成合法空结尾而静默丢文件。
 func copyChanged(ctx context.Context, dc *docker.Client, id, p string, tw *tar.Writer) error {
 	rc, err := dc.GetArchive(ctx, id, p)
 	if docker.IsNotFound(err) {
@@ -168,15 +168,21 @@ func copyChanged(ctx context.Context, dc *docker.Client, id, p string, tw *tar.W
 	}
 	defer rc.Close()
 	prefix := strings.TrimPrefix(path.Dir(p), "/")
-	tr := tar.NewReader(rc)
+	trk := bundle.NewTarEOFChecker(rc)
+	tr := tar.NewReader(trk)
+	var afterData int64
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
+			if !trk.EndedWithZeroBlock(afterData) {
+				return fmt.Errorf("读取容器里的 %s 时归档提前结束（缺少 tar 结束标记）", p)
+			}
 			return nil
 		}
 		if err != nil {
 			return err
 		}
+		afterData = trk.BytesRead() + ((h.Size + 511) / 512 * 512)
 		h.Name = path.Join(prefix, h.Name)
 		if h.Typeflag == tar.TypeDir {
 			h.Name += "/"
@@ -359,9 +365,28 @@ func (h hostTar) entry(tw *tar.Writer, links map[host.FileID]string, p, real str
 		if err := tw.WriteHeader(hdr); err != nil {
 			return err
 		}
-		return copyOpen(h.ctx, tw, f, real, hdr.Size, h.allowShrink, h.logf)
+		if err := copyOpen(h.ctx, tw, f, real, hdr.Size, h.allowShrink, h.logf); err != nil {
+			return err
+		}
+		if !h.allowShrink {
+			return fileUnchanged(f, real, info)
+		}
+		return nil
 	}
 	return tw.WriteHeader(hdr)
+}
+
+// fileUnchanged 在停机打包读完普通文件后复核文件大小、修改时间和 inode，拦截变长、同长度原地改写或被替换的文件。
+func fileUnchanged(f *os.File, real string, before fs.FileInfo) error {
+	if after, err := f.Stat(); err == nil {
+		if after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) || !os.SameFile(before, after) {
+			return fmt.Errorf("文件 %s 在停机打包期间发生了变化（大小或修改时间改变），可能有宿主机进程仍在写入，已中止打包", real)
+		}
+	}
+	if cur, err := os.Lstat(real); err == nil && !os.SameFile(before, cur) {
+		return fmt.Errorf("文件 %s 在停机打包期间被替换了，可能有宿主机进程仍在写入，已中止打包", real)
+	}
+	return nil
 }
 
 func (h hostTar) name(p string) (string, error) {

@@ -26,14 +26,14 @@ func committed(entries []Entry) bool {
 	return false
 }
 
-// partialCommit 返回只提交了一部分时保留下来的组（见 commitPartial）。
-func partialCommit(entries []Entry) ([]string, bool) {
+// partialCommitEntry 返回只提交了一部分时的提交记录（含保留组、迁移口令及保留容器 ID 列表）。
+func partialCommitEntry(entries []Entry) (Entry, bool) {
 	for _, e := range entries {
 		if e.Op == opPartialCommit {
-			return e.Names, true
+			return e, true
 		}
 	}
-	return nil, false
+	return Entry{}, false
 }
 
 // decidePartial 有的服务没能启动、其他的已经正常运行时，决定怎么处理：返回 true 表示
@@ -96,26 +96,22 @@ func (r *migrate) commitPartial(ctx context.Context, ok, failed []*group) error 
 		return &ui.Failure{Reason: "事务日志读不了", Err: err}
 	}
 	var kept []string
+	var items []*citem
 	for _, g := range ok {
 		kept = append(kept, g.id)
+		items = append(items, g.items...)
 	}
-	if err := r.j.add(Entry{Op: opPartialCommit, Names: kept}); err != nil {
+	pc := Entry{Op: opPartialCommit, Names: kept, Token: r.opts.Link.Token, Done: doneContainersOf(items, r.sc)}
+	if err := r.j.add(pc); err != nil {
 		return err
 	}
 	r.j.close()
 	r.out.committed, r.out.partial = true, true
 	s.Note("删除没启动的服务")
 	s.Finish(ctx, func(ctx context.Context) {
-		r.out.rollbackIssues, r.out.cleanupLeft = r.finishPartial(ctx, entries, kept)
+		r.out.rollbackIssues, r.out.cleanupLeft = r.finishPartial(ctx, entries, pc)
 	})
 	r.out.rollbackDone = true
-	var items []*citem
-	for _, g := range ok {
-		items = append(items, g.items...)
-	}
-	if err := r.saveDone(items); err != nil {
-		s.Warn("没能记下已经迁入的服务（%v），重新迁入时会提示它们已存在", err)
-	}
 	r.noteKept(items)
 	if len(r.out.rollbackIssues) > 0 {
 		s.Fail()
@@ -125,24 +121,38 @@ func (r *migrate) commitPartial(ctx context.Context, ok, failed []*group) error 
 	return errPartial
 }
 
-// finishPartial 做完只提交了一部分（保留下来的组是 kept）的迁入：没保留的组按日志撤销，保留下来的组
-// 删除回滚资料（被替换的旧容器、回滚镜像、旧目录）。这两样都可以重复做，中途被强制结束时下次运行
-// 从头再做一遍（见 recoverInterrupted）。撤销有没做完的，日志原样留着，下次运行接着做；只是回滚
-// 资料有删不掉的，日志改写成全部提交，和全部成功时一样，下次运行接着删。
-func (r *run) finishPartial(ctx context.Context, entries []Entry, kept []string) (issues, left []string) {
-	drop, keep := splitPartial(entries, kept)
+// finishPartial 做完只提交了一部分（pc 记着保留下来的组、链接口令和保留容器 ID）的迁入：没保留的组按日志撤销，
+// 保留下来的组删除回滚资料并先持久化同链接重试跳过清单，再删除或改写事务日志。
+// 任意时机被强制结束，下次运行都能从日志幂等重建跳过清单并接着做完（见 resumePartial）。
+func (r *run) finishPartial(ctx context.Context, entries []Entry, pc Entry) (issues, left []string) {
+	drop, keep := splitPartial(entries, pc.Names)
 	issues = r.undo.rollback(ctx, drop)
 	left = r.undo.cleanupCommitted(ctx, keep)
-	switch {
-	case len(issues) > 0:
-	case len(left) > 0:
+	if len(issues) > 0 {
+		return issues, left
+	}
+	if len(pc.Done) > 0 {
+		token := pc.Token
+		if token == "" {
+			token = r.opts.Link.Token
+		}
+		eng := journalEngineID(entries)
+		if eng == "" {
+			eng = r.engineID
+		}
+		if err := r.mergeDone(token, eng, pc.Done); err != nil {
+			left = append(left, "没能记下已经迁入的服务（重试跳过清单）："+err.Error())
+			return issues, left
+		}
+	}
+	if len(left) > 0 {
 		if err := rewriteJournal(r.rbDir, append(keep, Entry{Op: opCommit, Time: time.Now()})); err != nil {
 			left = append(left, "事务日志没能改写："+err.Error())
 		}
-	default:
-		if err := os.RemoveAll(r.rbDir); err != nil {
-			r.Log.Printf("回滚资料目录没能删除：%v", err)
-		}
+		return issues, left
+	}
+	if err := os.RemoveAll(r.rbDir); err != nil {
+		r.Log.Printf("回滚资料目录没能删除：%v", err)
 	}
 	return issues, left
 }
@@ -170,13 +180,13 @@ func splitPartial(entries []Entry, kept []string) (drop, keep []Entry) {
 var errPartial = fmt.Errorf("只迁入了一部分：%w", ui.ErrReported)
 
 // resumePartial 接着做完上次只提交了一部分的迁入（见 finishPartial）：用户已经选了只保留正常运行的服务，
-// 删除没启动的服务时程序被结束了，接着做完，不再问。
-func (r *run) resumePartial(ctx context.Context, entries []Entry, kept []string) error {
+// 删除没启动的服务或保存跳过清单前程序被结束了，接着做完，不再问。
+func (r *run) resumePartial(ctx context.Context, entries []Entry, pc Entry) error {
 	s := r.Screen
 	s.Hold()
 	s.Println("上次迁入只保留了正常运行的服务，删除没启动的服务时被结束了，现在接着删除……")
 	var issues, left []string
-	s.Finish(ctx, func(ctx context.Context) { issues, left = r.finishPartial(ctx, entries, kept) })
+	s.Finish(ctx, func(ctx context.Context) { issues, left = r.finishPartial(ctx, entries, pc) })
 	r.out.rollbackIssues, r.out.rollbackDone = issues, true // 改动过这台服务器：之后取消、失败时结果里要这样写
 	r.cleanHelpers(context.WithoutCancel(ctx))
 	if len(left) > 0 {

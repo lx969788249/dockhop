@@ -70,6 +70,7 @@ type run struct {
 	opts           Options
 	started        time.Time
 	rid            string
+	engineID       string // 当前连接的 Docker 引擎稳定 ID（Info().ID），写入停机记录防跨引擎误删
 	workdir        string
 	stopped        []StoppedContainer // 已经停下、还没恢复的源容器
 	chosen         string             // 迁移哪些服务，写在步骤结果和最终结果里
@@ -140,6 +141,7 @@ func (r *run) steps(ctx context.Context) error {
 	if err != nil {
 		return &ui.Failure{Reason: "读取 Docker 信息失败", Err: err}
 	}
+	r.engineID = info.ID
 	tool, terr := compose.Detect(ctx, dc.Host())
 	envSummary := "Docker " + info.ServerVersion
 	if terr == nil {

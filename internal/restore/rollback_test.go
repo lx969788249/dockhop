@@ -1261,7 +1261,7 @@ func TestEveryOpHandled(t *testing.T) {
 		opContents: {Path: filepath.Join(dir, "disk"), Backup: filepath.Join(dir, "disk", ".dockhop-old-x"), Meta: &FileMeta{}},
 		opLink:     {Path: filepath.Join(dir, "link")},
 		opFile:     {Path: filepath.Join(dir, "file")}, opMkdir: {Path: filepath.Join(dir, "mkdir")},
-		opNetwork: {Name: "n"}, opContainer: {Name: "c"}, opCreated: {Name: "c", ID: "id-c"}, opHelper: {Name: "dockhop-helper-x"},
+		opNetwork: {Name: "n"}, opContainer: {Name: "c"}, opCreated: {Name: "c", ID: "id-c"}, opNotCreated: {Name: "c"}, opHelper: {Name: "dockhop-helper-x"},
 		opImages: {}, opTag: {Name: "app:1"}, opComposeUp: {Name: "p"}, opRebuilt: {Name: "p-app-1", ID: "id-r"},
 		opCommit: {}, opPartialCommit: {Names: []string{"1"}},
 	}
@@ -1833,4 +1833,90 @@ func TestRunStepsRecoversPanic(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "内部错误") {
 		t.Fatalf("runSteps 应捕获 panic 并返回内部错误，实际：%v", err)
 	}
+}
+
+// 独立容器创建遇 409 同名冲突（记录 opNotCreated）以及写 opCreated 前崩溃后出现运行中/异镜像同名容器时，
+// 回滚绝不能误删对方的容器；仅从未启动且镜像匹配的半成品才允许清理。
+func TestRollback409NotCreatedAndUnrecordedGuards(t *testing.T) {
+	t0 := time.Now().Add(-time.Minute)
+	tAfter := time.Now().Format(time.RFC3339Nano)
+
+	t.Run("409 冲突记录 opNotCreated 后回滚零删除", func(t *testing.T) {
+		var deleted []string
+		fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+			switch {
+			case req.Method == http.MethodGet && req.URL.Path == "/images/alpine:3.20/json":
+				io.WriteString(w, `{"Id":"sha256:want"}`)
+			case req.Method == http.MethodPost && req.URL.Path == "/containers/create":
+				http.Error(w, `{"message":"Conflict. The container name \"/web\" is already in use"}`, http.StatusConflict)
+			case req.Method == http.MethodGet && req.URL.Path == "/containers/web/json":
+				fmt.Fprintf(w, `{"Id":"foreign-live","Name":"/web","Image":"sha256:want","Created":%q,"State":{"Status":"running","Running":true}}`, tAfter)
+			case req.Method == http.MethodDelete:
+				deleted = append(deleted, req.URL.Path)
+				w.WriteHeader(204)
+			default:
+				return false
+			}
+			return true
+		})
+		dc := fake.Client()
+		mg := testMigrate(t, Deps{Docker: dc}, Options{})
+		mg.pkg.m = &bundle.Manifest{}
+		j, err := openJournal(mg.rbDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mg.j = j
+		t.Cleanup(func() { j.close() })
+		it := &citem{
+			m:   bundle.Container{Name: "web", Image: "alpine:3.20"},
+			img: "alpine:3.20",
+			raw: json.RawMessage(`{"Name":"/web","Config":{"Image":"alpine:3.20"},"HostConfig":{},"NetworkSettings":{"Networks":{}}}`),
+			c:   &docker.Container{Name: "/web"},
+		}
+		if err := mg.createContainer(context.Background(), it); err == nil {
+			t.Fatal("409 冲突时创建应失败")
+		}
+		mg.rollback(context.Background())
+		if len(deleted) != 0 {
+			t.Fatalf("409 冲突被拒后回滚绝不能删同名容器，却发出了删除：%v", deleted)
+		}
+	})
+
+	t.Run("崩溃窗口出现运行中应急容器或不同镜像容器时保留并报告", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, status, img string
+			running, wantDel  bool
+		}{
+			{"运行中应急容器", "running", "sha256:want", true, false},
+			{"不同镜像的 created 容器", "created", "sha256:other", false, false},
+			{"同镜像未启动半成品", "created", "sha256:want", false, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var deleted []string
+				fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+					switch {
+					case req.Method == http.MethodGet && req.URL.Path == "/containers/web/json":
+						fmt.Fprintf(w, `{"Id":"cid","Name":"/web","Image":%q,"Created":%q,"State":{"Status":%q,"Running":%v}}`,
+							tc.img, tAfter, tc.status, tc.running)
+					case req.Method == http.MethodDelete:
+						deleted = append(deleted, req.URL.Path)
+						w.WriteHeader(204)
+					default:
+						return false
+					}
+					return true
+				})
+				var out bytes.Buffer
+				u := testUndo(t, fake.Client(), ui.New(&out, false, nil))
+				problems := u.rollback(context.Background(), []Entry{{Op: opContainer, Time: t0, Name: "web", Image: "sha256:want"}})
+				if tc.wantDel && (len(deleted) != 1 || len(problems) != 0) {
+					t.Fatalf("半成品应清理：deleted=%v problems=%v", deleted, problems)
+				}
+				if !tc.wantDel && (len(deleted) != 0 || len(problems) == 0) {
+					t.Fatalf("外部容器必须保留并报告：deleted=%v problems=%v", deleted, problems)
+				}
+			})
+		}
+	})
 }

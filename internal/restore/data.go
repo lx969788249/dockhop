@@ -279,6 +279,9 @@ func (r *migrate) restoreLink(link, target string) error {
 	if link == "" {
 		return nil
 	}
+	if spec.IsSystemPrefix(link) {
+		return fmt.Errorf("软链接路径 %s 属于系统敏感目录，为了安全拒绝创建", link)
+	}
 	if st, err := os.Lstat(link); err == nil {
 		if st.Mode()&os.ModeSymlink != 0 {
 			if host.RealPath(link) == host.RealPath(target) {

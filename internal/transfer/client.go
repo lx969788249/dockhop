@@ -1,6 +1,7 @@
 package transfer
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -101,8 +102,16 @@ func statusError(link crypto.Link, code int) error {
 }
 
 // FetchPlan 下载加密的迁移计划（很小）。旧服务器没有提供时返回 ErrNoPlan。
+// 与 Download 一样对正文读取做无进展超时与总时限保护，避免收到响应头后连接卡死导致迁入一直挂起。
 func (c *Client) FetchPlan(ctx context.Context) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.link.PlanURL(), nil)
+	stall := cmp.Or(c.ReadTimeout, 60*time.Second)
+	totalLimit := max(stall*4, 2*time.Minute)
+	if c.ReadTimeout > 0 && c.ReadTimeout < time.Second {
+		totalLimit = max(stall*10, 5*time.Second)
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, totalLimit)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, c.link.PlanURL(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -121,7 +130,30 @@ func (c *Client) FetchPlan(ctx context.Context) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, statusError(c.link, resp.StatusCode)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	return readAllWithStall(ctx, reqCtx, cancel, io.LimitReader(resp.Body, 64<<20), stall)
+}
+
+func readAllWithStall(outer, reqCtx context.Context, cancel context.CancelFunc, r io.Reader, stall time.Duration) ([]byte, error) {
+	timer := time.AfterFunc(stall, cancel)
+	defer timer.Stop()
+	var out bytes.Buffer
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := r.Read(buf)
+		if n > 0 {
+			timer.Reset(stall)
+			out.Write(buf[:n])
+		}
+		if err == io.EOF {
+			return out.Bytes(), nil
+		}
+		if err != nil {
+			if outer.Err() == nil && reqCtx.Err() != nil {
+				return nil, fmt.Errorf("读取迁移计划超时（连接卡住，%s没有收到数据）", stall)
+			}
+			return nil, err
+		}
+	}
 }
 
 func (c *Client) bundleExists(ctx context.Context) bool {

@@ -9,7 +9,11 @@ import (
 )
 
 func TestIsSystemPath(t *testing.T) {
-	yes := []string{"/etc/localtime", "/proc/1/fd", "/var/run/docker.sock", "/run/user/1000", "/", "/opt", "/etc/", "/home/user/.docker/run/docker.sock"}
+	yes := []string{
+		"/etc/localtime", "/proc/1/fd", "/var/run/docker.sock", "/run/user/1000", "/", "/opt", "/etc/",
+		"/home/user/.docker/run/docker.sock", "/etc/ssh/sshd_config", "/etc/sudoers.d/app", "/etc/cron.d/job",
+		"/var/spool/cron/crontabs/root", "/root/.ssh/authorized_keys", "/usr/local/bin/evil", "/etc/ld.so.preload",
+	}
 	no := []string{"/opt/app", "/srv/data", "/etc/nginx", "/etc/letsencrypt", "/home/user/data", "/var/lib/mysql", "/runner", "/procfs"}
 	for _, p := range yes {
 		if !IsSystemPath(p) {
@@ -20,6 +24,12 @@ func TestIsSystemPath(t *testing.T) {
 		if IsSystemPath(p) {
 			t.Errorf("%s 不应算宿主机系统路径", p)
 		}
+	}
+	if IsSystemPrefix("/root") || IsSystemPrefix("/opt") {
+		t.Error("精确匹配的大目录不应算系统敏感前缀（允许共享项目目录模式）")
+	}
+	if !IsSystemPrefix("/etc/cron.d/job") || !IsSystemPrefix("/root/.ssh") {
+		t.Error("高危系统安全前缀必须被 IsSystemPrefix 拦截")
 	}
 }
 
@@ -83,6 +93,21 @@ func TestLayerChanges(t *testing.T) {
 	keep, _ = LayerChanges([]docker.Change{{Path: "/sbin", Kind: 1}, {Path: "/sbin/docker-init", Kind: 1}, {Path: "/sbin/mytool", Kind: 1}}, nil)
 	if strings.Join(keep, ",") != "/sbin/mytool" {
 		t.Errorf("/sbin 里用户自己加的文件仍要迁移：%v", keep)
+	}
+	// 普通业务目录名以 /proc、/sys、/dev 开头（例如 /processing、/system-data）不能被误判成内核伪文件系统。
+	// 同时验证 topmost 在 ASCII 中 '-' < '/' 场景下（/orders、/orders-cache、/orders/record）不重复打包子路径。
+	keep, _ = LayerChanges([]docker.Change{
+		{Path: "/proc/1/fd", Kind: 1},
+		{Path: "/sys/fs/cgroup", Kind: 1},
+		{Path: "/processing/order.json", Kind: 1},
+		{Path: "/system-data/state.db", Kind: 1},
+		{Path: "/orders", Kind: 1},
+		{Path: "/orders-cache", Kind: 1},
+		{Path: "/orders/record", Kind: 1},
+		{Path: "/orders/sub/item", Kind: 1},
+	}, nil)
+	if want := "/orders,/orders-cache,/processing/order.json,/system-data/state.db"; strings.Join(keep, ",") != want {
+		t.Errorf("业务目录和祖先去重结果不对：%v，期望 %s", keep, want)
 	}
 }
 

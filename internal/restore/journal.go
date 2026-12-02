@@ -2,6 +2,7 @@ package restore
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/lx969788249/dockhop/internal/host"
+	"github.com/lx969788249/dockhop/internal/spec"
 )
 
 // 事务日志：迁入时对新服务器的每一处改动，都先在日志里追加一条记录（写到磁盘）
@@ -37,8 +39,9 @@ const (
 	opFile          Op = "file"           // 写入 Compose 项目里的文件（Path、Existed、Backup）
 	opMkdir         Op = "mkdir"          // 新建目录（Path）
 	opNetwork       Op = "network"        // 新建网络（Name）
-	opContainer     Op = "container"      // 要新建容器（Name）：建之前先记下，建好了再记 opCreated
-	opCreated       Op = "created"        // 新建的容器建好了（Name；ID：它的 ID），回滚时按 ID 删
+	opContainer     Op = "container"      // 要新建容器（Name、可选 Image）：建之前先记下，建好了再记 opCreated
+	opCreated       Op = "created"        // 新建的容器建好了（Name；ID：它的 ID；Compose 容器的 Names[0] 为项目名），回滚时按 ID 删
+	opNotCreated    Op = "not_created"    // Docker 明确拒绝创建（如 409 同名冲突），本次事务未建出该容器，回滚不得按名误删
 	opHelper        Op = "helper"         // 新建临时容器（Name），用完就删
 	opImages        Op = "images"         // 加载镜像之前这台服务器上已有的镜像（Names：镜像 ID），回滚时这些一个不删
 	opTag           Op = "tag"            // 镜像名要改为指向迁入的镜像（Name；ID：原来指向的镜像，为空表示原来没有这个名字）
@@ -81,6 +84,7 @@ var opRules = map[Op]opRule{
 	opNetwork:       {hasName, byGroup},
 	opContainer:     {hasName, byGroup},
 	opCreated:       {hasNameID, byGroup},
+	opNotCreated:    {hasName, byGroup},
 	opHelper:        {hasName, byGroup},
 	opImages:        {always, alwaysUndo},
 	opTag:           {hasName, byGroup},
@@ -116,6 +120,7 @@ type Entry struct {
 	EngineID string            `json:"engine_id,omitempty"` // 只有 opStart 用：绑定执行本次事务的 Docker 引擎 ID，防止切错引擎误删资源
 	Name     string            `json:"name,omitempty"`
 	ID       string            `json:"id,omitempty"`
+	Image    string            `json:"image,omitempty"` // 只有 opContainer 用：期望建出的容器镜像 ID，供崩溃恢复核验归属
 	State    string            `json:"state,omitempty"`
 	Path     string            `json:"path,omitempty"`
 	Backup   string            `json:"backup,omitempty"`
@@ -124,6 +129,8 @@ type Entry struct {
 	Old      []OldContainer    `json:"old,omitempty"`
 	Images   map[string]string `json:"images,omitempty"` // 容器 ID → 回滚镜像
 	Names    []string          `json:"names,omitempty"`  // 按记录类型各有含义，见上面每种记录的说明
+	Token    string            `json:"token,omitempty"`  // 只有 opPartialCommit 用：迁移链接口令，供中断恢复重建重试跳过清单
+	Done     []doneContainer   `json:"done,omitempty"`   // 只有 opPartialCommit 用：保留下来的容器及新 ID，供中断恢复幂等写入重试清单
 	Group    string            `json:"group,omitempty"`  // 属于哪一组服务（见 groups.go）；为空表示整次迁入共用
 	Meta     *FileMeta         `json:"meta,omitempty"`   // 原地换内容时，目录本身原来的属主、权限、修改时间、扩展属性
 }
@@ -256,8 +263,9 @@ var ErrJournalDamaged = errors.New("事务日志中间有一条记录损坏了")
 // 改动就永远留下了，所以这个版本不自动撤销；用认得它的版本运行就能接着处理。
 var ErrJournalNewer = errors.New("事务日志里有这个版本不认识的记录，多半是更新版本的 DockHop 写的")
 
-// readJournal 读出日志里的全部记录。最后一行写了一半（写的时候断电）时忽略那一行：
-// 记录总是在改动之前写的，没写完说明那处改动还没发生。别的行读不懂时返回错误。
+// readJournal 读出日志里的全部记录。只有最后一行没有换行符且到文件末尾（写到一半断电）时才忽略那一行：
+// 记录总是在改动之前写的，没写完说明那处改动还没发生。已经带换行符却解析失败（含最后一行，例如 opCommit 损坏）
+// 一律按损坏报错，绝不静默丢弃。
 func readJournal(dir string) ([]Entry, error) {
 	f, err := os.Open(journalPath(dir))
 	if err != nil {
@@ -265,7 +273,6 @@ func readJournal(dir string) ([]Entry, error) {
 	}
 	defer f.Close()
 	var out []Entry
-	bad := 0 // 读不懂的那一行的行号
 	rd := bufio.NewReader(f)
 	for n := 1; ; n++ {
 		// 一行多长都读完：原地换内容的目录顶层东西极多时，记下它们名字的那一行可能很长。
@@ -276,20 +283,19 @@ func readJournal(dir string) ([]Entry, error) {
 		if len(line) == 0 { // 读完了
 			return out, nil
 		}
-		if bad > 0 {
-			return nil, fmt.Errorf("%w（第 %d 行）", ErrJournalDamaged, bad)
-		}
 		var e Entry
-		if err := json.Unmarshal(line, &e); err != nil || e.Op == "" {
-			bad = n
-			continue
+		if uerr := json.Unmarshal(line, &e); uerr != nil || e.Op == "" {
+			if err == io.EOF && !bytes.HasSuffix(line, []byte{'\n'}) {
+				return out, nil
+			}
+			return nil, fmt.Errorf("%w（第 %d 行）", ErrJournalDamaged, n)
 		}
 		if _, ok := opRules[e.Op]; !ok {
 			return nil, fmt.Errorf("%w（第 %d 行：%q）", ErrJournalNewer, n, e.Op)
 		}
 		origOp := e.Op
 		e = upgrade(e)
-		if !validReadEntry(e, origOp) || !safeJournalPaths(e) {
+		if !validReadEntry(e, origOp) || !safeJournalPaths(e, dir) {
 			return nil, fmt.Errorf("%w（第 %d 行）", ErrJournalDamaged, n)
 		}
 		out = append(out, e)
@@ -305,12 +311,20 @@ func validReadEntry(e Entry, origOp Op) bool {
 	return opRules[e.Op].check(e)
 }
 
-// safeJournalPaths 复核会删改宿主机路径的日志记录：路径必须是绝对路径且绝不能是根目录 /，
-// 防止损坏或被篡改的事务日志在自动恢复时造成误删。
-func safeJournalPaths(e Entry) bool {
+// safeJournalPaths 复核会删改宿主机路径的日志记录：路径必须是绝对路径、绝不能是根目录或系统敏感前缀，
+// 且 opFile/opVolume 的备份文件必须落在回滚目录内，防止损坏或被篡改的事务日志在自动恢复时误删或越权写系统文件。
+func safeJournalPaths(e Entry, dir string) bool {
+	rbRoot := filepath.Dir(filepath.Clean(dir))
 	switch e.Op {
-	case opStage, opBind, opContents, opFile, opLink, opMkdir:
-		return filepath.IsAbs(e.Path) && filepath.Clean(e.Path) != "/"
+	case opStage, opBind, opContents, opLink, opMkdir:
+		return filepath.IsAbs(e.Path) && filepath.Clean(e.Path) != "/" && !spec.IsSystemPrefix(e.Path)
+	case opFile:
+		if !filepath.IsAbs(e.Path) || filepath.Clean(e.Path) == "/" || spec.IsSystemPrefix(e.Path) {
+			return false
+		}
+		return e.Backup == "" || (filepath.IsAbs(e.Backup) && spec.Within(e.Backup, rbRoot))
+	case opVolume:
+		return e.Backup == "" || (filepath.IsAbs(e.Backup) && spec.Within(e.Backup, rbRoot))
 	}
 	return true
 }

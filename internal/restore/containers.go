@@ -18,6 +18,7 @@ import (
 	"github.com/lx969788249/dockhop/internal/docker"
 	"github.com/lx969788249/dockhop/internal/preflight"
 	"github.com/lx969788249/dockhop/internal/spec"
+	"github.com/lx969788249/dockhop/internal/ui"
 )
 
 // 创建容器：独立容器按原始配置创建，Compose 项目的容器交给 Compose 创建，再放回容器里的改动和
@@ -262,11 +263,20 @@ func (r *migrate) createContainer(ctx context.Context, it *citem) error {
 	if err != nil {
 		return fmt.Errorf("容器 %s 的配置有问题：%v", it.m.Name, err)
 	}
-	if err := r.j.add(Entry{Op: opContainer, Name: it.m.Name}); err != nil {
+	wantImg := ""
+	if img, err := r.Docker.InspectImage(ctx, it.img); err == nil {
+		wantImg = img.ID
+	}
+	if err := r.j.add(Entry{Op: opContainer, Name: it.m.Name, Image: wantImg}); err != nil {
 		return err
 	}
 	id, err := r.Docker.CreateContainer(ctx, it.m.Name, built.Body)
 	if err != nil {
+		if docker.IsClientError(err) {
+			// Docker 返回明确的 4xx 拒绝（例如 409 同名冲突），说明本次事务没有建出该容器，
+			// 记下 opNotCreated 防止回滚按名字误删他人刚建的同名容器。
+			_ = r.j.add(Entry{Op: opNotCreated, Name: it.m.Name})
+		}
 		return fmt.Errorf("容器 %s 创建失败：%v", it.m.Name, err)
 	}
 	// 建好就记下 ID，回滚按它删（见 opCreated）。记不下来就马上删掉它：留着的话，回滚分不清它是不是这次建的。
@@ -317,10 +327,20 @@ func (r *migrate) transplantAnonymous(ctx context.Context, it *citem, newID stri
 			cur = c
 		}
 		target := ""
+		named := ""
 		for _, nm := range cur.Mounts {
 			if nm.Type == "volume" && nm.Destination == m.Destination {
-				target = nm.Name
+				if spec.IsAnonymousVolume(nm.Name) {
+					target = nm.Name
+				} else {
+					named = nm.Name
+				}
 			}
+		}
+		if named != "" {
+			// 绝不清空有名字的数据卷：配置漂移导致 Compose 把原匿名卷挂载成了已有外部命名卷或新命名卷，
+			// 直接清空会破坏目标机原有业务数据且无回滚备份。
+			return fmt.Errorf("容器 %s 的 %s 在旧服务器上是匿名卷，但在新服务器上挂载了有名字的数据卷 %s（配置文件与旧服务器运行状态不一致），为了保护数据已中止迁入", it.m.Name, m.Destination, named)
 		}
 		if target == "" {
 			r.Screen.Warn("容器 %s 的 %s 在新服务器上不是匿名卷了，那里的数据没有迁入", it.m.Name, m.Destination)
@@ -353,7 +373,7 @@ func (r *migrate) createProject(ctx context.Context, u *unit) error {
 	services := uniqueServices(members)
 	configured, err := r.tool.Services(ctx, cp)
 	if err != nil {
-		r.Log.Printf("读不出 Compose 项目 %s 的配置：%v", p.Name, err)
+		r.Log.LocalPrintf("读不出 Compose 项目 %s 的配置：%v", p.Name, err)
 	}
 	// 旧版本镜像、改名的 digest 镜像、删掉了文件的镜像，以及只写了 build: 没写 image: 的服务
 	// （避免 v1→v2 默认镜像名 proj_svc / proj-svc 不一致或触发重新构建）：用一个临时的覆盖文件
@@ -403,7 +423,11 @@ func (r *migrate) createProject(ctx context.Context, u *unit) error {
 			args = append(args, "--scale", fmt.Sprintf("%s=%d", svc, want))
 		}
 	}
-	if err := r.tool.Exec(ctx, cp, r.Log.Printf, append(args, services...)...); err != nil {
+	if err := r.tool.Exec(ctx, cp, r.Log.LocalPrintf, append(args, services...)...); err != nil {
+		var ce *compose.ExecError
+		if errors.As(err, &ce) && ce.Detail != "" {
+			return &ui.Failure{Reason: "Compose 项目 " + p.Name + " 的 " + ce.Cmd + " 失败", Local: ce.Detail}
+		}
 		return err
 	}
 	list, err := r.Docker.ContainersByLabel(ctx, "com.docker.compose.project="+p.Name)
@@ -520,6 +544,9 @@ func (r *migrate) ensureNetwork(ctx context.Context, name string, raw json.RawMe
 		if r.chk.d.ReuseExisting(name) {
 			r.Screen.Detail("按检查时的选择沿用新服务器上已有的网络 %s", name)
 			return nil
+		}
+		if cur.Internal != n.Internal {
+			return fmt.Errorf("新服务器上已有同名网络 %s，但外部访问隔离设置与旧服务器不同；为了安全没有改动或复用它", name)
 		}
 		if driverName(cur.Driver) != driverName(n.Driver) || !sameSubnets(cur.IPAM.Config, n.IPAM.Config) && !r.chk.d.AutoSubnetFor(name) {
 			return fmt.Errorf("新服务器上已有同名网络 %s，但设置和旧服务器不同；为了不影响用它的其他容器，没有改动它", name)

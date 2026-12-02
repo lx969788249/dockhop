@@ -182,6 +182,8 @@ func (r *Runner) resolve(i Issue, d *Decisions, n, total int, auto bool) error {
 		return q.sharedData()
 	case "ip_conflict", "subnet_conflict", "network_mismatch":
 		return q.network()
+	case "network_isolation":
+		return q.networkIsolation()
 	case "volume_mismatch":
 		return q.volume()
 	case "digest":
@@ -403,6 +405,23 @@ func (q *question) network() error {
 	default:
 		q.d.ReuseNetwork = add(q.d.ReuseNetwork, i.Network)
 	}
+	return nil
+}
+
+// networkIsolation 处理同名网络的 internal 外部隔离属性与旧服务器不同：
+// 绝不在 --yes 下静默放行，防止原本内部隔离的网络迁入后意外暴露外部访问。
+func (q *question) networkIsolation() error {
+	if q.i.Project != "" {
+		return q.fixOrSkipProject("", "网络 "+q.i.Network+" 的外部访问隔离设置不同")
+	}
+	c, err := q.manual("", "取消迁入，我先在新服务器上处理这个网络（推荐）", "确认并继续使用新服务器上已有的这个网络（隔离设置将按新服务器生效）")
+	if err != nil {
+		return err
+	}
+	if c != 2 {
+		return errCancel
+	}
+	q.d.ReuseNetwork = add(q.d.ReuseNetwork, q.i.Network)
 	return nil
 }
 

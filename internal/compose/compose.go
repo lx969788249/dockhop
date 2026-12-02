@@ -80,10 +80,19 @@ func (t *Tool) args(p Project, withDir bool, extra ...string) []string {
 	return append(a, extra...)
 }
 
+// VolumeMount 是 Compose 配置里一个服务的挂载声明（由 docker compose config --format json 展开）。
+type VolumeMount struct {
+	Type   string `json:"type"`   // volume、bind、tmpfs 等
+	Source string `json:"source"` // 卷键名或宿主机路径；匿名卷为空
+	Target string `json:"target"` // 容器内挂载路径
+	Volume string `json:"-"`      // type=="volume" 时解析后的实际 Docker 卷名；匿名卷为空
+}
+
 // Service 是按现在的文件算出来的一个服务的配置（只取用到的部分）。
 type Service struct {
 	Image       string             `json:"image"`
 	Environment map[string]*string `json:"environment"`
+	Volumes     []VolumeMount      `json:"volumes"`
 	Scale       *int               `json:"scale"`
 	Deploy      *struct {
 		Replicas *int `json:"replicas"`
@@ -137,15 +146,45 @@ func (t *Tool) Services(ctx context.Context, p Project) (map[string]Service, err
 	}
 	var cfg struct {
 		Services map[string]Service `json:"services"`
+		Volumes  map[string]struct {
+			Name string `json:"name"`
+		} `json:"volumes"`
 	}
 	if err := json.Unmarshal([]byte(out), &cfg); err != nil {
 		return nil, fmt.Errorf("读不懂 docker compose config 的输出：%v", err)
 	}
+	for name, svc := range cfg.Services {
+		for i := range svc.Volumes {
+			v := &svc.Volumes[i]
+			if v.Type != "volume" || v.Source == "" {
+				continue
+			}
+			if top, ok := cfg.Volumes[v.Source]; ok && top.Name != "" {
+				v.Volume = top.Name
+			} else {
+				v.Volume = v.Source
+			}
+		}
+		cfg.Services[name] = svc
+	}
 	return cfg.Services, nil
 }
 
+// ExecError 表示 Compose 子命令执行失败：Cmd 不含配置内容，Detail 为节选的原始报错行（仅本地显示与记录）。
+type ExecError struct {
+	Cmd    string
+	Detail string
+}
+
+func (e *ExecError) Error() string {
+	if e.Detail == "" {
+		return e.Cmd + " 失败"
+	}
+	return e.Cmd + " 失败：" + e.Detail
+}
+
 // Exec 在项目目录里执行一条 compose 命令（例如 up --no-start），输出写进日志。
-// 失败时返回最后几行输出。
+// 失败时返回 *ExecError，调用方可分离安全摘要与仅本地展示的原始报错行。
 func (t *Tool) Exec(ctx context.Context, p Project, logf func(string, ...any), args ...string) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
@@ -160,7 +199,7 @@ func (t *Tool) Exec(ctx context.Context, p Project, logf func(string, ...any), a
 		logf("%s", text)
 	}
 	if err != nil {
-		return fmt.Errorf("%s 失败：%s", strings.Join(args[:min(len(args), 2)], " "), keyLines(text))
+		return &ExecError{Cmd: strings.Join(args[:min(len(args), 2)], " "), Detail: keyLines(text)}
 	}
 	return nil
 }

@@ -75,6 +75,12 @@ func IsConflict(err error) bool {
 	return errors.As(err, &e) && e.Status == http.StatusConflict
 }
 
+// IsClientError 表示 Docker 返回了明确的 4xx 拒绝（如 409 同名冲突、400 参数错误），没有创建目标对象。
+func IsClientError(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Status >= 400 && e.Status < 500
+}
+
 // ErrNotRunning 表示连不上 Docker。
 var ErrNotRunning = errors.New("连不上 Docker")
 

@@ -3,6 +3,7 @@ package transfer
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"net/http"
@@ -206,4 +207,43 @@ func httptestServer(t *testing.T, h http.HandlerFunc) testServer {
 	t.Cleanup(func() { s.Close() })
 	port := ln.Addr().(*net.TCPAddr).Port
 	return testServer{url: "http://127.0.0.1:" + strconv.Itoa(port) + "/file", port: port}
+}
+
+// 取迁移计划时服务端发完响应头和首字节后停顿不动：FetchPlan 必须按 ReadTimeout 及时取消，不能永久挂死。
+func TestFetchPlanStallTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, err := crypto.NewLink("127.0.0.1", ln.Addr().(*net.TCPAddr).Port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := make(chan struct{})
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("{"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-block
+	})}
+	tlsCfg, err := link.ServerTLS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsLn := tls.NewListener(ln, tlsCfg)
+	go srv.Serve(tlsLn)
+	t.Cleanup(func() { close(block); srv.Close() })
+
+	c := NewClient(link, 2*time.Second, nil)
+	c.ReadTimeout = 80 * time.Millisecond
+	start := time.Now()
+	_, err = c.FetchPlan(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "超时") {
+		t.Fatalf("正文卡住时 FetchPlan 必须超时返回：%v", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("超时时间过长：%s", time.Since(start))
+	}
 }

@@ -44,7 +44,7 @@ func buildPlan(m *bundle.Manifest, col *collected, bundleSize int64, bundleSum s
 		p.Binds = append(p.Binds, bundle.PlanBind{Path: b.path, Link: b.link(), Links: linkPaths(b.links), Bytes: b.bytes})
 	}
 	for _, n := range col.networks {
-		p.Networks = append(p.Networks, bundle.PlanNetwork{Name: n.name, Driver: n.driver, Subnets: n.subnets, Compose: n.compose, Project: n.project})
+		p.Networks = append(p.Networks, bundle.PlanNetwork{Name: n.name, Driver: n.driver, Internal: n.internal, Subnets: n.subnets, Compose: n.compose, Project: n.project})
 	}
 	return p
 }

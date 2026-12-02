@@ -12,6 +12,7 @@ import (
 	"github.com/lx969788249/dockhop/internal/bundle"
 	"github.com/lx969788249/dockhop/internal/compose"
 	"github.com/lx969788249/dockhop/internal/crypto"
+	"github.com/lx969788249/dockhop/internal/docker"
 	"github.com/lx969788249/dockhop/internal/preflight"
 	"github.com/lx969788249/dockhop/internal/spec"
 	"github.com/lx969788249/dockhop/internal/ui"
@@ -177,13 +178,13 @@ func (r *run) scan(pkg *bundleFiles) error {
 			return err
 		}
 		for _, l := range b.AllLinks() {
-			if !filepath.IsAbs(l.Link) || filepath.Clean(l.Link) != l.Link || l.Link == "/" || !spec.Within(l.Target, b.Path) {
+			if !filepath.IsAbs(l.Link) || filepath.Clean(l.Link) != l.Link || l.Link == "/" || spec.IsSystemPrefix(l.Link) || !spec.Within(l.Target, b.Path) {
 				return fmt.Errorf("迁移包里目录 %s 的软链接不对：%q → %q", b.Path, l.Link, l.Target)
 			}
 		}
 	}
 	for _, p := range pkg.m.Projects {
-		if !filepath.IsAbs(p.WorkingDir) {
+		if !filepath.IsAbs(p.WorkingDir) || spec.IsSystemPrefix(p.WorkingDir) {
 			return fmt.Errorf("迁移包里 Compose 项目 %s 的目录不对：%q", p.Name, p.WorkingDir)
 		}
 		if p.DirParts > 0 {
@@ -199,6 +200,9 @@ func (r *run) scan(pkg *bundleFiles) error {
 		if p.OutParts > 0 {
 			roots := make([]string, len(p.Outside))
 			for i, o := range p.Outside {
+				if !filepath.IsAbs(o) || spec.IsSystemPrefix(o) {
+					return fmt.Errorf("迁移包里 Compose 项目 %s 引用的路径不对：%q", p.Name, o)
+				}
 				roots[i] = strings.TrimPrefix(o, "/")
 			}
 			if err := check("compose/"+p.Name+"/outside", p.OutParts, "Compose 项目 "+p.Name+" 引用的文件", roots...); err != nil {
@@ -223,10 +227,19 @@ func (r *run) checkCompose(ctx context.Context, tool *compose.Tool, pkg *bundleF
 	}
 	for _, p := range sc.projects {
 		s.Note("检查 Compose 项目 " + p.Name + " 的配置文件")
-		if err := r.checkProject(ctx, tool, pkg, p); err != nil {
+		if err := r.checkProject(ctx, tool, pkg, sc, p); err != nil {
+			var f *ui.Failure
+			if errors.As(err, &f) {
+				return f
+			}
 			hint := "检查这个项目的配置文件在新服务器的 docker compose " + tool.Version + " 上能不能用"
 			if tool.Legacy() {
 				hint = legacyHint(tool)
+			}
+			var ce *composeCheckError
+			if errors.As(err, &ce) {
+				return &ui.Failure{Reason: "新服务器上的 docker compose 读不懂 Compose 项目 " + p.Name + " 的配置文件（还没有改动新服务器）",
+					Local: ce.detail, Hint: hint}
 			}
 			return &ui.Failure{Reason: "新服务器上的 docker compose 读不懂 Compose 项目 " + p.Name + " 的配置文件（还没有改动新服务器）", Err: err,
 				Hint: hint}
@@ -235,9 +248,15 @@ func (r *run) checkCompose(ctx context.Context, tool *compose.Tool, pkg *bundleF
 	return nil
 }
 
-// checkProject 把项目目录解到临时目录里，执行 docker compose config -q。引用了项目目录
-// 以外的文件、或者用绝对路径引用文件时，临时目录里没有这些文件，相关的报错不算数。
-func (r *run) checkProject(ctx context.Context, tool *compose.Tool, pkg *bundleFiles, p bundle.Project) error {
+// composeCheckError 把 docker compose config 的原始报错行放进仅本地显示字段，避免 .env 里的敏感值随脱敏日志上传。
+type composeCheckError struct{ detail string }
+
+func (e *composeCheckError) Error() string { return e.detail }
+
+// checkProject 把项目目录解到临时目录里，执行 docker compose config -q，并核对配置里声明的命名卷
+// 是否与旧服务器运行容器的实际挂载一致。引用了项目目录以外的文件、或者用绝对路径引用文件时，临时目录里
+// 没有这些文件，相关的报错不算数。
+func (r *run) checkProject(ctx context.Context, tool *compose.Tool, pkg *bundleFiles, sc *scope, p bundle.Project) error {
 	files := p.ConfigArgs
 	if len(files) == 0 {
 		files = p.ConfigFiles
@@ -275,8 +294,14 @@ func (r *run) checkProject(ctx context.Context, tool *compose.Tool, pkg *bundleF
 		r.Log.Printf("Compose 项目 %s 的环境文件 %s 不在项目目录里，跳过检查", p.Name, outEnv)
 		return nil
 	}
-	err = tool.Exec(ctx, compose.Project{Name: p.Name, WorkingDir: stage, Files: args, EnvFiles: envArgs}, r.Log.Printf, "config", "-q")
+	stageProj := compose.Project{Name: p.Name, WorkingDir: stage, Files: args, EnvFiles: envArgs}
+	err = tool.Exec(ctx, stageProj, r.Log.LocalPrintf, "config", "-q")
 	if err == nil {
+		if services, serr := tool.Services(ctx, stageProj); serr == nil && services != nil {
+			return checkProjectMounts(p.Name, services, sc.items)
+		} else if serr != nil {
+			r.Log.LocalPrintf("检查 Compose 项目 %s 挂载声明时读不出配置：%v", p.Name, serr)
+		}
 		return nil
 	}
 	// 只检查新服务器的 Compose 读不读得懂配置；报错说的是检查时手边没有的文件（迁入时会和
@@ -286,8 +311,53 @@ func (r *run) checkProject(ctx context.Context, tool *compose.Tool, pkg *bundleF
 		r.Log.Printf("检查 Compose 项目 %s 时的报错涉及临时目录里没有的文件，不算数", p.Name)
 		return nil
 	}
-	msg = strings.TrimPrefix(msg, "config -q 失败：")
-	return errors.New(strings.ReplaceAll(msg, stage, p.WorkingDir))
+	detail := strings.TrimPrefix(msg, "config -q 失败：")
+	var ce *compose.ExecError
+	if errors.As(err, &ce) && ce.Detail != "" {
+		detail = ce.Detail
+	}
+	return &composeCheckError{detail: strings.ReplaceAll(detail, stage, p.WorkingDir)}
+}
+
+// checkProjectMounts 在动手改动新服务器之前核对 Compose 配置展开的命名卷是否与旧服务器运行容器的实际挂载一致，
+// 拦截“运行中是匿名卷或卷 A，但 Compose 文件已改成外部命名卷或卷 B”的配置漂移。
+func checkProjectMounts(project string, services map[string]compose.Service, items []*citem) error {
+	for _, it := range items {
+		if it.m.Project != project || it.c == nil {
+			continue
+		}
+		svc, ok := services[it.m.Service]
+		if !ok {
+			continue
+		}
+		actual := make(map[string]docker.Mount, len(it.c.Mounts))
+		for _, m := range it.c.Mounts {
+			actual[filepath.Clean(m.Destination)] = m
+		}
+		for _, vm := range svc.Volumes {
+			if vm.Type != "volume" || vm.Volume == "" || vm.Target == "" {
+				continue
+			}
+			dest := filepath.Clean(vm.Target)
+			cur, has := actual[dest]
+			if !has || cur.Type != "volume" {
+				continue
+			}
+			if !spec.IsAnonymousVolume(cur.Name) && cur.Name == vm.Volume {
+				continue
+			}
+			was := "数据卷 " + cur.Name
+			if spec.IsAnonymousVolume(cur.Name) {
+				was = "匿名卷"
+			}
+			return &ui.Failure{
+				Reason: fmt.Sprintf("Compose 项目 %s 的服务 %s 配置文件将 %s 挂载为数据卷 %s，但旧服务器运行的容器实际使用的是%s（配置和运行中的容器不一致，还没有改动新服务器）",
+					project, it.m.Service, dest, vm.Volume, was),
+				Hint: "请先在旧服务器让运行中的容器与 Compose 文件一致（docker compose up -d）后再重新迁出",
+			}
+		}
+	}
+	return nil
 }
 
 // stagePaths 把 paths（绝对路径或相对于 workingDir）映射到临时目录 stage 下；有路径不在 workingDir

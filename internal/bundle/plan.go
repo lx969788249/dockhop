@@ -117,11 +117,12 @@ func (b PlanBind) AllLinks() []string {
 
 // PlanNetwork 是一个自定义网络。
 type PlanNetwork struct {
-	Name    string   `json:"name"`
-	Driver  string   `json:"driver"`
-	Subnets []string `json:"subnets,omitempty"`
-	Compose bool     `json:"compose,omitempty"` // 由 Compose 创建，迁入时交给 Compose
-	Project string   `json:"project,omitempty"` // 所属的 Compose 项目名（未迁移该项目时由 DockHop 自己建网）
+	Name     string   `json:"name"`
+	Driver   string   `json:"driver"`
+	Internal bool     `json:"internal,omitempty"` // 是否禁止外部访问（Docker network internal）
+	Subnets  []string `json:"subnets,omitempty"`
+	Compose  bool     `json:"compose,omitempty"` // 由 Compose 创建，迁入时交给 Compose
+	Project  string   `json:"project,omitempty"` // 所属的 Compose 项目名（未迁移该项目时由 DockHop 自己建网）
 }
 
 // EncryptPlan 把迁移计划加密后写到 w。

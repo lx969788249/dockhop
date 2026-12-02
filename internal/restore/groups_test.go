@@ -560,3 +560,88 @@ func TestRecoverInterruptedRejectsWrongEngineID(t *testing.T) {
 		t.Fatalf("跨引擎被拒时绝不能对错误引擎发任何写请求：%v", writes)
 	}
 }
+
+// 事务日志绑定了引擎 ID 但读不到当前引擎 ID（Info 失败或返回空 ID）时，必须 fail-closed 中止恢复。
+func TestCheckJournalEngineFailClosed(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "rb")
+	j, err := openJournalFor(dir, "ENGINE-A-UUID")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = j.add(Entry{Op: opVolume, Name: "vol"})
+	j.close()
+
+	fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+		if req.URL.Path == "/info" {
+			http.Error(w, `{"message":"daemon busy"}`, http.StatusServiceUnavailable)
+			return true
+		}
+		return false
+	})
+	dc := fake.Client()
+	r := partialRun(t, dir)
+	r.Docker, r.undo.dc = dc, dc
+	if err := r.recoverInterrupted(context.Background()); err == nil || !strings.Contains(err.Error(), "读不到当前 Docker 的引擎 ID") {
+		t.Fatalf("读不到引擎 ID 时必须 fail-closed 中止：%v", err)
+	}
+}
+
+// 部分提交在 opPartialCommit 落盘后、写完 doneState 前被中断：
+// 下次运行 resumePartial 清理日志前必须先幂等重建重试跳过清单，防止同链接 --existing replace 重试停掉已保留服务。
+func TestPartialCommitResumeRebuildsDoneState(t *testing.T) {
+	home := t.TempDir()
+	rbDir := filepath.Join(home, "rollback", "current")
+	j, err := openJournalFor(rbDir, "ENG-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = j.add(Entry{Op: opCreated, Name: "good", ID: "id-good", Group: "1"})
+	_ = j.add(Entry{Op: opCreated, Name: "bad", ID: "id-bad", Group: "2"})
+	_ = j.add(Entry{
+		Op:    opPartialCommit,
+		Names: []string{"1"},
+		Token: "tok123",
+		Done:  []doneContainer{{Name: "good", ID: "id-good"}},
+	})
+	j.close()
+
+	var deleted []string
+	fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+		switch {
+		case req.URL.Path == "/info":
+			io.WriteString(w, `{"ID":"ENG-1"}`)
+		case req.Method == http.MethodDelete && strings.HasPrefix(req.URL.Path, "/containers/"):
+			deleted = append(deleted, req.URL.Path)
+			w.WriteHeader(204)
+		case req.Method == http.MethodGet && req.URL.Path == "/containers/id-good/json":
+			io.WriteString(w, `{"Id":"id-good","Name":"/good","State":{"Status":"running","Running":true}}`)
+		default:
+			http.NotFound(w, req)
+		}
+		return true
+	})
+	dc := fake.Client()
+	r := testRun(t, Deps{Docker: dc, Home: home}, Options{})
+	r.opts.Link.Token = "tok123"
+	r.engineID = "ENG-1"
+	if err := r.recoverInterrupted(context.Background()); err != nil {
+		t.Fatalf("resumePartial 应成功：%v", err)
+	}
+	if strings.Join(deleted, ",") != "/containers/id-bad" {
+		t.Fatalf("只应删除失败组容器，实际删除：%v", deleted)
+	}
+	if _, err := os.Stat(rbDir); !os.IsNotExist(err) {
+		t.Fatal("清理完成后应删除回滚目录")
+	}
+	// 用同一链接重试：skipDone 必须认出已保留的 good 并跳过。
+	chk := &checked{}
+	r.skipDone(context.Background(), chk)
+	if !slices.Contains(chk.d.SkipContainers, "good") {
+		t.Fatalf("恢复后重试跳过清单应包含已保留容器 good：%v", chk.d.SkipContainers)
+	}
+	// 换一台引擎（ENG-2）时，readDone 必须忽略旧引擎的清单。
+	r.engineID = "ENG-2"
+	if st := r.readDone(); len(st.Containers) != 0 {
+		t.Fatalf("不同引擎不应复用旧引擎的重试跳过清单：%+v", st)
+	}
+}

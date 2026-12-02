@@ -372,6 +372,7 @@ func (sc *scope) splitGroups() (ok, failed []*group) {
 
 // doneState 记着同一个迁移链接上次已经迁入的服务，重试时跳过它们。
 type doneState struct {
+	EngineID   string          `json:"engine_id,omitempty"`
 	Containers []doneContainer `json:"containers"`
 }
 
@@ -381,30 +382,54 @@ type doneContainer struct {
 	Project string `json:"project,omitempty"` // 作为 Compose 项目迁入时的项目名
 }
 
-func (r *run) donePath() string {
-	return filepath.Join(r.Home, "state", "in-"+r.opts.Link.Token+".json")
+func (r *run) donePath() string { return r.donePathFor(r.opts.Link.Token) }
+
+func (r *run) donePathFor(token string) string {
+	return filepath.Join(r.Home, "state", "in-"+token+".json")
 }
 
-func (r *run) readDone() doneState {
+func (r *run) readDone() doneState { return r.readDoneFor(r.opts.Link.Token) }
+
+func (r *run) readDoneFor(token string) doneState {
 	var st doneState
-	if b, err := os.ReadFile(r.donePath()); err == nil {
+	if b, err := os.ReadFile(r.donePathFor(token)); err == nil {
 		_ = json.Unmarshal(b, &st)
+	}
+	if st.EngineID != "" && (r.engineID == "" || st.EngineID != r.engineID) {
+		return doneState{}
 	}
 	return st
 }
 
-// saveDone 把这次保留下来的服务加进记录。
-func (r *migrate) saveDone(items []*citem) error {
-	st := r.readDone()
-	seen := map[string]bool{}
-	var list []doneContainer
+func doneContainersOf(items []*citem, sc *scope) []doneContainer {
+	out := make([]doneContainer, 0, len(items))
 	for _, it := range items {
 		proj := ""
-		if it.m.Project != "" && r.sc.projectRestored(it.m.Project) {
+		if it.m.Project != "" && sc != nil && sc.projectRestored(it.m.Project) {
 			proj = it.m.Project
 		}
-		list = append(list, doneContainer{Name: it.m.Name, ID: it.newID, Project: proj})
-		seen[it.m.Name] = true
+		out = append(out, doneContainer{Name: it.m.Name, ID: it.newID, Project: proj})
+	}
+	return out
+}
+
+// mergeDone 把保留下来的容器清单幂等并入 state/in-<token>.json（以持久写入防止断电丢清单）。
+func (r *run) mergeDone(token, engineID string, added []doneContainer) error {
+	if token == "" || len(added) == 0 {
+		return nil
+	}
+	var st doneState
+	if b, err := os.ReadFile(r.donePathFor(token)); err == nil {
+		_ = json.Unmarshal(b, &st)
+	}
+	if st.EngineID != "" && engineID != "" && st.EngineID != engineID {
+		st = doneState{}
+	}
+	seen := map[string]bool{}
+	var list []doneContainer
+	for _, c := range added {
+		list = append(list, c)
+		seen[c.Name] = true
 	}
 	for _, c := range st.Containers {
 		if !seen[c.Name] {
@@ -412,18 +437,18 @@ func (r *migrate) saveDone(items []*citem) error {
 		}
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
-	b, err := json.MarshalIndent(doneState{Containers: list}, "", "  ")
+	if engineID == "" {
+		engineID = st.EngineID
+	}
+	b, err := json.MarshalIndent(doneState{EngineID: engineID, Containers: list}, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(r.donePath()), 0o700); err != nil {
+	p := r.donePathFor(token)
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
-	tmp := r.donePath() + ".new"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, r.donePath())
+	return host.WriteFileDurable(p, b, 0o600)
 }
 
 func (r *run) clearDone() { _ = os.Remove(r.donePath()) }

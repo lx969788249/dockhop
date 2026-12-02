@@ -156,7 +156,7 @@ func (r *run) stopSources(ctx context.Context, col *collected) error {
 	if len(stopList) == 0 {
 		return nil
 	}
-	if err := writeStopped(r.Home, stopList); err != nil {
+	if err := writeStopped(r.Home, r.engineID, stopList); err != nil {
 		return &ui.Failure{Reason: "无法写入停机记录，为了安全没有停止任何容器", Err: err, Hint: "检查 " + r.Home + " 是否可写"}
 	}
 	r.stopped, r.toRestore = stopList, len(stopList)

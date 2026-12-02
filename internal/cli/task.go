@@ -33,6 +33,10 @@ func startTask(env *Env, kind string) (*task, error) {
 		env.screen.Problem(err.Error(), "设置 HOME，或者用 DOCKHOP_HOME 指定 DockHop 放文件的目录")
 		return nil, ui.ErrReported
 	}
+	if err := host.CheckHomeDir(home); err != nil {
+		env.screen.Problem(err.Error(), "检查 DOCKHOP_HOME 对应的目录权限和属主后重试")
+		return nil, ui.ErrReported
+	}
 	t := &task{env: env, home: home, ownHome: own, redactor: &logging.Redactor{}, test: testpoint.FromEnv(env.Getenv)}
 	log, err := logging.Open(filepath.Join(t.home, "logs"), kind, t.redactor)
 	if err != nil {

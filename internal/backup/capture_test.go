@@ -357,3 +357,58 @@ func TestCopyOpenRejectsShrinkWhenStopped(t *testing.T) {
 		t.Fatalf("补 0 结果不对：%x", out.Bytes())
 	}
 }
+
+// Docker /archive 流在一个完整 tar 成员后提前结束（缺少全零结束块）：copyChanged 必须报错，
+// 不能被重写成合法结尾的 tar 而静默丢失后续文件。
+func TestChangesStreamRejectsMemberBoundaryTruncation(t *testing.T) {
+	var raw bytes.Buffer
+	tw := tar.NewWriter(&raw)
+	_ = tw.WriteHeader(&tar.Header{Name: "a.txt", Mode: 0o644, Size: 2})
+	_, _ = tw.Write([]byte("ok"))
+	_ = tw.WriteHeader(&tar.Header{Name: "b.txt", Mode: 0o644, Size: 4})
+	_, _ = tw.Write([]byte("lost"))
+	_ = tw.Close()
+	// 只保留第一个完整成员（512 头 + 512 内容 = 1024 字节），截去第二个成员与结束零块。
+	truncated := raw.Bytes()[:1024]
+
+	fake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/containers/app/archive" {
+			w.Write(truncated)
+			return true
+		}
+		http.NotFound(w, r)
+		return true
+	})
+	rc := changesStream(context.Background(), fake.Client(), "app", []string{"/orders"})
+	defer rc.Close()
+	if _, err := io.ReadAll(rc); err == nil || !strings.Contains(err.Error(), "归档提前结束") {
+		t.Fatalf("成员边界截断必须报错，实际：%v", err)
+	}
+}
+
+// 停机打包期间普通文件若发生同长度原地改写或变长，fileUnchanged 必须报错拦截。
+func TestFileUnchangedDetectsMutation(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "db.dat")
+	if err := os.WriteFile(p, []byte("1234"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Lstat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := fileUnchanged(f, p, before); err != nil {
+		t.Fatalf("未改动的文件不应报错：%v", err)
+	}
+	// 变长（追加写入）必须报错。
+	if err := os.WriteFile(p, []byte("12345678"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := fileUnchanged(f, p, before); err == nil {
+		t.Fatal("停机打包期间文件被改写变长必须报错")
+	}
+}

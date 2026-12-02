@@ -74,12 +74,13 @@ func (b *bindInfo) link() string {
 }
 
 type networkInfo struct {
-	name    string
-	raw     json.RawMessage
-	driver  string
-	subnets []string
-	compose bool
-	project string
+	name     string
+	raw      json.RawMessage
+	driver   string
+	internal bool
+	subnets  []string
+	compose  bool
+	project  string
 }
 
 type projectInfo struct {
@@ -338,9 +339,10 @@ func readNetwork(ctx context.Context, dc *docker.Client, name string) (*networkI
 	}
 	n := &networkInfo{name: name, raw: raw}
 	var meta struct {
-		Driver string            `json:"Driver"`
-		Labels map[string]string `json:"Labels"`
-		IPAM   struct {
+		Driver   string            `json:"Driver"`
+		Internal bool              `json:"Internal"`
+		Labels   map[string]string `json:"Labels"`
+		IPAM     struct {
 			Config []struct {
 				Subnet string `json:"Subnet"`
 			} `json:"Config"`
@@ -348,6 +350,7 @@ func readNetwork(ctx context.Context, dc *docker.Client, name string) (*networkI
 	}
 	_ = json.Unmarshal(raw, &meta)
 	n.driver = meta.Driver
+	n.internal = meta.Internal
 	_, n.compose = meta.Labels["com.docker.compose.network"]
 	n.project = meta.Labels["com.docker.compose.project"]
 	for _, c := range meta.IPAM.Config {
@@ -480,7 +483,7 @@ func collectProject(ctx context.Context, tool *compose.Tool, u *unit, binds []*b
 	}
 	if tool != nil {
 		if services, err := tool.Services(ctx, cp); err != nil {
-			screen.Detail("Compose 项目 %s 的配置算不出来：%v", u.project, err)
+			screen.LocalDetail("Compose 项目 %s 的配置算不出来：%v", u.project, err)
 		} else if services != nil {
 			for _, it := range u.items {
 				svc := it.c.Config.Labels[labelService]
@@ -784,12 +787,15 @@ func (s *sizer) add(p, real string, d fs.DirEntry, err error) error {
 	return nil
 }
 
-// driftReason 核对按现在的文件算出来的服务配置和正在运行的容器：镜像不同、或者
-// 文件里写的环境变量值和容器里的不一样时，说明启动后改过文件，或者启动时用了
-// shell 里临时设置的变量。返回不一样的地方；一致时返回空。
+// driftReason 核对按现在的文件算出来的服务配置和正在运行的容器：镜像、挂载卷/目录或
+// 环境变量和容器里的不一样时，说明启动后改过文件，或者启动时用了 shell 里临时设置的变量。
+// 返回不一样的地方；一致时返回空。
 func driftReason(svc compose.Service, c *docker.Container) string {
 	if svc.Image != "" && svc.Image != c.Config.Image {
 		return "镜像 " + c.Config.Image + " → " + svc.Image
+	}
+	if md := mountDrift(svc.Volumes, c.Mounts); md != "" {
+		return md
 	}
 	env := map[string]string{}
 	for _, e := range c.Config.Env {
@@ -810,4 +816,68 @@ func driftReason(svc compose.Service, c *docker.Container) string {
 	}
 	sort.Strings(diff)
 	return "环境变量 " + strings.Join(diff, "、")
+}
+
+// mountDrift 核对 Compose 配置里声明的卷/目录挂载与运行中容器的实际挂载是否一致，
+// 防止“容器跑着匿名卷或卷 A，配置文件已改成卷 B 或外部卷”导致迁入后挂载错位或丢数据。
+func mountDrift(declared []compose.VolumeMount, actual []docker.Mount) string {
+	if len(declared) == 0 {
+		return ""
+	}
+	byDest := make(map[string]docker.Mount, len(actual))
+	for _, m := range actual {
+		byDest[filepath.Clean(m.Destination)] = m
+	}
+	var diffs []string
+	for _, vm := range declared {
+		if vm.Target == "" || (vm.Type != "volume" && vm.Type != "bind") {
+			continue
+		}
+		dest := filepath.Clean(vm.Target)
+		cur, ok := byDest[dest]
+		if !ok {
+			diffs = append(diffs, dest+"（新增挂载）")
+			continue
+		}
+		if cur.Type != vm.Type {
+			diffs = append(diffs, fmt.Sprintf("%s（%s → %s）", dest, mountDesc(cur), composeMountDesc(vm)))
+			continue
+		}
+		if vm.Type == "volume" {
+			wantAnon := vm.Volume == ""
+			curAnon := spec.IsAnonymousVolume(cur.Name)
+			if wantAnon != curAnon || (!wantAnon && cur.Name != vm.Volume) {
+				diffs = append(diffs, fmt.Sprintf("%s（%s → %s）", dest, mountDesc(cur), composeMountDesc(vm)))
+			}
+			continue
+		}
+		if vm.Source != "" && host.RealPath(vm.Source) != host.RealPath(cur.Source) {
+			diffs = append(diffs, fmt.Sprintf("%s（目录 %s → %s）", dest, cur.Source, vm.Source))
+		}
+	}
+	if len(diffs) == 0 {
+		return ""
+	}
+	sort.Strings(diffs)
+	return "挂载 " + strings.Join(diffs, "、")
+}
+
+func mountDesc(m docker.Mount) string {
+	if m.Type == "volume" {
+		if spec.IsAnonymousVolume(m.Name) {
+			return "匿名卷"
+		}
+		return "卷 " + m.Name
+	}
+	return "目录 " + m.Source
+}
+
+func composeMountDesc(vm compose.VolumeMount) string {
+	if vm.Type == "volume" {
+		if vm.Volume == "" {
+			return "匿名卷"
+		}
+		return "卷 " + vm.Volume
+	}
+	return "目录 " + vm.Source
 }

@@ -23,12 +23,28 @@ var (
 		"/etc/hostname", "/etc/hosts", "/etc/resolv.conf", "/etc/machine-id", "/etc/os-release",
 		"/usr/lib/os-release", "/etc/passwd", "/etc/group", "/etc/shadow", "/etc/gshadow",
 		"/etc/ssl", "/etc/pki", "/etc/ca-certificates",
+		"/etc/ssh", "/etc/sudoers", "/etc/sudoers.d", "/etc/pam.d",
+		"/etc/cron.d", "/etc/crontab", "/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly", "/etc/cron.monthly",
+		"/var/spool/cron", "/etc/ld.so.conf.d", "/etc/ld.so.preload", "/etc/profile.d",
+		"/root/.ssh", "/usr/local/bin", "/usr/local/sbin", "/usr/sbin",
 	}
 	systemExact = []string{
 		"/", "/etc", "/usr", "/usr/lib", "/usr/bin", "/usr/local", "/var", "/var/lib", "/lib", "/lib64",
 		"/bin", "/sbin", "/opt", "/home", "/root", "/srv", "/mnt", "/media", "/tmp",
 	}
 )
+
+// IsSystemPrefix 表示路径落在宿主机内核/安全/运行时前缀内（含 Docker socket）：
+// 无论挂载目录、软链接还是 Compose 项目引用，都不应覆盖或写入这些位置。
+func IsSystemPrefix(p string) bool {
+	p = path.Clean(p)
+	for _, s := range systemPrefixes {
+		if p == s || strings.HasPrefix(p, s+"/") {
+			return true
+		}
+	}
+	return IsDockerSocket(p)
+}
 
 // IsSystemPath 表示挂载的宿主机路径是否属于宿主机本身（不迁移内容）。
 func IsSystemPath(p string) bool {
@@ -38,12 +54,7 @@ func IsSystemPath(p string) bool {
 			return true
 		}
 	}
-	for _, s := range systemPrefixes {
-		if p == s || strings.HasPrefix(p, s+"/") {
-			return true
-		}
-	}
-	return IsDockerSocket(p)
+	return IsSystemPrefix(p)
 }
 
 // 迁出、迁入共用的“谁在用这些数据”：迁出时找打包期间还可能改动数据的容器（要一起临时停下），迁入时找
@@ -248,7 +259,7 @@ func LayerChanges(changes []docker.Change, mounts []string) (keep, deleted []str
 	var adds, dels []string
 	for _, c := range changes {
 		p := path.Clean(c.Path)
-		if runtimeDir.MatchString(p) || dockerManaged[p] || mountDirs[p] || p == "/dev" || strings.HasPrefix(p, "/dev/") || strings.HasPrefix(p, "/proc") || strings.HasPrefix(p, "/sys") {
+		if runtimeDir.MatchString(p) || dockerManaged[p] || mountDirs[p] {
 			continue
 		}
 		switch c.Kind {
@@ -273,20 +284,28 @@ func managedPaths() []string {
 	return out
 }
 
-// topmost 去掉已经被上级路径包含的路径。
+// topmost 去掉已经被任意上级路径包含的路径（按祖先集合检查，避免 ASCII 里 '-' < '/' 导致漏判）。
 func topmost(paths []string) []string {
 	sort.Strings(paths)
+	kept := make(map[string]bool, len(paths))
 	var out []string
 	for _, p := range paths {
-		if len(out) > 0 {
-			last := out[len(out)-1]
-			if p == last || strings.HasPrefix(p, last+"/") {
-				continue
-			}
+		if kept[p] || hasAncestor(p, kept) {
+			continue
 		}
+		kept[p] = true
 		out = append(out, p)
 	}
 	return out
+}
+
+func hasAncestor(p string, kept map[string]bool) bool {
+	for dir := path.Dir(p); dir != "/" && dir != "."; dir = path.Dir(dir) {
+		if kept[dir] {
+			return true
+		}
+	}
+	return false
 }
 
 // WritableChanged 表示可写层里有没有值得迁移的改动。

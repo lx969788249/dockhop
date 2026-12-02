@@ -389,6 +389,13 @@ func (s *Screen) Detail(format string, args ...any) {
 	s.log.Printf(format, args...)
 }
 
+// LocalDetail 只写进本地专用日志段（上传脱敏日志前会整段剥离），不显示在屏幕上。
+func (s *Screen) LocalDetail(format string, args ...any) {
+	if ll, ok := s.log.(localLogger); ok {
+		ll.LocalPrintf(format, args...)
+	}
+}
+
 // Warn 显示一条警告，写进日志，并汇总到最终结果。
 func (s *Screen) Warn(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)

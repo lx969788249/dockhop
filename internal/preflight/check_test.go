@@ -1048,3 +1048,28 @@ func TestEvaluateLocalBindVolumeBackingDir(t *testing.T) {
 		t.Errorf("指向系统目录的本地绑定卷应直接 Stop：%+v", i)
 	}
 }
+
+// 源端自定义网络设置了 Internal=true，目标机同名同网段网络却是 Internal=false：
+// 必须报 network_isolation，且 --yes 绝不能静默放行，必须人工明确确认或处理。
+func TestNetworkIsolationMismatch(t *testing.T) {
+	p := testPlan()
+	p.Networks = []bundle.PlanNetwork{{Name: "appnet", Driver: "bridge", Internal: true, Subnets: []string{"172.20.0.0/16"}}}
+	tg := testTarget()
+	tg.Networks["appnet"] = TargetNetwork{Driver: "bridge", Internal: false, Subnets: []string{"172.20.0.0/16"}}
+	i := find(Evaluate(p, tg, &Decisions{}, Options{}), "network_isolation")
+	if i == nil || i.Level != Ask {
+		t.Fatalf("同名网络隔离属性不同必须报 network_isolation：%+v", i)
+	}
+	auto := &Runner{Screen: ui.New(io.Discard, false, nil), Prompt: ui.NewPrompter(nil, io.Discard), Auto: true,
+		Collect: func() (*Target, error) { return tg, nil }}
+	d := &Decisions{}
+	if _, err := auto.Run(p, d, Options{}); err == nil || d.ReuseExisting("appnet") {
+		t.Fatalf("--yes 绝不能静默接受隔离降级：err=%v reuse=%v", err, d.ReuseExisting("appnet"))
+	}
+	ask := &Runner{Screen: ui.New(io.Discard, false, nil), Prompt: ui.NewPrompter(strings.NewReader("2\n"), io.Discard),
+		Collect: func() (*Target, error) { return tg, nil }}
+	d = &Decisions{}
+	if _, err := ask.Run(p, d, Options{}); err != nil || !d.ReuseExisting("appnet") {
+		t.Fatalf("用户明确选择沿用后才允许继续：err=%v reuse=%v", err, d.ReuseExisting("appnet"))
+	}
+}

@@ -974,10 +974,15 @@ func networkIssues(plan *bundle.Plan, t *Target, d *Decisions, containers []bund
 	ipIssues(t, d, containers, match, addIssue)
 }
 
-// networkClash 说明要迁入的网络 n 和新服务器上已有的网络冲突在哪里：同名、但网段或驱动不一样
-// （network_mismatch），或者网段和别的网络重叠（subnet_conflict）；不冲突时 kind 为空。
+// networkClash 说明要迁入的网络 n 和新服务器上已有的网络冲突在哪里：同名、但隔离设置不同
+// （network_isolation）、网段或驱动不同（network_mismatch），或者网段和别的网络重叠
+// （subnet_conflict）；不冲突时 kind 为空。
 func networkClash(n bundle.PlanNetwork, t *Target) (kind, problem string) {
 	if have, ok := t.Networks[n.Name]; ok {
+		if have.Internal != n.Internal {
+			return "network_isolation", fmt.Sprintf("新服务器已有同名网络 %s，但外部访问隔离设置不同（旧服务器 %s，新服务器 %s）",
+				n.Name, isolationText(n.Internal), isolationText(have.Internal))
+		}
 		if !sameSet(have.Subnets, n.Subnets) || driverOf(have.Driver) != driverOf(n.Driver) {
 			return "network_mismatch", fmt.Sprintf("新服务器已有同名网络 %s，但网段不同（旧服务器 %s，新服务器 %s）", n.Name, joinOr(n.Subnets, "自动"), joinOr(have.Subnets, "自动"))
 		}
@@ -993,6 +998,13 @@ func networkClash(n bundle.PlanNetwork, t *Target) (kind, problem string) {
 		}
 	}
 	return "", ""
+}
+
+func isolationText(internal bool) string {
+	if internal {
+		return "仅内部访问（internal）"
+	}
+	return "允许访问外部网络"
 }
 
 // overlapping 是新服务器上网段和 mine 重叠的网络，写成“名字（网段）”；没有时为空。

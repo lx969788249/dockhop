@@ -39,6 +39,36 @@ func TestDriftReason(t *testing.T) {
 	if why := driftReason(compose.Service{Image: "nginx:1.29"}, &c); why != "镜像 nginx:1.27 → nginx:1.29" {
 		t.Errorf("镜像不同应报告：%q", why)
 	}
+	// 运行容器挂着匿名卷或卷 A，而 Compose 文件已改为挂外部命名卷或卷 B：必须报挂载漂移。
+	anon := strings.Repeat("a", 64)
+	c.Mounts = []docker.Mount{
+		{Type: "volume", Name: anon, Destination: "/state"},
+		{Type: "volume", Name: "proj_vol_a", Destination: "/data"},
+	}
+	sameMounts := compose.Service{
+		Image: "nginx:1.27",
+		Volumes: []compose.VolumeMount{
+			{Type: "volume", Target: "/state"},
+			{Type: "volume", Source: "vol_a", Volume: "proj_vol_a", Target: "/data"},
+		},
+	}
+	if why := driftReason(sameMounts, &c); why != "" {
+		t.Errorf("挂载一致时不应报告：%q", why)
+	}
+	anonToNamed := compose.Service{
+		Image:   "nginx:1.27",
+		Volumes: []compose.VolumeMount{{Type: "volume", Source: "ext", Volume: "audit-existing-data", Target: "/state"}},
+	}
+	if why := driftReason(anonToNamed, &c); !strings.Contains(why, "/state") || !strings.Contains(why, "audit-existing-data") {
+		t.Errorf("匿名卷改外部命名卷必须报漂移：%q", why)
+	}
+	volAToB := compose.Service{
+		Image:   "nginx:1.27",
+		Volumes: []compose.VolumeMount{{Type: "volume", Source: "vol_b", Volume: "proj_vol_b", Target: "/data"}},
+	}
+	if why := driftReason(volAToB, &c); !strings.Contains(why, "/data") || !strings.Contains(why, "proj_vol_b") {
+		t.Errorf("命名卷 A 改 B 必须报漂移：%q", why)
+	}
 }
 
 // 菜单里不能选的容器也要算进共用数据的检查：docker compose run 的临时容器正在写选中的

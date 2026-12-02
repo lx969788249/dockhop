@@ -58,9 +58,10 @@ type TargetContainer struct {
 
 // TargetNetwork 是新服务器上已有的一个网络。
 type TargetNetwork struct {
-	Driver  string
-	Subnets []string
-	IPs     map[string]string // IP → 容器名
+	Driver   string
+	Internal bool
+	Subnets  []string
+	IPs      map[string]string // IP → 容器名
 }
 
 // hasContent 表示 path 上已经有东西：文件、软链接，或者不是空的目录。读不了的目录算有东西。
@@ -200,7 +201,7 @@ func (t *Target) readNetworks(ctx context.Context, dc *docker.Client) {
 		if err != nil {
 			continue
 		}
-		tn := TargetNetwork{Driver: full.Driver, IPs: map[string]string{}}
+		tn := TargetNetwork{Driver: full.Driver, Internal: full.Internal, IPs: map[string]string{}}
 		for _, c := range full.IPAM.Config {
 			if c.Subnet != "" {
 				tn.Subnets = append(tn.Subnets, c.Subnet)
