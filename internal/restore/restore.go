@@ -86,8 +86,10 @@ type run struct {
 	rbDir    string
 	engineID string // 当前连接的 Docker 引擎稳定 ID（Info().ID），写入事务日志防跨引擎误回滚
 	undo     *undo
-	out      outcome  // 结局：开始是零值，提交、回滚时填
-	at       progress // 走到了哪一步（见 progress）
+	cl       *transfer.Client  // 复用连接池，避免 plan 与各下载分片重复 TLS 握手
+	sums     map[string]string // 本次刚下完的文件路径 → 边写盘边算出的 SHA-256
+	out      outcome           // 结局：开始是零值，提交、回滚时填
+	at       progress          // 走到了哪一步（见 progress）
 }
 
 // progress 是这次迁入走到了哪一步：各步的结果，没走到的为空。只有 steps 往里记；结局（ending）、收尾（cleanup）、

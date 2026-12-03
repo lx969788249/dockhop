@@ -35,6 +35,33 @@ func TestVerifyDownload(t *testing.T) {
 	}
 }
 
+// verifyDownload 优先使用本次下载流式算出的摘要（免重读），对不上时仍删文件并清缓存；
+// 同时确认 client() 在同一次迁入里复用同一个连接客户端。
+func TestVerifyDownloadCachedSumAndClientReuse(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bundle")
+	os.WriteFile(path, []byte("abc"), 0o600)
+	link, _ := crypto.NewLink("127.0.0.1", 1)
+	r := testRun(t, Deps{}, Options{Link: link})
+	c1, c2 := r.client(), r.client()
+	if c1 != c2 {
+		t.Fatal("同一次迁入应复用同一个 transfer.Client")
+	}
+	cached := strings.Repeat("a", 64)
+	r.recordSum(path, cached)
+	if err := r.verifyDownload(path, cached, "迁移包"); err != nil {
+		t.Fatalf("命中本次流式摘要时不应报错：%v", err)
+	}
+	if err := r.verifyDownload(path, strings.Repeat("b", 64), "迁移包"); !errors.Is(err, errMismatch) {
+		t.Fatalf("摘要不匹配时应失败：%v", err)
+	}
+	if _, ok := r.sums[path]; ok {
+		t.Error("摘要不匹配后应清除缓存记录")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Error("摘要不匹配时应删除文件")
+	}
+}
+
 // 1.1.6 之前的旧服务器没有在迁移计划里记镜像文件的 SHA-256：要从旧服务器下载（或者拉取失败时
 // 可能改从旧服务器下载）的镜像被对调了也发现不了，下载之前就停下。本机已经有的不用下载，照常用。
 func TestCheckSums(t *testing.T) {

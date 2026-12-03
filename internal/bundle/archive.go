@@ -2,6 +2,7 @@ package bundle
 
 import (
 	"archive/tar"
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -179,7 +180,7 @@ func scan(r io.Reader, roots, exactDirs []string, rootsMustExist bool) (ArchiveS
 	kinds := map[string]byte{}
 	links := map[string]string{}
 	sum := sha256.New()
-	trk := NewTarEOFChecker(io.TeeReader(r, sum))
+	trk := NewTarEOFChecker(io.TeeReader(bufio.NewReaderSize(r, 256<<10), sum))
 	tr := tar.NewReader(trk)
 	var afterData int64
 	var stats ArchiveStats
@@ -314,9 +315,10 @@ func ExtractTreeWithStats(r io.Reader, dst string) (host.LostXattrs, ArchiveStat
 	}
 	var dirs []dirMeta
 	sum := sha256.New()
-	trSrc := io.TeeReader(r, sum)
+	trSrc := io.TeeReader(bufio.NewReaderSize(r, 256<<10), sum)
 	tr := tar.NewReader(trSrc)
 	var stats ArchiveStats
+	var lastParent string
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
@@ -333,8 +335,11 @@ func ExtractTreeWithStats(r io.Reader, dst string) (host.LostXattrs, ArchiveStat
 		stats.Entries++
 		p := filepath.Join(dst, filepath.FromSlash(name))
 		if name != "" {
-			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-				return nil, ArchiveStats{}, err
+			if parent := filepath.Dir(p); parent != lastParent {
+				if err := os.MkdirAll(parent, 0o755); err != nil {
+					return nil, ArchiveStats{}, err
+				}
+				lastParent = parent
 			}
 		}
 		mode := os.FileMode(h.Mode & 0o777)
@@ -343,6 +348,7 @@ func ExtractTreeWithStats(r io.Reader, dst string) (host.LostXattrs, ArchiveStat
 			if err := os.MkdirAll(p, 0o700); err != nil {
 				return nil, ArchiveStats{}, err
 			}
+			lastParent = p
 			dirs = append(dirs, dirMeta{p, h, h.ModTime})
 			continue
 		case tar.TypeReg:

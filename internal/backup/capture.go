@@ -2,6 +2,7 @@ package backup
 
 import (
 	"archive/tar"
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -354,7 +355,8 @@ func (h hostTar) stream() io.ReadCloser {
 }
 
 func (h hostTar) write(w io.Writer) error {
-	tw := tar.NewWriter(w)
+	bw := bufio.NewWriterSize(w, 128<<10)
+	tw := tar.NewWriter(bw)
 	links := map[host.FileID]string{} // 有几个名字的文件第一次打包时用的名字
 	for _, root := range h.roots {
 		if err := walkRoot(root, func(p, real string, d fs.DirEntry, err error) error {
@@ -363,7 +365,10 @@ func (h hostTar) write(w io.Writer) error {
 			return err
 		}
 	}
-	return tw.Close()
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	return bw.Flush()
 }
 
 // entry 打包一项：p 是按 root 写的路径（决定名字），real 是真实路径（读文件用），见 walkRoot。

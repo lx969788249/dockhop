@@ -109,18 +109,35 @@ func (r *run) checkSums(chk *checked) error {
 	return nil
 }
 
+func (r *run) recordSum(path, sum string) {
+	if sum == "" {
+		delete(r.sums, path)
+		return
+	}
+	if r.sums == nil {
+		r.sums = map[string]string{}
+	}
+	r.sums[path] = sum
+}
+
 // verifyDownload 在用下载的文件之前，按迁移计划（经过认证）里记的 SHA-256 确认它就是旧服务器
 // 上的那个文件：同一次迁移的文件都用同一把密钥加密，网络上的设备把两个文件对调，解密也
 // 发现不了。对不上时删掉它，重新运行时会重新下载。没有记录时不检查（见 checkSums）。
+// 若文件是本次刚从头下载完的，直接复核边写盘边算出的摘要，避免大文件再全盘重读一遍。
 func (r *run) verifyDownload(path, want, what string) error {
 	if want == "" {
 		return nil
 	}
-	got, err := fileSHA256(path)
-	if err != nil {
-		return &ui.Failure{Reason: "读不了下载的" + what + " " + path, Err: err}
+	got := r.sums[path]
+	if got == "" {
+		var err error
+		got, err = fileSHA256(path)
+		if err != nil {
+			return &ui.Failure{Reason: "读不了下载的" + what + " " + path, Err: err}
+		}
 	}
 	if got != want {
+		delete(r.sums, path)
 		_ = os.Remove(path)
 		return &ui.Failure{Kind: errMismatch, Reason: "下载的" + what + "和旧服务器上的对不上（可能在网络上被改动过），已删除",
 			Hint: "重新运行迁入，会重新下载；如果再次出现，检查两台服务器之间的网络"}

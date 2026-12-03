@@ -21,9 +21,12 @@ import (
 // 迁入前检查：从旧服务器取来迁移计划，按它检查新服务器能不能迁入。这时还没下载、也没改动
 // 任何东西；迁移计划是检查和核对下载文件的依据，没有它不能迁入。
 
-// client 连旧服务器，最多等 15 秒（测试时可以改短）。
+// client 连旧服务器，最多等 15 秒（测试时可以改短）；同一次迁入复用连接池。
 func (r *run) client() *transfer.Client {
-	return transfer.NewClient(r.opts.Link, cmp.Or(r.Test.ConnectTimeout, 15*time.Second), r.Log.Printf)
+	if r.cl == nil {
+		r.cl = transfer.NewClient(r.opts.Link, cmp.Or(r.Test.ConnectTimeout, 15*time.Second), r.Log.Printf)
+	}
+	return r.cl
 }
 
 func (r *run) fetchPlan(ctx context.Context) (*bundle.Plan, error) {

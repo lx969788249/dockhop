@@ -2,6 +2,14 @@
 
 现在是怎么设计的见 [design.md](design.md)，这里只记每个版本在设计上改了什么、为什么改。给用户看的更新说明在 GitHub 的发布页上（也写在 Git 的附注标签里）。
 
+## v1.3.8
+
+聚焦轻量高收益的性能与进度体验优化，不改迁移包格式与网络协议，保持安全校验与原子回滚机制完全不变。发布前结构体检（`internal/codecheck`）：1037 个函数，认知复杂度中位 3 / 95% 20 / 99% 33 / 最大 64，最深嵌套 4 层，例外表仍仅保留原有 `spec Rebuild.Build`（零新增）。
+
+- 改进（进度条与反馈体验）：修正 `ui/progress.go` 停顿期间每秒把速率做 0.7 指数衰减的问题（避免 `docker save`/`load` 层间隙停顿时速度掉到几 KB/s、算出数天剩余时间），改为仅在有字节推进时按真实间隔更新速率，停顿满 5 秒暂停显示速率与剩余时间；新增 `Progress.SetBase` 消除断点续传首秒把已有字节计入速度的虚高尖峰；当实际字节超过估算总量（如大量小文件 tar 头开销）时切换为诚实的“已处理 X”，不再卡在 99%；为 `restore/unpack.go` 的 `scan` 安全校验、`resolveImage` 补齐镜像清单与 `exportImages` 补齐进度或等待提示；将源端 `r.downtime` 移到 `restoreStates` 完成后统计，使报告停机时长如实覆盖“停机→打包→恢复运行”全段；写清 Compose 目录 100MB 跳过警告仅针对未挂载进容器的杂项文件（容器挂载目录与数据卷不限大小）。
+- 优化（消除多余整盘重读与低效等待）：`transfer.Client` 新增 `DownloadWithHash` 在全新下载（含中途断线续传）时边写盘边计算 SHA-256，目标端 `verifyDownload` 命中后省去大文件下完再全盘重读一遍（复用此前残留文件时仍回退读盘核对）；将本地文件打开/截断/写盘错误归为 `localFileError`，遇磁盘满或权限不足立刻失败不再退避重试；`restore.run` 复用同一个 `transfer.Client` 连接池；`restore/data.go` 的 `saveVolume` 改为边写盘边通过 `io.Pipe` 并发执行 `bundle.ScanArchive` 核验（保留 `f.Sync` 与 `SyncDir`），省去备份大卷后的整卷二次读盘。
+- 优化（小文件归档缓冲与按需查询）：源端 `backup/collect.go` 改为首次遇到数据卷挂载时按需调用一次 `VolumeUsage`（`/system/df`），仅挂载宿主机目录时不再触发全引擎磁盘统计；为 `hostTar.write` 增加 128KB `bufio.Writer`，为 `bundle.scan` 与 `ExtractTreeWithStats` 增加 256KB `bufio.Reader`，并在 `ExtractTreeWithStats` 缓存上一个已创建的父目录，减少海量小文件打包、校验与解压时的系统调用和管道切换开销。
+
 ## v1.3.7
 
 适配软路由（iStoreOS / OpenWrt）、NAS 与双盘 VPS 等“小系统盘 + 大数据盘”环境，并按“非必要不打扰”原则精简多余的屏幕提示。发布前结构体检（`internal/codecheck`）：1026 个函数，认知复杂度中位 3 / 95% 20 / 99% 33 / 最大 64，最深嵌套 4 层，例外表仍仅保留原有 `spec Rebuild.Build`（零新增）。

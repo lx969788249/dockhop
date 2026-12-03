@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -135,10 +136,14 @@ func missingOutside(msg string, p bundle.Project, stage string) bool {
 }
 
 // checkArchive 扫描单条 tar 归档流的安全与完整性，并在清单附带 ArchiveStats 时核对条目数、文件数、字节数与流 SHA-256。
-func checkArchive(dataDir, prefix string, parts int, what string, want *bundle.ArchiveStats, roots ...string) error {
+func checkArchive(dataDir, prefix string, parts int, what string, want *bundle.ArchiveStats, progress io.Writer, roots ...string) error {
 	rc := bundle.OpenStream(dataDir, prefix, parts)
 	defer rc.Close()
-	got, err := bundle.ScanArchiveWithStats(rc, roots...)
+	var src io.Reader = rc
+	if progress != nil {
+		src = io.TeeReader(rc, progress)
+	}
+	got, err := bundle.ScanArchiveWithStats(src, roots...)
 	if err != nil {
 		return fmt.Errorf("%s的数据有问题，已拒绝迁入（还没有改动任何东西）：%v", what, err)
 	}
@@ -152,11 +157,29 @@ func checkArchive(dataDir, prefix string, parts int, what string, want *bundle.A
 		what, want.Entries, want.Files, want.FileBytes, got.Entries, got.Files, got.FileBytes)
 }
 
+func scanTotal(m *bundle.Manifest) int64 {
+	var n int64
+	for _, v := range m.Volumes {
+		n += v.Bytes
+	}
+	for _, c := range m.Containers {
+		if c.Changes != nil {
+			n += c.Changes.Bytes
+		}
+	}
+	for _, b := range m.Binds {
+		n += b.Bytes
+	}
+	return n
+}
+
 // scan 检查迁移包里所有的卷、目录和 Compose 文件（路径是否越界、有没有通过软链接
 // 写到别处，以及与源端打包时记录的清点摘要与校验和是否一致）。
-func (r *run) scan(pkg *bundleFiles) error {
+func (r *run) scan(pkg *bundleFiles) (err error) {
+	prog := r.Screen.StartProgress("安全校验", scanTotal(pkg.m), "")
+	defer func() { prog.Done(err) }()
 	for _, v := range pkg.m.Volumes {
-		if err := checkArchive(pkg.dataDir, "volumes/"+v.Name, v.Parts, "数据卷 "+v.Name+" ", v.Stats, "dockhop-data"); err != nil {
+		if err := checkArchive(pkg.dataDir, "volumes/"+v.Name, v.Parts, "数据卷 "+v.Name+" ", v.Stats, prog, "dockhop-data"); err != nil {
 			return err
 		}
 	}
@@ -171,7 +194,7 @@ func (r *run) scan(pkg *bundleFiles) error {
 		}
 		if len(c.Changes.Paths)+len(c.Changes.Dirs) > 0 {
 			rc := bundle.OpenStream(pkg.dataDir, "changes/"+c.Name, c.Changes.Parts)
-			err := bundle.ScanChangesWithDirs(rc, c.Changes.Paths, c.Changes.Dirs)
+			err := bundle.ScanChangesWithDirs(io.TeeReader(rc, prog), c.Changes.Paths, c.Changes.Dirs)
 			rc.Close()
 			if err != nil {
 				return fmt.Errorf("容器 %s 里改动的数据有问题，已拒绝迁入（还没有改动任何东西）：%v", c.Name, err)
@@ -182,7 +205,7 @@ func (r *run) scan(pkg *bundleFiles) error {
 		if !filepath.IsAbs(b.Path) || b.Path == "/" {
 			return fmt.Errorf("迁移包里的目录路径不对：%q", b.Path)
 		}
-		if err := checkArchive(pkg.dataDir, "binds/"+b.ID, b.Parts, "目录 "+b.Path+" ", b.Stats, strings.TrimPrefix(b.Path, "/")); err != nil {
+		if err := checkArchive(pkg.dataDir, "binds/"+b.ID, b.Parts, "目录 "+b.Path+" ", b.Stats, prog, strings.TrimPrefix(b.Path, "/")); err != nil {
 			return err
 		}
 		for _, l := range b.AllLinks() {
@@ -196,12 +219,12 @@ func (r *run) scan(pkg *bundleFiles) error {
 			return fmt.Errorf("迁移包里 Compose 项目 %s 的目录不对：%q", p.Name, p.WorkingDir)
 		}
 		if p.DirParts > 0 {
-			if err := checkArchive(pkg.dataDir, "compose/"+p.Name+"/dir", p.DirParts, "Compose 项目 "+p.Name+" ", nil); err != nil {
+			if err := checkArchive(pkg.dataDir, "compose/"+p.Name+"/dir", p.DirParts, "Compose 项目 "+p.Name+" ", nil, prog); err != nil {
 				return err
 			}
 		}
 		if p.CheckParts > 0 {
-			if err := checkArchive(pkg.dataDir, "compose/"+p.Name+"/check", p.CheckParts, "Compose 项目 "+p.Name+" 的配置文件", nil); err != nil {
+			if err := checkArchive(pkg.dataDir, "compose/"+p.Name+"/check", p.CheckParts, "Compose 项目 "+p.Name+" 的配置文件", nil, prog); err != nil {
 				return err
 			}
 		}
@@ -213,7 +236,7 @@ func (r *run) scan(pkg *bundleFiles) error {
 				}
 				roots[i] = strings.TrimPrefix(o, "/")
 			}
-			if err := checkArchive(pkg.dataDir, "compose/"+p.Name+"/outside", p.OutParts, "Compose 项目 "+p.Name+" 引用的文件", nil, roots...); err != nil {
+			if err := checkArchive(pkg.dataDir, "compose/"+p.Name+"/outside", p.OutParts, "Compose 项目 "+p.Name+" 引用的文件", nil, prog, roots...); err != nil {
 				return err
 			}
 		}

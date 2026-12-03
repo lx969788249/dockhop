@@ -201,10 +201,19 @@ func (r *run) fetch(ctx context.Context, label string, parts []fetchPart) error 
 			p.Done(err)
 			return &ui.Failure{Reason: "无法创建下载目录", Err: err}
 		}
-		err := r.client().Download(ctx, transfer.Part{URL: part.url, Size: part.size, Before: before, Total: total}, part.path,
+		r.recordSum(part.path, "")
+		first := true
+		sum, err := r.client().DownloadWithHash(ctx, transfer.Part{URL: part.url, Size: part.size, Before: before, Total: total}, part.path,
 			func(done, all int64) {
 				if total == 0 && all > 0 {
 					p.SetTotal(before + all)
+				}
+				if first {
+					first = false
+					if done > 0 {
+						p.SetBase(before + done)
+						return
+					}
 				}
 				p.Set(before + done)
 			})
@@ -219,6 +228,7 @@ func (r *run) fetch(ctx context.Context, label string, parts []fetchPart) error 
 			}
 			return &ui.Failure{Reason: label + "失败", Err: err, Hint: "检查两台服务器之间的网络后重新运行，会从断点继续"}
 		}
+		r.recordSum(part.path, sum)
 		if st, err := os.Stat(part.path); err == nil {
 			before += st.Size()
 		}
@@ -510,10 +520,13 @@ func (r *migrate) resolveImage(ctx context.Context, ref string) error {
 	}
 	// 导出文件里没有仓库清单，加载后按摘要找不到（实验 3、6）。
 	if !r.chk.d.UseBundleImage(ref) {
-		s.Note("按摘要补齐镜像清单 · " + ref)
 		pctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-		err := r.Docker.PullImagePlatform(pctx, ref, wantFile.Platform, nil)
+		p := s.StartProgress("补齐镜像清单 · "+ref, 0, "")
+		err := r.Docker.PullImagePlatform(pctx, ref, wantFile.Platform, func(downloaded, _ int64) {
+			p.Set(downloaded)
+		})
 		cancel()
+		p.Done(err)
 		if err == nil {
 			if img, ierr := r.Docker.InspectImage(ctx, ref); ierr == nil && sameImage(wantFile, img) {
 				return nil

@@ -522,3 +522,62 @@ func TestConfirmDriftBlocksMountDriftAllowsConfigDrift(t *testing.T) {
 		t.Fatalf("仅镜像/环境变量漂移在用户选择继续时应放行：%v", err)
 	}
 }
+
+// 没有命名/匿名数据卷时，collect 不应调用耗时的 GET /system/df；有多个卷时也只调用一次。
+func TestCollectLazyVolumeUsage(t *testing.T) {
+	bindDir := t.TempDir()
+	dfCalls := 0
+	withVolumes := false
+	fake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/containers/json":
+			io.WriteString(w, `[{"Id":"web-id","Names":["/web"]}]`)
+		case "/containers/web-id/json":
+			mounts := `[{"Type":"bind","Source":` + strconv.Quote(bindDir) + `,"Destination":"/data","RW":true}]`
+			if withVolumes {
+				mounts = `[{"Type":"volume","Name":"v1","Destination":"/v1","RW":true},{"Type":"volume","Name":"v2","Destination":"/v2","RW":true}]`
+			}
+			io.WriteString(w, `{"Id":"web-id","Name":"/web","Image":"sha256:img","Config":{"Image":"alpine"},"State":{"Running":true},"Mounts":`+mounts+`}`)
+		case "/system/df":
+			dfCalls++
+			io.WriteString(w, `{"Volumes":[{"Name":"v1","UsageData":{"Size":10}},{"Name":"v2","UsageData":{"Size":20}}]}`)
+		case "/images/sha256:img/json":
+			io.WriteString(w, `{"Id":"sha256:img","Size":100}`)
+		case "/volumes":
+			io.WriteString(w, `{"Volumes":[]}`)
+		case "/volumes/v1":
+			io.WriteString(w, `{"Name":"v1","Driver":"local"}`)
+		case "/volumes/v2":
+			io.WriteString(w, `{"Name":"v2","Driver":"local"}`)
+		default:
+			return false
+		}
+		return true
+	})
+	dc := fake.Client()
+	var out bytes.Buffer
+	s := ui.New(&out, false, nil)
+
+	inv, err := buildInventory(context.Background(), dc, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := collect(context.Background(), dc, nil, inv, &selection{units: inv.units, items: inv.units[0].items}, "", s); err != nil {
+		t.Fatal(err)
+	}
+	if dfCalls != 0 {
+		t.Fatalf("仅挂载宿主机目录时不应调用 /system/df，实际调用 %d 次", dfCalls)
+	}
+
+	withVolumes = true
+	inv, err = buildInventory(context.Background(), dc, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := collect(context.Background(), dc, nil, inv, &selection{units: inv.units, items: inv.units[0].items}, "", s); err != nil {
+		t.Fatal(err)
+	}
+	if dfCalls != 1 {
+		t.Fatalf("挂载多个卷时 /system/df 应只调用 1 次，实际调用 %d 次", dfCalls)
+	}
+}

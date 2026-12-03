@@ -150,6 +150,7 @@ func (l *liveLine) downloading(pos, size int64) {
 	if !l.inDownload {
 		l.stopLocked()
 		l.prog = l.s.StartProgress("新服务器正在下载", size, "下载停住了：新服务器可能断开了，它会自动从断点继续")
+		l.prog.SetBase(pos)
 		l.inDownload = true
 	}
 	l.prog.SetTotal(size) // 新服务器后来补下载镜像时，这一轮的总大小不一样

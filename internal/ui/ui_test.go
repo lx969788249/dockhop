@@ -132,8 +132,10 @@ func TestRenderProgress(t *testing.T) {
 	}{
 		{"知道总量", ProgressState{Label: "[5/7] 保存镜像", Current: 600 << 20, Total: 1000 << 20, Elapsed: 10 * time.Second, Rate: 50 << 20},
 			"[5/7] 保存镜像 ████████████░░░░░░░░ 60% · 600MB/1000MB · 50MB/s · 剩余约 8 秒"},
-		{"超过总量也不显示 100%", ProgressState{Label: "下载", Current: 2000, Total: 1000, Elapsed: 3 * time.Second},
+		{"到达总量也不显示 100%", ProgressState{Label: "下载", Current: 1000, Total: 1000, Elapsed: 3 * time.Second},
 			"下载 ███████████████████░ 99% · 1000B/1000B · 3 秒"},
+		{"超过估算总量改为已处理", ProgressState{Label: "下载", Current: 2000, Total: 1000, Elapsed: 3 * time.Second},
+			"下载 已处理 2KB · 3 秒"},
 		{"不知道总量", ProgressState{Label: "卷 data", Current: 3 << 30, Elapsed: 65 * time.Second, Rate: 45 << 20, Spinner: "⠹"},
 			"卷 data ⠹ 已处理 3GB · 45MB/s · 1 分 5 秒"},
 		{"没有字节数，长时间没有进展", ProgressState{Label: "[9/9] 启动服务 · nginx", Elapsed: 40 * time.Second, Hint: "正在等待健康检查"},
@@ -155,6 +157,51 @@ func TestProgressLifecycle(t *testing.T) {
 	s.End("1 个卷")
 	if !strings.HasSuffix(out.String(), "[4/7] 停机并打包 \033[32m✓\033[0m 1 个卷\n") {
 		t.Fatalf("进度结束后应回到步骤行：%q", out.String())
+	}
+}
+
+// 长时间停顿（如 Docker save/load 层间隙）不能把速度衰减成几 KB/s 算出几天剩余时间；
+// 断点续传通过 SetBase 设好起点后，不能把已下载字节算进首秒速度。
+func TestRateTrackerPauseAndResume(t *testing.T) {
+	t0 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	rt := rateTracker{lastAt: t0, changedAt: t0}
+	const mb = 1 << 20
+
+	// 第 1 秒写入 100MB → 100MB/s。
+	rate, idle := rt.step(t0.Add(time.Second), 100*mb, 0, 0)
+	if rate != 100*mb || idle != 0 {
+		t.Fatalf("首秒速度应为 100MB/s：rate=%d idle=%v", rate, idle)
+	}
+	// 停顿 4 秒内保持真实速度不衰减；停顿满 5 秒后暂停显示速度（rate=0），不算出异常剩余时间。
+	for sec := 2; sec <= 25; sec++ {
+		rate, idle = rt.step(t0.Add(time.Duration(sec)*time.Second), 100*mb, 0, 0)
+		if sec <= 5 && rate != 100*mb {
+			t.Fatalf("第 %d 秒停顿不应衰减速度：%d", sec, rate)
+		}
+		if sec >= 6 && rate != 0 {
+			t.Fatalf("停顿满 %v 后应暂停显示速度，实际 %d", idleRateAfter, rate)
+		}
+	}
+	if idle != 24*time.Second {
+		t.Fatalf("停顿耗时：%v", idle)
+	}
+	// 第 26 秒恢复写入 100MB：仍保持数十 MB/s，不会跌成几 KB/s。
+	rate, idle = rt.step(t0.Add(26*time.Second), 200*mb, 0, 0)
+	if rate < 50*mb || idle != 0 {
+		t.Fatalf("恢复后速度异常衰减：rate=%d idle=%v", rate, idle)
+	}
+
+	// 断点续传：已有 8GB，首秒新下载 50MB → 速度应为 50MB/s 而非 8GB/s。
+	const gb = 1 << 30
+	resumed := rateTracker{lastAt: t0, changedAt: t0}
+	rate, _ = resumed.step(t0.Add(time.Second), 8*gb+50*mb, 8*gb, 1)
+	if rate != 50*mb {
+		t.Fatalf("续传首秒速度不应计入已有字节：rate=%d", rate)
+	}
+	// 服务端退回 200 重下（cur < lastBytes）：重置速度。
+	rate, _ = resumed.step(t0.Add(2*time.Second), 1*mb, 8*gb, 1)
+	if rate != 0 {
+		t.Fatalf("退回重下应清零速度：%d", rate)
 	}
 }
 

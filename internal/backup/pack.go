@@ -182,9 +182,9 @@ func (r *run) resumeSources(ctx context.Context, downStart time.Time) error {
 	if len(r.stopped) == 0 {
 		return nil
 	}
-	r.downtime = time.Since(downStart)
 	var failed []string
 	r.Screen.Finish(ctx, func(ctx context.Context) { failed = restoreStates(ctx, r.Docker, r.stopped, r.Screen) })
+	r.downtime = time.Since(downStart)
 	if len(failed) > 0 {
 		return &ui.Failure{Reason: fmt.Sprintf("有 %d 个源容器没能恢复原来的状态：%s", len(failed), strings.Join(failed, "、")),
 			Hint: "立即执行 docker ps -a 检查，并用 docker start 容器名 手动启动"}
@@ -369,7 +369,7 @@ func (r *run) exportImages(ctx context.Context, link crypto.Link, refSet map[str
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, 0, err
 	}
-	p := r.Screen.StartProgress("导出镜像", estimate, "")
+	p := r.Screen.StartProgress("导出镜像", estimate, "Docker 正在打包镜像，请耐心等待")
 	var files []bundle.ImageFile
 	var total int64
 	for i, refs := range groups {

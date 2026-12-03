@@ -222,7 +222,7 @@ func (r *run) steps(ctx context.Context) error {
 	}
 	for _, p := range col.projects {
 		for _, f := range p.skipped {
-			s.Warn("Compose 项目 %s 目录里的大文件 %s 没有迁移（超过 100MB）；需要的话请手动复制", p.u.project, f)
+			s.Warn("Compose 项目 %s 目录里未挂载进容器的大文件 %s 没有迁移（超过 100MB，容器挂载目录和数据卷不限大小）；需要的话请手动复制", p.u.project, f)
 		}
 	}
 	need := col.dataBytes() + col.imageBytes

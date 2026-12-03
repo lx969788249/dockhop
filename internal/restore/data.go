@@ -274,20 +274,31 @@ func (r *migrate) saveVolume(ctx context.Context, name, path string) error {
 		return err
 	}
 	defer rc.Close()
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	// 接下来就要清空这个卷：备份必须先确实落盘并按还原时的同一套规则核验完整（含 tar 结束块），
-	// 否则残缺备份会在清空原卷后导致无法回滚。
-	_, err = io.Copy(f, rc)
-	if err == nil {
-		err = f.Sync()
+	// 接下来就要清空这个卷：边落盘边按还原时的同一套规则核验完整（含 tar 结束块），
+	// 并刷盘确保备份持久化，避免残缺备份在清空原卷后无法回滚。
+	pr, pw := io.Pipe()
+	scanErr := make(chan error, 1)
+	go func() {
+		err := bundle.ScanArchive(pr, "dockhop-data")
+		if err != nil {
+			pr.CloseWithError(err)
+		} else {
+			_, _ = io.Copy(io.Discard, pr)
+			pr.Close()
+		}
+		scanErr <- err
+	}()
+	_, err = io.Copy(f, io.TeeReader(rc, pw))
+	pw.CloseWithError(err)
+	if serr := <-scanErr; err == nil {
+		err = serr
 	}
 	if err == nil {
-		if _, err = f.Seek(0, io.SeekStart); err == nil {
-			err = bundle.ScanArchive(f, "dockhop-data")
-		}
+		err = f.Sync()
 	}
 	if cerr := f.Close(); err == nil {
 		err = cerr

@@ -3,7 +3,9 @@ package transfer
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"net"
 	"net/http"
@@ -245,5 +247,74 @@ func TestFetchPlanStallTimeout(t *testing.T) {
 	}
 	if time.Since(start) > 2*time.Second {
 		t.Fatalf("超时时间过长：%s", time.Since(start))
+	}
+}
+
+// DownloadWithHash 在全新下载及中途断线续传时同步算出完整 SHA-256；若复用了调用前已存在的本地文件，
+// 则返回空摘要交由上层读盘核对；遇到本地文件/磁盘错误时立即失败，不退避重试。
+func TestDownloadWithHashAndLocalErrorFastFail(t *testing.T) {
+	dir := t.TempDir()
+	content := bytes.Repeat([]byte("0123456789abcdef"), 32*1024) // 512KB
+	wantRaw := sha256.Sum256(content)
+	want := hex.EncodeToString(wantRaw[:])
+	bundlePath := filepath.Join(dir, "bundle")
+	os.WriteFile(bundlePath, content, 0o600)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, _ := crypto.NewLink("127.0.0.1", ln.Addr().(*net.TCPAddr).Port)
+	srv, err := NewServer(ln, link, bundlePath, "", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	inner := srv.srv.Handler
+	srv.srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			hj, _ := w.(http.Hijacker)
+			conn, buf, _ := hj.Hijack()
+			buf.WriteString("HTTP/1.1 200 OK\r\nContent-Length: " + strconv.Itoa(len(content)) + "\r\n\r\n")
+			buf.Write(content[:128*1024])
+			buf.Flush()
+			conn.Close()
+			return
+		}
+		inner.ServeHTTP(w, r)
+	})
+	go srv.Serve()
+	defer srv.Shutdown(context.Background())
+
+	c := NewClient(link, 5*time.Second, t.Logf)
+	// 1. 全新下载（含中途 206 续传）：返回准确 SHA-256。
+	dst := filepath.Join(dir, "fresh")
+	sum, err := c.DownloadWithHash(context.Background(), Part{URL: link.BundleURL(), Size: int64(len(content))}, dst, nil)
+	if err != nil {
+		t.Fatalf("下载失败：%v", err)
+	}
+	if sum != want {
+		t.Fatalf("边下载边算的摘要不对：实际 %q，期望 %q", sum, want)
+	}
+	// 2. 复用调用前本地已存在的部分文件：返回空摘要，由上层读盘核对。
+	pre := filepath.Join(dir, "partial")
+	os.WriteFile(pre, content[:64*1024], 0o600)
+	sum, err = c.DownloadWithHash(context.Background(), Part{URL: link.BundleURL(), Size: int64(len(content))}, pre, nil)
+	if err != nil {
+		t.Fatalf("续传已有文件失败：%v", err)
+	}
+	if sum != "" {
+		t.Fatalf("复用调用前本地字节时应返回空摘要，实际 %q", sum)
+	}
+	// 3. 本地文件错误（目标路径是目录）：必须立刻返回，不做重试退避。
+	dirTarget := filepath.Join(dir, "isdir")
+	os.MkdirAll(dirTarget, 0o700)
+	beforeReqs := requests.Load()
+	start := time.Now()
+	_, err = c.DownloadWithHash(context.Background(), Part{URL: link.BundleURL(), Size: int64(len(content))}, dirTarget, nil)
+	if err == nil {
+		t.Fatal("写入目录应失败")
+	}
+	if time.Since(start) > 500*time.Millisecond || requests.Load() != beforeReqs {
+		t.Fatalf("本地磁盘错误不应退避重试：耗时 %v，新增请求 %d", time.Since(start), requests.Load()-beforeReqs)
 	}
 }

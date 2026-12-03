@@ -66,10 +66,7 @@ func progressParts(p ProgressState, barWidth int, showRate bool) (string, string
 		cur = 0
 	}
 	switch {
-	case total > 0:
-		if cur > total {
-			cur = total
-		}
+	case total > 0 && cur <= total:
 		percent := int(cur * 100 / total)
 		// 总量常常是估算值，命令真正结束前不显示 100%。
 		if percent > 99 {
@@ -119,6 +116,8 @@ type Progress struct {
 	hint    string
 	current atomic.Int64
 	total   atomic.Int64
+	base    atomic.Int64
+	baseGen atomic.Int64
 	started time.Time
 	stop    chan struct{}
 	done    chan struct{}
@@ -126,6 +125,10 @@ type Progress struct {
 
 // StallAfter 是多久没有进展后显示说明。
 var StallAfter = 30 * time.Second
+
+// idleRateAfter 是多久没有新字节进展后暂停显示速度和预计剩余时间，
+// 避免 Docker 导出/加载层间隙停顿时把速度衰减到几 KB/s、算出数天剩余时间。
+const idleRateAfter = 5 * time.Second
 
 // StartProgress 开始显示进度。total 为 0 表示不知道总量；hint 是长时间没有
 // 进展时显示的说明，为空时显示“仍在进行，请耐心等待”。用完必须调用 Done。
@@ -148,6 +151,13 @@ func (p *Progress) Add(n int64) { p.current.Add(n) }
 // Set 设置已处理的字节数。
 func (p *Progress) Set(n int64) { p.current.Store(n) }
 
+// SetBase 设置续传起点：把当前进度设为 n，但不把已有的 n 字节算进传输速度。
+func (p *Progress) SetBase(n int64) {
+	p.base.Store(n)
+	p.baseGen.Add(1)
+	p.current.Store(n)
+}
+
 // SetTotal 在开始后才知道总量时（如下载拿到响应头）设置总量。
 func (p *Progress) SetTotal(n int64) { p.total.Store(n) }
 
@@ -157,12 +167,53 @@ func (p *Progress) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
+type rateTracker struct {
+	lastAt    time.Time
+	changedAt time.Time
+	lastBytes int64
+	rate      int64
+	seenBase  int64
+}
+
+func (rt *rateTracker) step(now time.Time, cur, base, baseGen int64) (rate int64, idle time.Duration) {
+	if baseGen != rt.seenBase {
+		rt.seenBase = baseGen
+		rt.lastBytes = base
+		if cur <= base {
+			rt.changedAt = now
+		} else {
+			rt.changedAt = rt.lastAt
+		}
+	}
+	switch {
+	case cur > rt.lastBytes:
+		// 只在有新字节推进时更新速度，并按上次推进以来的真实耗时折算，不把停顿周期的 0 字节衰减进速度。
+		if dt := now.Sub(rt.changedAt).Seconds(); dt > 0 {
+			sample := int64(float64(cur-rt.lastBytes) / dt)
+			if rt.rate == 0 {
+				rt.rate = sample
+			} else {
+				rt.rate = (rt.rate*7 + sample*3) / 10
+			}
+		}
+		rt.changedAt = now
+	case cur < rt.lastBytes:
+		rt.rate = 0
+		rt.changedAt = now
+	}
+	rt.lastBytes, rt.lastAt = cur, now
+	idle = now.Sub(rt.changedAt)
+	if idle >= idleRateAfter {
+		return 0, idle
+	}
+	return rt.rate, idle
+}
+
 func (p *Progress) loop(interval time.Duration) {
 	defer close(p.done)
 	t := time.NewTicker(interval)
 	defer t.Stop()
-	var lastBytes, rate int64
-	lastAt, changedAt := p.started, p.started
+	rt := rateTracker{lastAt: p.started, changedAt: p.started}
 	tick := 0
 	for {
 		select {
@@ -171,31 +222,16 @@ func (p *Progress) loop(interval time.Duration) {
 		case <-t.C:
 		}
 		now := p.s.now()
-		cur := p.current.Load()
-		if dt := now.Sub(lastAt).Seconds(); dt > 0 {
-			sample := int64(float64(cur-lastBytes) / dt)
-			if sample < 0 {
-				sample = 0
-			}
-			// 速度取指数平滑，避免网络抖动时数字跳得太厉害。
-			if rate == 0 {
-				rate = sample
-			} else {
-				rate = (rate*7 + sample*3) / 10
-			}
-		}
-		if cur != lastBytes {
-			changedAt = now
-		}
-		lastBytes, lastAt = cur, now
+		gen := p.baseGen.Load()
+		rate, idle := rt.step(now, p.current.Load(), p.base.Load(), gen)
 		hint := ""
-		if now.Sub(changedAt) >= StallAfter {
+		if idle >= StallAfter {
 			hint = p.hint
 			if hint == "" {
 				hint = "仍在进行，请耐心等待"
 			}
 		}
-		st := ProgressState{Current: cur, Total: p.total.Load(), Elapsed: now.Sub(p.started), Rate: rate, Hint: hint}
+		st := ProgressState{Current: rt.lastBytes, Total: p.total.Load(), Elapsed: now.Sub(p.started), Rate: rate, Hint: hint}
 		p.s.mu.Lock()
 		st.Label = p.s.label(p.label)
 		if p.s.tty {

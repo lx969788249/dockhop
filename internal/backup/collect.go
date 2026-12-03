@@ -209,10 +209,20 @@ func (c *collected) dataBytes() int64 {
 // collect 读取选中内容的全部配置和大小。只读，不改动任何东西。home 是 DockHop 自己的目录，估算大小时排除。
 func collect(ctx context.Context, dc *docker.Client, tool *compose.Tool, inv *inventory, sel *selection, home string, screen *ui.Screen) (*collected, error) {
 	out := &collected{sel: sel, inv: inv}
-	usage, err := dc.VolumeUsage(ctx)
-	if err != nil {
-		screen.Detail("读取数据卷大小失败：%v", err)
-		usage = map[string]int64{}
+	var usage map[string]int64
+	volumeUsage := func() map[string]int64 {
+		if usage != nil {
+			return usage
+		}
+		var err error
+		usage, err = dc.VolumeUsage(ctx)
+		if err != nil {
+			screen.Detail("读取数据卷大小失败：%v", err)
+			usage = map[string]int64{}
+		} else if usage == nil {
+			usage = map[string]int64{}
+		}
+		return usage
 	}
 	vols := map[string]*volumeInfo{}
 	nets := map[string]*networkInfo{}
@@ -231,7 +241,7 @@ func collect(ctx context.Context, dc *docker.Client, tool *compose.Tool, inv *in
 				if vols[m.Name] != nil {
 					continue
 				}
-				v, err := readVolume(ctx, dc, m.Name, it.c.Image, usage)
+				v, err := readVolume(ctx, dc, m.Name, it.c.Image, volumeUsage())
 				if err != nil {
 					return nil, err
 				}
@@ -283,6 +293,7 @@ func collect(ctx context.Context, dc *docker.Client, tool *compose.Tool, inv *in
 	if home != "" {
 		ownExcludes = []string{host.RealPath(home)}
 	}
+	var err error
 	if out.binds, err = mergeBinds(ctx, bindPaths, ownExcludes, screen); err != nil {
 		return nil, err
 	}

@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net"
 	"net/http"
@@ -180,30 +183,79 @@ type Part struct {
 // errSize 表示旧服务器发来的文件大小和迁移计划里记的不一样：不是要下载的那个文件。
 var errSize = errors.New("旧服务器发来的文件大小和迁移计划里记的不一样")
 
+// localFileError 表示本地写盘/打开/截断失败（如磁盘空间不足、权限错误），重试没有意义。
+type localFileError struct{ err error }
+
+func (e *localFileError) Error() string { return e.err.Error() }
+func (e *localFileError) Unwrap() error { return e.err }
+
+// streamHash 在从零开始的下载（含中途断线续传）中同步累加 SHA-256，省去下完后再全盘重读一遍。
+// 若文件下载前本地已有残留字节，则保持无效，交给上层在核对时读盘校验。
+type streamHash struct {
+	h hash.Hash
+	n int64
+}
+
+func (s *streamHash) reset() {
+	s.h = sha256.New()
+	s.n = 0
+}
+
+func (s *streamHash) invalidate() {
+	s.h = nil
+	s.n = 0
+}
+
+func (s *streamHash) write(p []byte) {
+	if s.h != nil {
+		s.h.Write(p)
+		s.n += int64(len(p))
+	}
+}
+
+func (s *streamHash) sum(total int64) string {
+	if s.h == nil || s.n != total {
+		return ""
+	}
+	return hex.EncodeToString(s.h.Sum(nil))
+}
+
 // Download 把旧服务器上的一个文件（迁移包或镜像文件）下载到 path。path 已经有一部分时
 // 从断点继续；中途断开会自动续传，连续没有进展超过 Retries 次才放弃（只要有字节推进就清零计数）。
 // progress 收到这个文件已经下载的字节数和它的大小。
 func (c *Client) Download(ctx context.Context, part Part, path string, progress func(done, total int64)) error {
+	_, err := c.DownloadWithHash(ctx, part, path, progress)
+	return err
+}
+
+// DownloadWithHash 与 Download 相同，并在本次下载完整覆盖 0..total 时一并返回文件的十六进制 SHA-256；
+// 若复用了本次调用前本地已有的字节，则返回空字符串，由调用方按需读盘校验。
+func (c *Client) DownloadWithHash(ctx context.Context, part Part, path string, progress func(done, total int64)) (string, error) {
 	failures := 0
 	var prevDone int64
 	if st, err := os.Stat(path); err == nil {
 		prevDone = st.Size()
 	}
+	var sh streamHash
 	for {
-		done, total, err := c.downloadOnce(ctx, part, path, progress)
+		done, total, err := c.downloadOnce(ctx, part, path, &sh, progress)
 		if err == nil && done == total {
-			return nil
+			return sh.sum(total), nil
 		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return "", ctx.Err()
 		}
 		if errors.Is(err, errSize) {
 			_ = os.Remove(path)
-			return err
+			return "", err
+		}
+		var le *localFileError
+		if errors.As(err, &le) {
+			return "", err // 本地磁盘错误（如空间满、权限不足）：立即失败，不再退避重试
 		}
 		var ce *ConnError
 		if errors.As(err, &ce) && done == 0 {
-			return err // 一开始就连不上：马上说明原因
+			return "", err // 一开始就连不上：马上说明原因
 		}
 		if done > prevDone {
 			prevDone = done
@@ -214,27 +266,27 @@ func (c *Client) Download(ctx context.Context, part Part, path string, progress 
 			if err == nil {
 				err = fmt.Errorf("下载不完整（%d/%d 字节）", done, total)
 			}
-			return fmt.Errorf("下载多次中断，已放弃：%w", err)
+			return "", fmt.Errorf("下载多次中断，已放弃：%w", err)
 		}
 		wait := min(failures, 10)
 		c.logf("下载中断（已下载 %d 字节）：%v，%d 秒后从断点继续", done, err, wait)
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return "", ctx.Err()
 		case <-time.After(time.Duration(wait) * time.Second):
 		}
 	}
 }
 
-func (c *Client) downloadOnce(ctx context.Context, part Part, path string, progress func(done, total int64)) (int64, int64, error) {
+func (c *Client) downloadOnce(ctx context.Context, part Part, path string, sh *streamHash, progress func(done, total int64)) (int64, int64, error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, &localFileError{err}
 	}
 	defer f.Close()
 	have, err := f.Seek(0, io.SeekEnd)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, &localFileError{err}
 	}
 	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -260,17 +312,21 @@ func (c *Client) downloadOnce(ctx context.Context, part Part, path string, progr
 	case http.StatusOK:
 		// 服务器不认断点（或是从头开始）：从头写。
 		if err := f.Truncate(0); err != nil {
-			return 0, 0, err
+			return 0, 0, &localFileError{err}
 		}
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return 0, 0, err
+			return 0, 0, &localFileError{err}
 		}
 		have = 0
+		sh.reset()
 		total = resp.ContentLength
 	case http.StatusPartialContent:
 		var start, end int64
 		if _, err := fmt.Sscanf(resp.Header.Get("Content-Range"), "bytes %d-%d/%d", &start, &end, &total); err != nil || start != have {
 			return have, 0, fmt.Errorf("旧服务器返回的续传位置不对：%q", resp.Header.Get("Content-Range"))
+		}
+		if sh.h != nil && sh.n != have {
+			sh.invalidate()
 		}
 	case http.StatusRequestedRangeNotSatisfiable:
 		// 已经下载完整了（或者本地文件比服务器上的还大，说明不是同一个包）。
@@ -283,8 +339,9 @@ func (c *Client) downloadOnce(ctx context.Context, part Part, path string, progr
 			return have, have, nil
 		}
 		if err := f.Truncate(0); err != nil {
-			return 0, 0, err
+			return 0, 0, &localFileError{err}
 		}
+		sh.invalidate()
 		return 0, 0, errors.New("本地已有的下载文件和旧服务器上的对不上，重新下载")
 	default:
 		return have, 0, statusError(c.link, resp.StatusCode)
@@ -312,8 +369,9 @@ func (c *Client) downloadOnce(ctx context.Context, part Part, path string, progr
 		if n > 0 {
 			timer.Reset(stall)
 			if _, err := f.Write(buf[:n]); err != nil {
-				return have, total, err // 写盘失败（磁盘满等），续传也没用
+				return have, total, &localFileError{err} // 写盘失败（磁盘满等），续传也没用
 			}
+			sh.write(buf[:n])
 			have += int64(n)
 			if progress != nil {
 				progress(have, total)
