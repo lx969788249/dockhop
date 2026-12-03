@@ -10,10 +10,10 @@
 # 设置了 DOCKHOP_MIRROR=镜像站地址 时只用这个镜像站。
 set -euo pipefail
 
-VERSION="1.3.7"
-SHA256_AMD64="c79216d28156f65473f60be8f567ab843847e15ff1ee3a9b176efe1727087a3e"
-SHA256_ARM64="8c3c418901e914cc63a3700f8e592306caa137b103672e01748be7c02fa5ba44"
-SHA256_ARMV7="5c0886794f34b1cf5166047302f5ff883f8db71f96aafb9c3a5e9517e0d48919"
+VERSION="1.3.8"
+SHA256_AMD64="6c1dd46fb3a263fbbf21455136c94e2d3966da74d920c161ed7e5ece5cdaf294"
+SHA256_ARM64="149ab4eccfd89c5b6e6c5c97424c99cd4c45e1ac89e9f70867b248861ce9d1a9"
+SHA256_ARMV7="4042d54aafa75939430c2a15e59a2fd8536a5578a90b4fc23ac3faca7b38feb4"
 GITEE="https://gitee.com/lx969788249/dockhop/releases/download"
 GITHUB="https://github.com/lx969788249/dockhop/releases/download"
 # 成功完成迁移的次数：dockhop.run 返回这个脚本时填上，交给程序在菜单里显示（从国内访问
