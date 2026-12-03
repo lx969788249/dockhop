@@ -1130,4 +1130,10 @@ func TestRunnerAutoWorkdirSwitchesSilently(t *testing.T) {
 	if runner.Raised() || out.Len() != 0 {
 		t.Fatalf("静默换盘不应产生屏幕警告或提醒：raised=%v out=%q", runner.Raised(), out.String())
 	}
+	if HasHomeClash(&bundle.Plan{Binds: []bundle.PlanBind{{Path: "/mnt/nvme0n1-4/hermes"}}}, "/mnt/nvme0n1-4/.dockhop-work") {
+		t.Fatal("同盘兄弟目录 .dockhop-work 不应判定为冲突")
+	}
+	if !HasHomeClash(&bundle.Plan{Binds: []bundle.PlanBind{{Path: "/mnt/nvme0n1-4"}}}, "/mnt/nvme0n1-4/.dockhop-work") {
+		t.Fatal("挂载目录包含 .dockhop-work 时必须判定为冲突")
+	}
 }

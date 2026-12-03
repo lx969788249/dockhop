@@ -114,62 +114,22 @@ func localWork(w preflight.Writes, t *preflight.Target) []string {
 	return what
 }
 
-// pickWorkdir 在默认下载目录所在磁盘空间不足时，静默寻找一块容量满足的本地可写大盘（优先 Docker 数据目录
-// 同盘的父目录），避开与迁入要写入的目录重叠，不额外弹窗打扰用户。
+// pickWorkdir 在默认下载目录所在磁盘空间不足、且 Docker 数据目录在另一块更大的本地盘上时，
+// 静默切到其同盘父目录 .dockhop-work（避开与迁入要写入的目录重叠），不打断用户。
 func (r *run) pickWorkdir(plan *bundle.Plan, t *preflight.Target, res *preflight.Result) string {
+	if !t.Local || t.DockerRoot == "" {
+		return ""
+	}
 	var excludeDev uint64
 	if d, err := host.DiskOf(filepath.Join(r.Home, "work")); err == nil {
 		excludeDev = d.Dev
 	}
-	var rootDev uint64
-	dockerRoot := ""
-	if t.Local && t.DockerRoot != "" {
-		dockerRoot = t.DockerRoot
-		if rd, err := host.DiskOf(dockerRoot); err == nil {
-			rootDev = rd.Dev
-		}
-	}
-	baseNeed := uint64(max(res.NeedBytes, 0))
-	imgBytes := uint64(max(plan.Sizes.Images, 0))
-	if rootDev != 0 && excludeDev == rootDev && baseNeed >= imgBytes {
-		baseNeed -= imgBytes
-	}
-	needFor := func(d host.Disk) uint64 {
-		if rootDev != 0 && d.Dev == rootDev {
-			return baseNeed + imgBytes
-		}
-		return baseNeed
-	}
-	ch, ok := host.PickWorkdir(dockerRoot, excludeDev, needFor, func(dir string) bool {
-		return workdirClashes(plan, dir)
-	})
-	if !ok {
+	need := uint64(max(res.NeedBytes, 0)) + uint64(max(plan.Sizes.Images, 0))
+	dir, disk, ok := host.DockerWorkdir(t.DockerRoot, excludeDev, need)
+	if !ok || spec.IsSystemPrefix(filepath.Dir(dir)) || preflight.HasHomeClash(plan, dir) {
 		return ""
 	}
 	r.Screen.Detail("默认下载目录所在磁盘空间不足，临时文件已改放到 %s（剩余 %s，迁入完成后自动删除）",
-		ch.Dir, ui.HumanBytes(int64(ch.Disk.Free)))
-	return ch.Dir
-}
-
-func workdirClashes(plan *bundle.Plan, dir string) bool {
-	for _, b := range plan.Binds {
-		for _, p := range append([]string{b.Path}, b.AllLinks()...) {
-			if preflight.HomeClash(p, dir) != nil {
-				return true
-			}
-		}
-	}
-	for _, v := range plan.Volumes {
-		if dev := spec.LocalBindDevice(v.Driver, v.Opts); dev != "" && preflight.HomeClash(dev, dir) != nil {
-			return true
-		}
-	}
-	for _, p := range plan.Projects {
-		for _, path := range append([]string{p.WorkingDir}, p.Outside...) {
-			if preflight.HomeClash(path, dir) != nil {
-				return true
-			}
-		}
-	}
-	return false
+		dir, ui.HumanBytes(int64(disk.Free)))
+	return dir
 }

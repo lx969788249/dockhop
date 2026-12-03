@@ -504,6 +504,20 @@ func homeIssues(plan *bundle.Plan, home string, addIssue func(Issue)) {
 	}
 }
 
+// HasHomeClash 检查候选目录 dir 是否与迁移计划要写入的挂载目录、本地绑定卷或项目目录重叠。
+func HasHomeClash(plan *bundle.Plan, dir string) bool {
+	clash := false
+	homeIssues(plan, dir, func(Issue) { clash = true })
+	for _, p := range plan.Projects {
+		for _, path := range append([]string{p.WorkingDir}, p.Outside...) {
+			if HomeClash(path, dir) != nil {
+				return true
+			}
+		}
+	}
+	return clash
+}
+
 // existingContainerIssues 找出新服务器上已有的同名容器，按 --existing（o.Existing）和检查时的选择说明
 // 怎么处理，还没选的问一下。按 --existing skip 保留、不迁入的也要说一声，所以看的是选择跳过的之外的
 // 全部。返回里面的容器要用的名字被保留下来的已有容器占着、不迁入的 Compose 项目。

@@ -4,9 +4,9 @@
 
 ## v1.3.7
 
-适配软路由（iStoreOS / OpenWrt）、NAS 与双盘 VPS 等“小系统盘 + 大数据盘”环境，并按“非必要不打扰”原则精简多余的屏幕提示。发布前结构体检（`internal/codecheck`）：1035 个函数，认知复杂度中位 3 / 95% 20 / 99% 33 / 最大 64，最深嵌套 4 层，例外表仍仅保留原有 `spec Rebuild.Build`（零新增）。
+适配软路由（iStoreOS / OpenWrt）、NAS 与双盘 VPS 等“小系统盘 + 大数据盘”环境，并按“非必要不打扰”原则精简多余的屏幕提示。发布前结构体检（`internal/codecheck`）：1026 个函数，认知复杂度中位 3 / 95% 20 / 99% 33 / 最大 64，最深嵌套 4 层，例外表仍仅保留原有 `spec Rebuild.Build`（零新增）。
 
-- 改进（多硬盘静默自动切盘）：新增 `host.PickWorkdir` 与 `host.LocalDiskMounts`。迁出与迁入在默认工作目录（`~/.dockhop/work`）所在系统盘空间不足时，不再直接报错或弹窗让用户手输路径，而是静默自动寻找容量足够的本地可写大盘（优先 `DockerRootDir` 同盘父目录如 `/mnt/nvme0n1-4/.dockhop-work`，其次按剩余空间从大到小遍历 `/proc/self/mountinfo` 中的本地磁盘，跳过系统/虚拟/网络/Docker 内部挂载并在迁入侧通过 `HomeClash` 避开要写入的挂载目录），任务结束后自动清理并移除空的 `.dockhop-work` 目录；仅在全机本地磁盘都装不下时才报错或询问。
+- 改进（多硬盘静默自动切盘）：新增 `host.DockerWorkdir` 与 `preflight.HasHomeClash`。迁出与迁入在默认工作目录（`~/.dockhop/work`）所在系统盘空间不足、且 Docker 数据目录（`DockerRootDir`）位于另一块更大的本地盘时，不再直接报错或弹窗让用户手输路径，而是静默改用其同盘父目录 `.dockhop-work`（如 `/mnt/nvme0n1-4/docker` → `/mnt/nvme0n1-4/.dockhop-work`，迁入侧自动避开要写入的目录），任务结束后自动清理并移除空目录；仍然装不下时才报错或询问。
 - 改进（减少非必要打扰）：移除了迁入成功结果卡里针对 `/etc/localtime`、`docker.sock` 等常规系统路径的刷屏提示（仍保留在本地日志）及未再使用的 `Manifest.SystemOnly` 字段；收紧快照切流提醒为一句短提示；将迁入预检 `disk_tight` 与已有网络仅标签不同降为普通说明，不再挂入迁入成功后的“需要留意”警告列表。
 
 ## v1.3.6

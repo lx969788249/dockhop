@@ -390,16 +390,3 @@ func TestWriteVolumeStreamVerifiesDigest(t *testing.T) {
 		t.Fatalf("卷 verified 统计不对：%+v", mgOK.out.verified)
 	}
 }
-
-func TestWorkdirClashes(t *testing.T) {
-	plan := &bundle.Plan{
-		Binds:    []bundle.PlanBind{{Path: "/mnt/nvme0n1-4/hermes"}},
-		Projects: []bundle.PlanProject{{WorkingDir: "/mnt/nvme0n1-4/apps/blog"}},
-	}
-	if workdirClashes(plan, "/mnt/nvme0n1-4/.dockhop-work") {
-		t.Fatal("同盘兄弟目录 .dockhop-work 不应判定为冲突")
-	}
-	if !workdirClashes(&bundle.Plan{Binds: []bundle.PlanBind{{Path: "/mnt/nvme0n1-4"}}}, "/mnt/nvme0n1-4/.dockhop-work") {
-		t.Fatal("挂载目录包含 .dockhop-work 时必须判定为冲突，避免替换挂载目录时删掉工作文件")
-	}
-}

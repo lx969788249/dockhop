@@ -440,34 +440,13 @@ func TestCheckHomeDir(t *testing.T) {
 	}
 }
 
-func TestLocalDiskMounts(t *testing.T) {
-	mountinfo := strings.Join([]string{
-		"25 1 259:2 / / rw,relatime - overlay overlay rw",
-		"26 25 0:21 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw",
-		"27 25 259:1 / /boot/efi rw,relatime - vfat /dev/nvme0n1p1 rw",
-		"28 25 259:3 / /mnt/ro-disk ro,relatime - ext4 /dev/nvme0n1p3 ro",
-		"29 25 0:42 / /mnt/nfs rw,relatime - nfs4 10.0.0.1:/export rw",
-		"30 25 259:4 / /mnt/nvme0n1-4 rw,relatime shared:12 - ext4 /dev/nvme0n1p4 rw",
-		"31 25 259:5 / /var/lib/docker rw,relatime - ext4 /dev/nvme0n1p5 rw",
-		"32 25 8:1 / /mnt/data\\040disk rw,relatime - btrfs /dev/sda1 rw",
-		"33 25 259:6 / /overlay rw,relatime - ext4 /dev/nvme0n1p6 rw",
-	}, "\n") + "\n"
-	got := localDiskMounts(strings.NewReader(mountinfo))
-	want := []string{"/mnt/nvme0n1-4", "/mnt/data disk"}
-	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
-		t.Fatalf("localDiskMounts = %v，应为 %v", got, want)
-	}
-}
-
-func TestPickWorkdir(t *testing.T) {
+func TestDockerWorkdir(t *testing.T) {
 	disks := map[string]Disk{
-		"/":                                {Path: "/", Dev: 1, Total: 2 << 30, Free: 1 << 30},
-		"/var/lib":                         {Path: "/var/lib", Dev: 1, Total: 2 << 30, Free: 1 << 30},
-		"/var/lib/docker":                  {Path: "/var/lib/docker", Dev: 2, Total: 100 << 30, Free: 80 << 30},
-		"/mnt/nvme0n1-4":                   {Path: "/mnt/nvme0n1-4", Dev: 3, Total: 500 << 30, Free: 300 << 30},
-		"/mnt/nvme0n1-4/docker":            {Path: "/mnt/nvme0n1-4/docker", Dev: 3, Total: 500 << 30, Free: 300 << 30},
-		"/mnt/nvme0n1-4/docker/btrfs/sub1": {Path: "/mnt/nvme0n1-4/docker/btrfs/sub1", Dev: 3, Total: 500 << 30, Free: 300 << 30},
-		"/mnt/hdd":                         {Path: "/mnt/hdd", Dev: 4, Total: 1000 << 30, Free: 900 << 30},
+		"/":                     {Path: "/", Dev: 1, Total: 2 << 30, Free: 1 << 30},
+		"/var/lib":              {Path: "/var/lib", Dev: 1, Total: 2 << 30, Free: 1 << 30},
+		"/var/lib/docker":       {Path: "/var/lib/docker", Dev: 2, Total: 100 << 30, Free: 80 << 30},
+		"/mnt/nvme0n1-4":        {Path: "/mnt/nvme0n1-4", Dev: 3, Total: 500 << 30, Free: 300 << 30},
+		"/mnt/nvme0n1-4/docker": {Path: "/mnt/nvme0n1-4/docker", Dev: 3, Total: 500 << 30, Free: 300 << 30},
 	}
 	diskOf := func(p string) (Disk, error) {
 		if d, ok := disks[filepath.Clean(p)]; ok {
@@ -476,30 +455,17 @@ func TestPickWorkdir(t *testing.T) {
 		return Disk{}, os.ErrNotExist
 	}
 	okWrite := func(string) error { return nil }
-	need10G := func(Disk) uint64 { return 10 << 30 }
 
-	// 1. iStoreOS 典型场景：Docker 在 /mnt/nvme0n1-4/docker，优先选同盘父目录 /mnt/nvme0n1-4/.dockhop-work。
-	ch, ok := pickWorkdir("/mnt/nvme0n1-4/docker", 1, []string{"/mnt/hdd", "/mnt/nvme0n1-4"}, diskOf, okWrite, need10G, nil)
-	if !ok || ch.Dir != "/mnt/nvme0n1-4/.dockhop-work" {
-		t.Fatalf("应优先选 Docker 数据盘同盘父目录：ok=%v ch=%+v", ok, ch)
+	// Docker 在 /mnt/nvme0n1-4/docker（与父目录同盘、空间充足）：静默返回 /mnt/nvme0n1-4/.dockhop-work。
+	if dir, _, ok := dockerWorkdir("/mnt/nvme0n1-4/docker", 1, 10<<30, diskOf, okWrite); !ok || dir != "/mnt/nvme0n1-4/.dockhop-work" {
+		t.Fatalf("应选 Docker 数据盘同盘父目录：ok=%v dir=%q", ok, dir)
 	}
-
-	// 2. Docker 自身独立挂在 /var/lib/docker（父目录 /var/lib 在小系统盘）：绝不放 /var/lib 也不放 docker 内部，改选其他大盘 /mnt/hdd。
-	ch, ok = pickWorkdir("/var/lib/docker", 1, []string{"/mnt/nvme0n1-4/docker/btrfs/sub1", "/mnt/nvme0n1-4", "/mnt/hdd"}, diskOf, okWrite, need10G, nil)
-	if !ok || ch.Dir != "/mnt/hdd/.dockhop-work" {
-		t.Fatalf("应避开 /var/lib 与 docker 内部并选剩余空间最大的 /mnt/hdd：ok=%v ch=%+v", ok, ch)
+	// /var/lib/docker 单独挂载、父目录 /var/lib 在小系统盘：不落回 /var/lib。
+	if _, _, ok := dockerWorkdir("/var/lib/docker", 1, 10<<30, diskOf, okWrite); ok {
+		t.Fatal("父目录不在同一块盘时不应选用")
 	}
-
-	// 3. reject 排除掉 /mnt/nvme0n1-4/.dockhop-work 时，自动落到下一块大盘 /mnt/hdd。
-	ch, ok = pickWorkdir("/mnt/nvme0n1-4/docker", 1, []string{"/mnt/nvme0n1-4", "/mnt/hdd"}, diskOf, okWrite, need10G, func(dir string) bool {
-		return dir == "/mnt/nvme0n1-4/.dockhop-work"
-	})
-	if !ok || ch.Dir != "/mnt/hdd/.dockhop-work" {
-		t.Fatalf("reject 拦截首选目录后应回退到 /mnt/hdd：ok=%v ch=%+v", ok, ch)
-	}
-
-	// 4. 全机所有盘都不够大时返回 false。
-	if _, ok := pickWorkdir("/mnt/nvme0n1-4/docker", 1, []string{"/mnt/nvme0n1-4", "/mnt/hdd"}, diskOf, okWrite, func(Disk) uint64 { return 2000 << 30 }, nil); ok {
-		t.Fatal("所有磁盘空间不足时不应返回目录")
+	// 大盘也不够大时返回 false。
+	if _, _, ok := dockerWorkdir("/mnt/nvme0n1-4/docker", 1, 500<<30, diskOf, okWrite); ok {
+		t.Fatal("大盘剩余空间不足时不应选用")
 	}
 }

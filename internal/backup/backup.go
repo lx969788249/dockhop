@@ -32,6 +32,7 @@ import (
 	"github.com/lx969788249/dockhop/internal/helper"
 	"github.com/lx969788249/dockhop/internal/host"
 	"github.com/lx969788249/dockhop/internal/logging"
+	"github.com/lx969788249/dockhop/internal/spec"
 	"github.com/lx969788249/dockhop/internal/testpoint"
 	"github.com/lx969788249/dockhop/internal/transfer"
 	"github.com/lx969788249/dockhop/internal/ui"
@@ -313,21 +314,20 @@ func (r *run) cleanup() {
 	})
 }
 
-// chooseWorkdir 选择临时打包目录：默认放在 r.Home/work；若所在磁盘空间不够，静默改放本机
-// 空间足够的本地大盘（优先 Docker 数据目录同盘的父目录，如 /mnt/nvme0n1-4/.dockhop-work），
-// 结束后自动删除，不额外打扰用户。只有全机本地磁盘都装不下时才报错。
+// chooseWorkdir 选择临时打包目录：默认放在 r.Home/work；若所在磁盘空间不够且 Docker 数据目录在另一块
+// 更大的本地盘上，静默放到其同盘父目录 .dockhop-work，结束后自动删除。
 func (r *run) chooseWorkdir(need int64, dockerRoot string) (host.Disk, error) {
 	r.workdir = filepath.Join(r.Home, "work", "out-"+r.rid)
 	disk, err := host.DiskOf(r.workdir)
 	if err != nil || disk.Free >= uint64(need) {
 		return disk, nil
 	}
-	if ch, ok := host.PickWorkdir(dockerRoot, disk.Dev, func(host.Disk) uint64 { return uint64(need) }, nil); ok {
-		dropStaleIn(ch.Dir)
-		r.workdir = filepath.Join(ch.Dir, "out-"+r.rid)
+	if dir, altDisk, ok := host.DockerWorkdir(dockerRoot, disk.Dev, uint64(need)); ok && !spec.IsSystemPrefix(filepath.Dir(dir)) {
+		dropStaleIn(dir)
+		r.workdir = filepath.Join(dir, "out-"+r.rid)
 		r.Screen.Detail("默认工作目录所在磁盘空间不足（剩余 %s），临时迁移包改放到 %s（剩余 %s，结束后自动删除）",
-			ui.HumanBytes(int64(disk.Free)), ch.Dir, ui.HumanBytes(int64(ch.Disk.Free)))
-		return ch.Disk, nil
+			ui.HumanBytes(int64(disk.Free)), dir, ui.HumanBytes(int64(altDisk.Free)))
+		return altDisk, nil
 	}
 	return host.Disk{}, &ui.Failure{Reason: fmt.Sprintf("磁盘空间可能不够：迁移包最多需要约 %s（压缩前），%s 所在磁盘只剩 %s",
 		ui.HumanBytes(need), disk.Path, ui.HumanBytes(int64(disk.Free))),
