@@ -12,7 +12,7 @@ import (
 	"github.com/lx969788249/dockhop/internal/ui"
 )
 
-const snapshotReminder = "提醒：本次迁移的是停机打包时刻的数据快照，旧服务器恢复运行后的新写入不会同步；请先在新服务器验证业务正常后再停用旧服务器"
+const snapshotReminder = "提醒：请先确认新服务器业务正常，再停用旧服务器（打包后旧机的新写入不会同步）"
 
 // 结果摘要：迁入成功、只迁入了一部分、失败或被中断时分别怎么说，并通知旧服务器结果（成功时
 // 它会自动结束，失败时继续提供下载，方便重试）。
@@ -290,7 +290,7 @@ func (v verifiedData) line() string {
 	return fmt.Sprintf("数据核验：已核对 %s（共 %d 个文件，%s）", strings.Join(parts, "、"), v.files, ui.HumanBytes(v.bytes))
 }
 
-// caveatLines 汇总迁入完成但仍需用户核查的注意事项（跳过的大文件、源机强杀、仅重建挂载的系统路径）。
+// caveatLines 汇总迁入完成但仍需用户核查的异常情况（跳过的大文件、源机强杀）。
 func caveatLines(pkg *bundleFiles, sc *scope) []string {
 	var lines []string
 	if sc != nil {
@@ -307,9 +307,6 @@ func caveatLines(pkg *bundleFiles, sc *scope) []string {
 	}
 	if forced := relevantForceStopped(pkg.m, sc); len(forced) > 0 {
 		lines = append(lines, "⚠️ 源机停机时超时被强杀（退出码 137）："+ui.Names(forced)+"，请核查其数据完整性")
-	}
-	if len(pkg.m.SystemOnly) > 0 {
-		lines = append(lines, "提示：宿主机系统路径仅重建挂载未覆盖内容："+ui.Names(pkg.m.SystemOnly))
 	}
 	return lines
 }

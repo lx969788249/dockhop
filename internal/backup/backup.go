@@ -115,7 +115,11 @@ func newRun(d Deps, o Options) *run {
 // dropStale 删掉以前的迁出被强制结束时留下的工作目录（迁移包和镜像文件）。正常结束时 cleanup
 // 会删掉；同一个目录里同时只能有一个迁出，拿到锁之后还在的都是遗留的。
 func dropStale(home string) {
-	old, _ := filepath.Glob(filepath.Join(home, "work", "out-*"))
+	dropStaleIn(filepath.Join(home, "work"))
+}
+
+func dropStaleIn(base string) {
+	old, _ := filepath.Glob(filepath.Join(base, "out-*"))
 	for _, dir := range old {
 		_ = os.RemoveAll(dir)
 	}
@@ -219,13 +223,14 @@ func (r *run) steps(ctx context.Context) error {
 			s.Warn("Compose 项目 %s 目录里的大文件 %s 没有迁移（超过 100MB）；需要的话请手动复制", p.u.project, f)
 		}
 	}
-	r.workdir = filepath.Join(r.Home, "work", "out-"+r.rid)
 	need := col.dataBytes() + col.imageBytes
-	disk, err := host.DiskOf(r.workdir)
-	if err == nil && disk.Free < uint64(need) {
-		return &ui.Failure{Reason: fmt.Sprintf("磁盘空间可能不够：迁移包最多需要约 %s（压缩前），%s 所在磁盘只剩 %s",
-			ui.HumanBytes(need), disk.Path, ui.HumanBytes(int64(disk.Free))),
-			Hint: "清理磁盘，或在命令前面加上 DOCKHOP_HOME=空间更大的目录 再运行"}
+	dockerRoot := ""
+	if dc.Local() {
+		dockerRoot = info.DockerRootDir
+	}
+	disk, err := r.chooseWorkdir(need, dockerRoot)
+	if err != nil {
+		return err
 	}
 	if err := os.MkdirAll(r.workdir, 0o700); err != nil {
 		return &ui.Failure{Reason: "无法创建工作目录 " + r.workdir, Err: err}
@@ -301,9 +306,32 @@ func (r *run) cleanup() {
 		if r.workdir != "" {
 			if err := os.RemoveAll(r.workdir); err != nil {
 				r.Screen.Warn("临时文件没能删除，请手动删除：%s", r.workdir)
+			} else if parent := filepath.Dir(r.workdir); parent != filepath.Join(r.Home, "work") {
+				_ = os.Remove(parent)
 			}
 		}
 	})
+}
+
+// chooseWorkdir 选择临时打包目录：默认放在 r.Home/work；若所在磁盘空间不够，静默改放本机
+// 空间足够的本地大盘（优先 Docker 数据目录同盘的父目录，如 /mnt/nvme0n1-4/.dockhop-work），
+// 结束后自动删除，不额外打扰用户。只有全机本地磁盘都装不下时才报错。
+func (r *run) chooseWorkdir(need int64, dockerRoot string) (host.Disk, error) {
+	r.workdir = filepath.Join(r.Home, "work", "out-"+r.rid)
+	disk, err := host.DiskOf(r.workdir)
+	if err != nil || disk.Free >= uint64(need) {
+		return disk, nil
+	}
+	if ch, ok := host.PickWorkdir(dockerRoot, disk.Dev, func(host.Disk) uint64 { return uint64(need) }, nil); ok {
+		dropStaleIn(ch.Dir)
+		r.workdir = filepath.Join(ch.Dir, "out-"+r.rid)
+		r.Screen.Detail("默认工作目录所在磁盘空间不足（剩余 %s），临时迁移包改放到 %s（剩余 %s，结束后自动删除）",
+			ui.HumanBytes(int64(disk.Free)), ch.Dir, ui.HumanBytes(int64(ch.Disk.Free)))
+		return ch.Disk, nil
+	}
+	return host.Disk{}, &ui.Failure{Reason: fmt.Sprintf("磁盘空间可能不够：迁移包最多需要约 %s（压缩前），%s 所在磁盘只剩 %s",
+		ui.HumanBytes(need), disk.Path, ui.HumanBytes(int64(disk.Free))),
+		Hint: "清理磁盘，或在命令前面加上 DOCKHOP_HOME=空间更大的目录 再运行"}
 }
 
 // removeTempTags 删掉为导出旧版本镜像临时加的名字（只删名字，镜像本身还在用）。

@@ -11,7 +11,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -41,11 +40,6 @@ func (r *run) pack(ctx context.Context, col *collected, link crypto.Link, path s
 		return nil, 0, "", &ui.Failure{Reason: "无法创建迁移包", Err: err}
 	}
 	m := r.newManifest(ctx)
-	if len(col.systemOnly) > 0 {
-		sys := append([]string(nil), col.systemOnly...)
-		slices.Sort(sys)
-		m.SystemOnly = slices.Compact(sys)
-	}
 	if err := addConfigs(w, m, col); err != nil {
 		return nil, 0, "", &ui.Failure{Reason: "写入迁移包失败", Err: err}
 	}

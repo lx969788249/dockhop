@@ -27,11 +27,15 @@ var (
 func (r *run) dropStale() {
 	keep := "in-" + r.opts.Link.Token
 	for _, dir := range []string{filepath.Join(r.Home, "work"), filepath.Join(r.Home, "state")} {
-		entries, _ := os.ReadDir(dir)
-		for _, e := range entries {
-			if name := strings.TrimSuffix(e.Name(), ".json"); strings.HasPrefix(name, "in-") && name != keep {
-				_ = os.RemoveAll(filepath.Join(dir, e.Name()))
-			}
+		dropStaleIn(dir, keep)
+	}
+}
+
+func dropStaleIn(dir, keep string) {
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if name := strings.TrimSuffix(e.Name(), ".json"); strings.HasPrefix(name, "in-") && name != keep {
+			_ = os.RemoveAll(filepath.Join(dir, e.Name()))
 		}
 	}
 }
@@ -46,7 +50,12 @@ func (r *run) workBase(chk *checked) string {
 // prepareWorkdir 建这次迁入的工作目录（按链接里的下载口令起名：同一个链接重新迁入时接着用上次下载的），
 // 记进 pkg。
 func (r *run) prepareWorkdir(chk *checked, pkg *bundleFiles) error {
-	pkg.workdir = filepath.Join(r.workBase(chk), "in-"+r.opts.Link.Token)
+	base := r.workBase(chk)
+	keep := "in-" + r.opts.Link.Token
+	if base != filepath.Join(r.Home, "work") {
+		dropStaleIn(base, keep)
+	}
+	pkg.workdir = filepath.Join(base, keep)
 	pkg.dataDir = filepath.Join(pkg.workdir, "data")
 	if err := os.MkdirAll(pkg.workdir, 0o700); err != nil {
 		return &ui.Failure{Reason: "无法创建工作目录 " + pkg.workdir, Err: err}
@@ -142,6 +151,8 @@ func (r *run) cleanFiles(pkg *bundleFiles, success bool) {
 	if success {
 		if err := os.RemoveAll(pkg.workdir); err != nil {
 			r.Screen.Warn("临时文件没能删除，请手动删除：%s", pkg.workdir)
+		} else if parent := filepath.Dir(pkg.workdir); parent != filepath.Join(r.Home, "work") {
+			_ = os.Remove(parent)
 		}
 	}
 }

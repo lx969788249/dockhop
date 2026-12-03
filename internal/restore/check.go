@@ -6,11 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"time"
 
 	"github.com/lx969788249/dockhop/internal/bundle"
 	"github.com/lx969788249/dockhop/internal/compose"
+	"github.com/lx969788249/dockhop/internal/host"
 	"github.com/lx969788249/dockhop/internal/preflight"
+	"github.com/lx969788249/dockhop/internal/spec"
 	"github.com/lx969788249/dockhop/internal/transfer"
 	"github.com/lx969788249/dockhop/internal/ui"
 )
@@ -57,7 +60,7 @@ func (r *run) fetchPlan(ctx context.Context) (*bundle.Plan, error) {
 func (r *run) check(ctx context.Context, chk *checked, tool *compose.Tool) (string, error) {
 	s := r.Screen
 	r.skipDone(ctx, chk)
-	runner := &preflight.Runner{Screen: s, Prompt: r.Prompt, Auto: r.opts.Yes,
+	runner := &preflight.Runner{Screen: s, Prompt: r.Prompt, Auto: r.opts.Yes, AutoWorkdir: r.pickWorkdir,
 		Collect: func() (*preflight.Target, error) {
 			v := ""
 			if tool != nil {
@@ -109,4 +112,64 @@ func localWork(w preflight.Writes, t *preflight.Target) []string {
 		}
 	}
 	return what
+}
+
+// pickWorkdir 在默认下载目录所在磁盘空间不足时，静默寻找一块容量满足的本地可写大盘（优先 Docker 数据目录
+// 同盘的父目录），避开与迁入要写入的目录重叠，不额外弹窗打扰用户。
+func (r *run) pickWorkdir(plan *bundle.Plan, t *preflight.Target, res *preflight.Result) string {
+	var excludeDev uint64
+	if d, err := host.DiskOf(filepath.Join(r.Home, "work")); err == nil {
+		excludeDev = d.Dev
+	}
+	var rootDev uint64
+	dockerRoot := ""
+	if t.Local && t.DockerRoot != "" {
+		dockerRoot = t.DockerRoot
+		if rd, err := host.DiskOf(dockerRoot); err == nil {
+			rootDev = rd.Dev
+		}
+	}
+	baseNeed := uint64(max(res.NeedBytes, 0))
+	imgBytes := uint64(max(plan.Sizes.Images, 0))
+	if rootDev != 0 && excludeDev == rootDev && baseNeed >= imgBytes {
+		baseNeed -= imgBytes
+	}
+	needFor := func(d host.Disk) uint64 {
+		if rootDev != 0 && d.Dev == rootDev {
+			return baseNeed + imgBytes
+		}
+		return baseNeed
+	}
+	ch, ok := host.PickWorkdir(dockerRoot, excludeDev, needFor, func(dir string) bool {
+		return workdirClashes(plan, dir)
+	})
+	if !ok {
+		return ""
+	}
+	r.Screen.Detail("默认下载目录所在磁盘空间不足，临时文件已改放到 %s（剩余 %s，迁入完成后自动删除）",
+		ch.Dir, ui.HumanBytes(int64(ch.Disk.Free)))
+	return ch.Dir
+}
+
+func workdirClashes(plan *bundle.Plan, dir string) bool {
+	for _, b := range plan.Binds {
+		for _, p := range append([]string{b.Path}, b.AllLinks()...) {
+			if preflight.HomeClash(p, dir) != nil {
+				return true
+			}
+		}
+	}
+	for _, v := range plan.Volumes {
+		if dev := spec.LocalBindDevice(v.Driver, v.Opts); dev != "" && preflight.HomeClash(dev, dir) != nil {
+			return true
+		}
+	}
+	for _, p := range plan.Projects {
+		for _, path := range append([]string{p.WorkingDir}, p.Outside...) {
+			if preflight.HomeClash(path, dir) != nil {
+				return true
+			}
+		}
+	}
+	return false
 }

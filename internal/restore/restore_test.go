@@ -254,7 +254,6 @@ func TestReportSuccessIncludesVerificationCaveatsAndSnapshotReminder(t *testing.
 	r.at.pkg = &bundleFiles{m: &bundle.Manifest{
 		Containers:   []bundle.Container{{Name: "db"}, {Name: "skipped-app"}},
 		ForceStopped: []string{"db", "skipped-app", "shared-worker"},
-		SystemOnly:   []string{"/etc/localtime"},
 	}}
 	r.at.sc = &scope{
 		items: []*citem{{m: bundle.Container{Name: "db", State: "running"}, c: &docker.Container{}}},
@@ -271,7 +270,6 @@ func TestReportSuccessIncludesVerificationCaveatsAndSnapshotReminder(t *testing.
 		"数据核验：已核对 1 个数据卷、1 个挂载目录（共 12 个文件，5KB）",
 		"⚠️ 未迁入的大文件（>100MB）：/opt/blog/dump.sql",
 		"⚠️ 源机停机时超时被强杀（退出码 137）：db、shared-worker，请核查其数据完整性",
-		"提示：宿主机系统路径仅重建挂载未覆盖内容：/etc/localtime",
 		snapshotReminder,
 	} {
 		if !strings.Contains(got, want) {
@@ -390,5 +388,18 @@ func TestWriteVolumeStreamVerifiesDigest(t *testing.T) {
 	}
 	if mgOK.out.verified.volumes != 1 || mgOK.out.verified.files != 1 || mgOK.out.verified.bytes != 6 {
 		t.Fatalf("卷 verified 统计不对：%+v", mgOK.out.verified)
+	}
+}
+
+func TestWorkdirClashes(t *testing.T) {
+	plan := &bundle.Plan{
+		Binds:    []bundle.PlanBind{{Path: "/mnt/nvme0n1-4/hermes"}},
+		Projects: []bundle.PlanProject{{WorkingDir: "/mnt/nvme0n1-4/apps/blog"}},
+	}
+	if workdirClashes(plan, "/mnt/nvme0n1-4/.dockhop-work") {
+		t.Fatal("同盘兄弟目录 .dockhop-work 不应判定为冲突")
+	}
+	if !workdirClashes(&bundle.Plan{Binds: []bundle.PlanBind{{Path: "/mnt/nvme0n1-4"}}}, "/mnt/nvme0n1-4/.dockhop-work") {
+		t.Fatal("挂载目录包含 .dockhop-work 时必须判定为冲突，避免替换挂载目录时删掉工作文件")
 	}
 }

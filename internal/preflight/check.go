@@ -918,7 +918,7 @@ func diskIssues(plan *bundle.Plan, t *Target, d *Decisions, o Options, usedVolum
 				Title: fmt.Sprintf("磁盘空间不够：迁入需要约 %s，%s 所在磁盘只剩 %s", ui.HumanBytes(need), base.Path, ui.HumanBytes(int64(base.Free))),
 				Hint:  "清理磁盘后重新检查，或换一个空间更大的磁盘存放下载文件"})
 		} else if float64(base.Free) < float64(need)*1.2 {
-			addIssue(Issue{Level: Info, Kind: "disk_tight", Title: fmt.Sprintf("磁盘空间偏紧：迁入需要约 %s，剩余 %s", ui.HumanBytes(need), ui.HumanBytes(int64(base.Free)))})
+			addIssue(Issue{Level: Note, Kind: "disk_tight", Title: fmt.Sprintf("磁盘空间偏紧：迁入需要约 %s，剩余 %s", ui.HumanBytes(need), ui.HumanBytes(int64(base.Free)))})
 		}
 	} else {
 		if berr == nil && int64(base.Free) < need {

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -17,8 +18,11 @@ type Runner struct {
 	Prompt  *ui.Prompter
 	Auto    bool // --yes：自动采用推荐做法
 	Collect func() (*Target, error)
-	shown   map[string]bool // 已经显示过的说明和提醒，重新检查时不重复显示
-	raised  bool
+	// AutoWorkdir 在默认工作目录空间不够（disk_base）且尚未手动指定 Workdir 时静默寻找更大的本地磁盘目录；
+	// 返回非空路径时会直接切换并重查，不打断用户。为空时不自动切换。
+	AutoWorkdir func(plan *bundle.Plan, t *Target, res *Result) string
+	shown       map[string]bool // 已经显示过的说明和提醒，重新检查时不重复显示
+	raised      bool
 }
 
 // Raised 表示这次检查有没有提醒过用户留意、或者问过用户怎么处理（只是说一声的不算）。
@@ -45,6 +49,7 @@ func (r *Runner) Run(plan *bundle.Plan, d *Decisions, o Options) (*Result, error
 		r.shown = map[string]bool{}
 	}
 	auto := r.Auto
+	triedAutoDir := false
 	for round := 1; ; round++ {
 		if d.Workdir != "" {
 			o.BaseDir = d.Workdir
@@ -57,6 +62,14 @@ func (r *Runner) Run(plan *bundle.Plan, d *Decisions, o Options) (*Result, error
 			return nil, &ui.Failure{Reason: "读取新服务器的情况失败", Err: err}
 		}
 		res := Evaluate(plan, t, d, o)
+		if !triedAutoDir && d.Workdir == "" && r.AutoWorkdir != nil && slices.ContainsFunc(res.Issues, func(i Issue) bool { return i.Kind == "disk_base" }) {
+			triedAutoDir = true
+			if dir := r.AutoWorkdir(plan, t, res); dir != "" {
+				d.Workdir = dir
+				round--
+				continue
+			}
+		}
 		asks, stops := r.classify(res.Issues)
 		if len(stops) > 0 {
 			return res, r.stop(stops)

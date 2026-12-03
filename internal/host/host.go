@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -94,6 +95,186 @@ func DiskOf(path string) (Disk, error) {
 	}
 	bs := uint64(st.Bsize)
 	return Disk{Path: p, Total: uint64(st.Blocks) * bs, Free: uint64(st.Bavail) * bs, Dev: uint64(fi.Dev)}, nil
+}
+
+// WorkdirChoice 是默认磁盘空间不足时自动选出的本地大盘临时工作目录（<挂载点或父目录>/.dockhop-work）。
+type WorkdirChoice struct {
+	Dir  string
+	Disk Disk
+}
+
+// PickWorkdir 在默认磁盘（excludeDev）空间不够时，静默寻找一块空间满足 needFor(disk) 的本地可写大盘，
+// 返回其下的 .dockhop-work 目录。优先考虑 Docker 数据目录同盘的父目录（不放在 dockerRoot 内部），
+// 其次在 /proc/self/mountinfo 的本地可写磁盘中选剩余空间最大的一块；reject 返回 true 的候选会跳过。
+func PickWorkdir(dockerRoot string, excludeDev uint64, needFor func(Disk) uint64, reject func(dir string) bool) (WorkdirChoice, bool) {
+	return pickWorkdir(dockerRoot, excludeDev, LocalDiskMounts(), DiskOf, CheckWritable, needFor, reject)
+}
+
+type workdirProbe struct {
+	dockerRoot    string
+	excludeDev    uint64
+	diskOf        func(string) (Disk, error)
+	checkWritable func(string) error
+	needFor       func(Disk) uint64
+	reject        func(string) bool
+}
+
+func (p workdirProbe) tryBase(base string) (WorkdirChoice, bool) {
+	if !isSafeWorkMount(base) || withinPath(base, p.dockerRoot) {
+		return WorkdirChoice{}, false
+	}
+	d, err := p.diskOf(base)
+	if err != nil || (p.excludeDev != 0 && d.Dev == p.excludeDev) || d.Free < p.needFor(d) {
+		return WorkdirChoice{}, false
+	}
+	if p.checkWritable(base) != nil {
+		return WorkdirChoice{}, false
+	}
+	dir := filepath.Join(base, ".dockhop-work")
+	if st, err := os.Lstat(dir); err == nil && (st.Mode()&os.ModeSymlink != 0 || !st.IsDir()) {
+		return WorkdirChoice{}, false
+	}
+	if p.reject != nil && p.reject(dir) {
+		return WorkdirChoice{}, false
+	}
+	return WorkdirChoice{Dir: dir, Disk: d}, true
+}
+
+func (p workdirProbe) dockerParent() string {
+	if p.dockerRoot == "" {
+		return ""
+	}
+	parent := filepath.Dir(p.dockerRoot)
+	rd, err := p.diskOf(p.dockerRoot)
+	if err != nil {
+		return ""
+	}
+	pd, err := p.diskOf(parent)
+	if err != nil || pd.Dev != rd.Dev {
+		return ""
+	}
+	return parent
+}
+
+func pickWorkdir(
+	dockerRoot string,
+	excludeDev uint64,
+	mounts []string,
+	diskOf func(string) (Disk, error),
+	checkWritable func(string) error,
+	needFor func(Disk) uint64,
+	reject func(string) bool,
+) (WorkdirChoice, bool) {
+	cleanRoot := ""
+	if dockerRoot != "" {
+		cleanRoot = filepath.Clean(dockerRoot)
+	}
+	probe := workdirProbe{cleanRoot, excludeDev, diskOf, checkWritable, needFor, reject}
+	if parent := probe.dockerParent(); parent != "" {
+		if ch, ok := probe.tryBase(parent); ok {
+			return ch, true
+		}
+	}
+	sorted := append([]string(nil), mounts...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if len(sorted[i]) != len(sorted[j]) {
+			return len(sorted[i]) < len(sorted[j])
+		}
+		return sorted[i] < sorted[j]
+	})
+	var best WorkdirChoice
+	found := false
+	seenDev := map[uint64]bool{}
+	if excludeDev != 0 {
+		seenDev[excludeDev] = true
+	}
+	for _, mp := range sorted {
+		ch, ok := probe.tryBase(mp)
+		if !ok || seenDev[ch.Disk.Dev] {
+			continue
+		}
+		seenDev[ch.Disk.Dev] = true
+		if !found || ch.Disk.Free > best.Disk.Free {
+			best, found = ch, true
+		}
+	}
+	return best, found
+}
+
+// LocalDiskMounts 返回 /proc/self/mountinfo 中所有本地可写磁盘挂载点（排除根分区、系统目录、
+// 虚拟文件系统、内存盘与网络文件系统）。
+func LocalDiskMounts() []string {
+	f, err := os.Open("/proc/self/mountinfo")
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	return localDiskMounts(f)
+}
+
+func localDiskMounts(r io.Reader) []string {
+	var out []string
+	seen := map[string]bool{}
+	br := bufio.NewReader(r)
+	for {
+		line, err := br.ReadString('\n')
+		if mp, ok := parseLocalDiskMount(line); ok && !seen[mp] {
+			seen[mp] = true
+			out = append(out, mp)
+		}
+		if err != nil {
+			return out
+		}
+	}
+}
+
+func parseLocalDiskMount(line string) (string, bool) {
+	f := strings.Fields(line)
+	sep := slices.Index(f, "-")
+	if sep < 6 || sep+3 >= len(f) {
+		return "", false
+	}
+	if !hasMountOpt(f[5], "rw") || !hasMountOpt(f[sep+3], "rw") || !isLocalDiskFS(f[sep+1]) {
+		return "", false
+	}
+	mp := filepath.Clean(unescapeOctal(f[4]))
+	if !isSafeWorkMount(mp) {
+		return "", false
+	}
+	return mp, true
+}
+
+func hasMountOpt(opts, want string) bool {
+	return slices.Contains(strings.Split(opts, ","), want)
+}
+
+func isLocalDiskFS(fsType string) bool {
+	switch fsType {
+	case "ext4", "ext3", "ext2", "xfs", "btrfs", "zfs", "f2fs", "jfs", "reiserfs", "bcachefs":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSafeWorkMount(mp string) bool {
+	if mp == "" || mp == "/" || !filepath.IsAbs(mp) {
+		return false
+	}
+	for _, bad := range []string{
+		"/boot", "/proc", "/sys", "/dev", "/run", "/etc", "/usr",
+		"/bin", "/sbin", "/lib", "/lib64", "/tmp", "/snap",
+		"/overlay", "/rom", "/var/lib/docker", "/var/lib/containerd",
+	} {
+		if withinPath(mp, bad) {
+			return false
+		}
+	}
+	return true
+}
+
+func withinPath(p, base string) bool {
+	return base != "" && (p == base || strings.HasPrefix(p, base+"/"))
 }
 
 // CheckWritable 检查当前进程能否写入 path（path 还不存在时检查它最近的已存在父目录）。

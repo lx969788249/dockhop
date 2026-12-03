@@ -580,7 +580,7 @@ func (r *migrate) ensureNetwork(ctx context.Context, name string, raw json.RawMe
 			return fmt.Errorf("新服务器上已有同名网络 %s，但设置和旧服务器不同；为了不影响用它的其他容器，没有改动它", name)
 		}
 		if !maps.Equal(cur.Labels, n.Labels) {
-			r.Screen.Warn("网络 %s 已存在，只是标签和旧服务器不同，直接沿用，不做修改", name)
+			r.Screen.Info("网络 %s 已存在，只是标签和旧服务器不同，直接沿用，不做修改", name)
 		}
 		return nil
 	} else if !docker.IsNotFound(err) {

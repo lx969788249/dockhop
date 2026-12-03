@@ -48,7 +48,6 @@ type Manifest struct {
 	Images       Images      `json:"images"`
 	ImageFiles   []ImageFile `json:"image_files,omitempty"`   // 单独提供的镜像文件（格式版本 2 起）
 	ForceStopped []string    `json:"force_stopped,omitempty"` // 源机停机打包时超时被强杀（退出码 137 / OOM）的容器名
-	SystemOnly   []string    `json:"system_only,omitempty"`   // 只重建挂载关系、未迁移内容的宿主机系统路径
 }
 
 // Source 是旧服务器的情况。迁入时用来判断哪些设置是旧服务器 Docker 自动填的默认值。

@@ -1097,3 +1097,37 @@ func TestRemoteVolumeManualOnly(t *testing.T) {
 		t.Fatalf("用户明确选择仅挂载原存储后应记入 AttachVolumes：err=%v attach=%v", err, d.AttachVolume("nfsvol"))
 	}
 }
+
+// 默认工作目录所在盘空间不足时，Runner.AutoWorkdir 应静默切换到大盘并重新检查通过：不弹窗、不报警告。
+func TestRunnerAutoWorkdirSwitchesSilently(t *testing.T) {
+	p := testPlan()
+	p.Sizes.Bundle = 1 << 30
+	p.Sizes.Volumes = 1 << 30
+	tg := testTarget()
+	tg.DockerRoot = "/mnt/nvme0n1-4/docker"
+	tg.Disk = func(path string) (host.Disk, error) {
+		if strings.HasPrefix(path, "/mnt/nvme0n1-4") {
+			return host.Disk{Path: "/mnt/nvme0n1-4", Dev: 2, Total: 500 << 30, Free: 200 << 30}, nil
+		}
+		return host.Disk{Path: "/root/.dockhop", Dev: 1, Total: 2 << 30, Free: 500 << 20}, nil
+	}
+	var out bytes.Buffer
+	runner := &Runner{
+		Screen:  ui.New(&out, false, nil),
+		Prompt:  ui.NewPrompter(nil, io.Discard), // 非交互：若弹窗提问会直接失败
+		Collect: func() (*Target, error) { return tg, nil },
+		AutoWorkdir: func(*bundle.Plan, *Target, *Result) string {
+			return "/mnt/nvme0n1-4/.dockhop-work"
+		},
+	}
+	d := &Decisions{}
+	if _, err := runner.Run(p, d, Options{BaseDir: "/root/.dockhop/work", Home: "/root/.dockhop"}); err != nil {
+		t.Fatalf("自动切大盘后应静默通过预检：%v", err)
+	}
+	if d.Workdir != "/mnt/nvme0n1-4/.dockhop-work" {
+		t.Fatalf("Decisions.Workdir = %q，应为 /mnt/nvme0n1-4/.dockhop-work", d.Workdir)
+	}
+	if runner.Raised() || out.Len() != 0 {
+		t.Fatalf("静默换盘不应产生屏幕警告或提醒：raised=%v out=%q", runner.Raised(), out.String())
+	}
+}
