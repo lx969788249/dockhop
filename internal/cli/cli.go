@@ -269,7 +269,7 @@ func runOut(env *Env, opts OutOptions) error {
 	point := ""
 	err = backup.Run(env.Context, backup.Deps{
 		Docker: t.docker, Screen: t.screen, Prompt: t.prompt, Log: t.log, Redactor: t.redactor,
-		Home: t.home, Version: env.Version, Test: t.test,
+		Home: t.home, OwnHome: t.ownHome, Version: env.Version, Test: t.test,
 		Failed: func(p string) { point = p; wait = countFailed(env, p) },
 	}, backup.Options{Include: opts.Include, StopShared: opts.StopShared, Port: opts.Port, Host: opts.Host})
 	t.finish(err)
@@ -323,7 +323,7 @@ func runIn(env *Env, opts InOptions) error {
 	point := ""
 	err = restore.Run(env.Context, restore.Deps{
 		Docker: t.docker, Screen: t.screen, Prompt: t.prompt, Log: t.log, Redactor: t.redactor,
-		Home: t.home, Version: env.Version, Test: t.test,
+		Home: t.home, OwnHome: t.ownHome, Version: env.Version, Test: t.test,
 		Succeeded: func() { wait = countSucceeded(env) },
 		Failed:    func(p string) { point = p; wait = countFailed(env, p) },
 	}, restore.Options{Link: link, Yes: opts.Yes, Existing: opts.Existing, KeepSucceeded: opts.KeepSucceeded})

@@ -59,6 +59,7 @@ type Deps struct {
 	Log      *logging.Logger
 	Redactor *logging.Redactor
 	Home     string
+	OwnHome  bool // 默认 ~/.dockhop 时为 true；用户显式指定 DOCKHOP_HOME 时为 false（不越权换盘）
 	Version  string
 	Test     testpoint.Settings // 测试用的设置，照常运行时是零值（见 testpoint）
 	// MountPoint 判断一个目录本身是不是挂载点：挂载点只能原地换内容。为空时用 host.IsMountPoint，

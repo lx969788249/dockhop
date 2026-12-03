@@ -117,7 +117,7 @@ func localWork(w preflight.Writes, t *preflight.Target) []string {
 // pickWorkdir 在默认下载目录所在磁盘空间不足、且 Docker 数据目录在另一块更大的本地盘上时，
 // 静默切到其同盘父目录 .dockhop-work（避开与迁入要写入的目录重叠），不打断用户。
 func (r *run) pickWorkdir(plan *bundle.Plan, t *preflight.Target, res *preflight.Result) string {
-	if !t.Local || t.DockerRoot == "" {
+	if !r.OwnHome || !t.Local || t.DockerRoot == "" {
 		return ""
 	}
 	var excludeDev uint64
@@ -126,7 +126,7 @@ func (r *run) pickWorkdir(plan *bundle.Plan, t *preflight.Target, res *preflight
 	}
 	need := uint64(max(res.NeedBytes, 0)) + uint64(max(plan.Sizes.Images, 0))
 	dir, disk, ok := host.DockerWorkdir(t.DockerRoot, excludeDev, need)
-	if !ok || spec.IsSystemPrefix(filepath.Dir(dir)) || preflight.HasHomeClash(plan, dir) {
+	if !ok || spec.IsSystemPath(filepath.Dir(dir)) || preflight.HasHomeClash(plan, dir) {
 		return ""
 	}
 	r.Screen.Detail("默认下载目录所在磁盘空间不足，临时文件已改放到 %s（剩余 %s，迁入完成后自动删除）",

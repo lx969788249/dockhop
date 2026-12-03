@@ -54,6 +54,7 @@ type Deps struct {
 	Log      *logging.Logger
 	Redactor *logging.Redactor
 	Home     string
+	OwnHome  bool // 默认 ~/.dockhop 时为 true；用户显式指定 DOCKHOP_HOME 时为 false（不越权换盘）
 	Version  string
 	Test     testpoint.Settings // 测试用的设置，照常运行时是零值（见 testpoint）
 	// Failed 在停机打包之后迁出失败时调用一次，传入不含隐私信息的固定错误点代号（如 out:pack），
@@ -322,12 +323,14 @@ func (r *run) chooseWorkdir(need int64, dockerRoot string) (host.Disk, error) {
 	if err != nil || disk.Free >= uint64(need) {
 		return disk, nil
 	}
-	if dir, altDisk, ok := host.DockerWorkdir(dockerRoot, disk.Dev, uint64(need)); ok && !spec.IsSystemPrefix(filepath.Dir(dir)) {
-		dropStaleIn(dir)
-		r.workdir = filepath.Join(dir, "out-"+r.rid)
-		r.Screen.Detail("默认工作目录所在磁盘空间不足（剩余 %s），临时迁移包改放到 %s（剩余 %s，结束后自动删除）",
-			ui.HumanBytes(int64(disk.Free)), dir, ui.HumanBytes(int64(altDisk.Free)))
-		return altDisk, nil
+	if r.OwnHome {
+		if dir, altDisk, ok := host.DockerWorkdir(dockerRoot, disk.Dev, uint64(need)); ok && !spec.IsSystemPath(filepath.Dir(dir)) {
+			dropStaleIn(dir)
+			r.workdir = filepath.Join(dir, "out-"+r.rid)
+			r.Screen.Detail("默认工作目录所在磁盘空间不足（剩余 %s），临时迁移包改放到 %s（剩余 %s，结束后自动删除）",
+				ui.HumanBytes(int64(disk.Free)), dir, ui.HumanBytes(int64(altDisk.Free)))
+			return altDisk, nil
+		}
 	}
 	return host.Disk{}, &ui.Failure{Reason: fmt.Sprintf("磁盘空间可能不够：迁移包最多需要约 %s（压缩前），%s 所在磁盘只剩 %s",
 		ui.HumanBytes(need), disk.Path, ui.HumanBytes(int64(disk.Free))),
