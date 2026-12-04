@@ -132,6 +132,8 @@ func TestRenderProgress(t *testing.T) {
 	}{
 		{"知道总量", ProgressState{Label: "[5/7] 保存镜像", Current: 600 << 20, Total: 1000 << 20, Elapsed: 10 * time.Second, Rate: 50 << 20},
 			"[5/7] 保存镜像 ████████████░░░░░░░░ 60% · 600MB/1000MB · 50MB/s · 剩余约 8 秒"},
+		{"知道总量但停顿等待", ProgressState{Label: "[5/6] 打包镜像 · 2/5 immich:release", Current: 600 << 20, Total: 1000 << 20, Elapsed: 18 * time.Second, Spinner: "⠹", Hint: "Docker 打包中"},
+			"[5/6] 打包镜像 · 2/5 immich:release ████████████░░░░░░░░ 60% · 600MB/1000MB · ⠹ 18 秒 · Docker 打包中"},
 		{"到达总量也不显示 100%", ProgressState{Label: "下载", Current: 1000, Total: 1000, Elapsed: 3 * time.Second},
 			"下载 ███████████████████░ 99% · 1000B/1000B · 3 秒"},
 		{"超过估算总量改为已处理", ProgressState{Label: "下载", Current: 2000, Total: 1000, Elapsed: 3 * time.Second},
@@ -152,11 +154,37 @@ func TestProgressLifecycle(t *testing.T) {
 	s, out, _ := newScreen(true)
 	s.Begin(4, 7, "停机并打包")
 	p := s.StartProgress("卷 data", 0, "")
+	p.SetWaitHint("打包中")
+	p.SetLabel("1/2 data")
 	p.Write(make([]byte, 1024))
 	p.Done(nil)
 	s.End("1 个卷")
 	if !strings.HasSuffix(out.String(), "[4/7] 停机并打包 \033[32m✓\033[0m 1 个卷\n") {
 		t.Fatalf("进度结束后应回到步骤行：%q", out.String())
+	}
+}
+
+func TestProgressHintAndShortImage(t *testing.T) {
+	if got := progressHint(4*time.Second, "Docker 打包中", "慢"); got != "" {
+		t.Fatalf("4 秒不应显示提示：%q", got)
+	}
+	if got := progressHint(5*time.Second, "Docker 打包中", "慢"); got != "Docker 打包中" {
+		t.Fatalf("满 5 秒应显示短停顿提示：%q", got)
+	}
+	if got := progressHint(StallAfter, "Docker 打包中", "Docker 正在打包镜像，请耐心等待"); got != "Docker 正在打包镜像，请耐心等待" {
+		t.Fatalf("满 StallAfter 应升级为长停顿说明：%q", got)
+	}
+	if got := progressHint(StallAfter, "Docker 打包中", ""); got != "仍在进行，请耐心等待" {
+		t.Fatalf("空长停顿说明应有默认值：%q", got)
+	}
+	for in, want := range map[string]string{
+		"postgres:16": "postgres:16",
+		"ghcr.io/immich-app/immich-server:release":     "immich-server:release",
+		"docker.io/library/nginx@sha256:1234567890abc": "nginx",
+	} {
+		if got := ShortImage(in); got != want {
+			t.Errorf("ShortImage(%q) = %q，期望 %q", in, got, want)
+		}
 	}
 }
 

@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -85,6 +86,8 @@ func progressParts(p ProgressState, barWidth int, showRate bool) (string, string
 			} else {
 				b.WriteString(" · 即将完成")
 			}
+		} else if p.Spinner != "" {
+			b.WriteString(" · " + p.Spinner + " " + Elapsed(p.Elapsed))
 		} else {
 			b.WriteString(" · " + Elapsed(p.Elapsed))
 		}
@@ -111,16 +114,19 @@ func progressParts(p ProgressState, barWidth int, showRate bool) (string, string
 
 // Progress 显示一个耗时操作的进度：终端里每秒原地刷新，非终端每 10 秒输出一行。
 type Progress struct {
-	s       *Screen
-	label   string
-	hint    string
-	current atomic.Int64
-	total   atomic.Int64
-	base    atomic.Int64
-	baseGen atomic.Int64
-	started time.Time
-	stop    chan struct{}
-	done    chan struct{}
+	s        *Screen
+	label    string
+	hint     string
+	mu       sync.Mutex
+	display  string
+	waitHint string
+	current  atomic.Int64
+	total    atomic.Int64
+	base     atomic.Int64
+	baseGen  atomic.Int64
+	started  time.Time
+	stop     chan struct{}
+	done     chan struct{}
 }
 
 // StallAfter 是多久没有进展后显示说明。
@@ -133,7 +139,7 @@ const idleRateAfter = 5 * time.Second
 // StartProgress 开始显示进度。total 为 0 表示不知道总量；hint 是长时间没有
 // 进展时显示的说明，为空时显示“仍在进行，请耐心等待”。用完必须调用 Done。
 func (s *Screen) StartProgress(label string, total int64, hint string) *Progress {
-	p := &Progress{s: s, label: label, hint: hint, started: s.now(),
+	p := &Progress{s: s, label: label, display: label, hint: hint, started: s.now(),
 		stop: make(chan struct{}), done: make(chan struct{})}
 	p.total.Store(total)
 	s.log.Printf("开始：%s", label)
@@ -150,6 +156,20 @@ func (p *Progress) Add(n int64) { p.current.Add(n) }
 
 // Set 设置已处理的字节数。
 func (p *Progress) Set(n int64) { p.current.Store(n) }
+
+// SetLabel 在进行中更新当前正在处理的对象名（如切换到下一个镜像）。
+func (p *Progress) SetLabel(label string) {
+	p.mu.Lock()
+	p.display = label
+	p.mu.Unlock()
+}
+
+// SetWaitHint 设置短暂停顿（满 5 秒无新字节）时立即显示的简短说明，避免用户误以为卡死。
+func (p *Progress) SetWaitHint(hint string) {
+	p.mu.Lock()
+	p.waitHint = hint
+	p.mu.Unlock()
+}
 
 // SetBase 设置续传起点：把当前进度设为 n，但不把已有的 n 字节算进传输速度。
 func (p *Progress) SetBase(n int64) {
@@ -209,6 +229,20 @@ func (rt *rateTracker) step(now time.Time, cur, base, baseGen int64) (rate int64
 	return rt.rate, idle
 }
 
+func progressHint(idle time.Duration, waitHint, stallHint string) string {
+	switch {
+	case idle >= StallAfter:
+		if stallHint != "" {
+			return stallHint
+		}
+		return "仍在进行，请耐心等待"
+	case idle >= idleRateAfter:
+		return waitHint
+	default:
+		return ""
+	}
+}
+
 func (p *Progress) loop(interval time.Duration) {
 	defer close(p.done)
 	t := time.NewTicker(interval)
@@ -224,16 +258,13 @@ func (p *Progress) loop(interval time.Duration) {
 		now := p.s.now()
 		gen := p.baseGen.Load()
 		rate, idle := rt.step(now, p.current.Load(), p.base.Load(), gen)
-		hint := ""
-		if idle >= StallAfter {
-			hint = p.hint
-			if hint == "" {
-				hint = "仍在进行，请耐心等待"
-			}
-		}
+		p.mu.Lock()
+		display, waitHint := p.display, p.waitHint
+		p.mu.Unlock()
+		hint := progressHint(idle, waitHint, p.hint)
 		st := ProgressState{Current: rt.lastBytes, Total: p.total.Load(), Elapsed: now.Sub(p.started), Rate: rate, Hint: hint}
 		p.s.mu.Lock()
-		st.Label = p.s.label(p.label)
+		st.Label = p.s.label(display)
 		if p.s.tty {
 			st.Spinner = spinnerFrames[tick%len(spinnerFrames)]
 			p.s.draw(FitProgress(st, p.s.room()))

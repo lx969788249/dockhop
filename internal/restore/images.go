@@ -247,7 +247,13 @@ func (r *migrate) loadImageFiles(ctx context.Context) error {
 		}
 	}
 	for i, f := range files {
-		label := fmt.Sprintf("加载镜像 %d/%d", i+1, len(files))
+		label := ""
+		if len(f.Refs) > 0 {
+			label = ui.ShortImage(f.Refs[0])
+		}
+		if len(files) > 1 {
+			label = strings.TrimSpace(fmt.Sprintf("%d/%d %s", i+1, len(files), label))
+		}
 		src := r.chk.images[f.File]
 		// 不管从哪里来，最后都会给它加上原来的名字（加载的文件里也带着这些名字）。
 		for _, ref := range f.Refs {
@@ -352,6 +358,7 @@ func (r *migrate) loadImageFile(ctx context.Context, label string, f bundle.Imag
 		return &ui.Failure{Reason: "镜像文件解不开", Err: err, Hint: "在旧服务器重新运行迁出"}
 	}
 	p := s.StartProgress(label, f.Size, "镜像较大时需要几分钟")
+	p.SetWaitHint("Docker 加载中")
 	err = r.Docker.LoadImages(ctx, io.TeeReader(rc, p))
 	rc.Close()
 	p.Done(err)

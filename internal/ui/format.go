@@ -117,3 +117,14 @@ func ShortPath(p string) string {
 	}
 	return "…/" + strings.Join(parts[len(parts)-2:], "/")
 }
+
+// ShortImage 在进度里显示镜像名：去掉仓库前缀和摘要，例如 ghcr.io/immich-app/immich-server:release → immich-server:release。
+func ShortImage(ref string) string {
+	if i := strings.Index(ref, "@sha256:"); i >= 0 {
+		ref = ref[:i]
+	}
+	if i := strings.LastIndex(ref, "/"); i >= 0 {
+		return ref[i+1:]
+	}
+	return ref
+}

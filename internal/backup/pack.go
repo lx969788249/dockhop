@@ -369,10 +369,16 @@ func (r *run) exportImages(ctx context.Context, link crypto.Link, refSet map[str
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, 0, err
 	}
-	p := r.Screen.StartProgress("导出镜像", estimate, "Docker 正在打包镜像，请耐心等待")
+	p := r.Screen.StartProgress("打包镜像", estimate, "Docker 正在打包镜像，请耐心等待")
+	p.SetWaitHint("Docker 打包中")
 	var files []bundle.ImageFile
 	var total int64
 	for i, refs := range groups {
+		label := ui.ShortImage(refs[0])
+		if len(groups) > 1 {
+			label = fmt.Sprintf("%d/%d %s", i+1, len(groups), label)
+		}
+		p.SetLabel(label)
 		f := bundle.ImageFile{File: fmt.Sprintf("image-%d", i+1), ID: refSet[refs[0]], Refs: refs}
 		if err := r.verifyImageRefs(ctx, refs, f.ID); err != nil {
 			p.Done(err)
@@ -635,6 +641,7 @@ func (r *run) ownDirs(roots ...string) []string {
 // addStream 把一条数据流写进迁移包，同时显示进度。
 func (r *run) addStream(w *bundle.Writer, prefix, label string, rc io.Reader, total int64) (int, int64, error) {
 	p := r.Screen.StartProgress(label, total, "")
+	p.SetWaitHint("打包中")
 	parts, n, err := w.AddStream(prefix, io.TeeReader(rc, p))
 	p.Done(err)
 	return parts, n, err
