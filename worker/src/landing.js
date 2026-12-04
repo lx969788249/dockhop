@@ -104,7 +104,7 @@ export function renderLanding({ version = "" } = {}) {
       color: #fff6ef;
       backdrop-filter: blur(14px) saturate(140%);
       -webkit-backdrop-filter: blur(14px) saturate(140%);
-      box-shadow: inset 0 1px rgba(255, 255, 255, 0.1), 0 0 0 1px rgba(255, 240, 228, 0.12);
+      box-shadow: 0 0 0 1px rgba(255, 240, 228, 0.14), 0 10px 26px -14px rgba(20, 10, 5, 0.45);
       transition: background-color .15s ease, color .15s ease, box-shadow .15s ease;
     }
     .nav.on-light {
@@ -208,7 +208,7 @@ export function renderLanding({ version = "" } = {}) {
       padding: 6px 15px 6px 8px;
       border-radius: 999px;
       background: rgba(255, 246, 239, 0.09);
-      box-shadow: inset 0 1px rgba(255, 255, 255, 0.14), 0 0 0 1px rgba(255, 224, 200, 0.16);
+      box-shadow: 0 0 0 1px rgba(255, 224, 200, 0.18);
       color: #fff0e4;
       font-size: 13.5px;
       font-weight: 500;
@@ -318,9 +318,10 @@ export function renderLanding({ version = "" } = {}) {
       justify-content: center;
       gap: 4px;
       padding: 4px;
-      border-radius: 13px;
-      background: rgba(255, 244, 235, 0.44);
-      box-shadow: inset 0 1px rgba(255, 255, 255, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.46), 0 10px 26px -14px rgba(80, 30, 5, 0.3);
+      border-radius: 14px;
+      background: rgba(20, 10, 5, 0.54);
+      border: 1px solid rgba(255, 236, 220, 0.16);
+      box-shadow: 0 12px 28px -14px rgba(20, 10, 5, 0.55);
     }
     .stage-tab {
       height: 36px;
@@ -328,22 +329,22 @@ export function renderLanding({ version = "" } = {}) {
       border: 0;
       border-radius: 10px;
       background: transparent;
-      color: rgba(26, 14, 8, 0.78);
+      color: rgba(255, 244, 236, 0.82);
       font-family: var(--sans);
       font-size: 13.8px;
       font-weight: 600;
       cursor: pointer;
       transition: background-color .18s, color .18s, box-shadow .18s;
     }
-    .stage-tab:hover { color: var(--ink); }
+    .stage-tab:hover { color: #ffffff; }
     .stage-tab[aria-selected="true"] {
       background: #ffffff;
-      color: var(--ink);
-      box-shadow: 0 2px 8px rgba(26, 14, 8, 0.12);
+      color: var(--ink-deep);
+      box-shadow: 0 2px 8px rgba(20, 10, 5, 0.24);
     }
     .stage-tab.rb[aria-selected="true"] {
-      background: var(--ink-deep);
-      color: #fff6ef;
+      background: #fff1f2;
+      color: #be123c;
     }
 
     .work-frame {
