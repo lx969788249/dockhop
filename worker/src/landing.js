@@ -227,7 +227,7 @@ export function renderLanding({ version = "" } = {}) {
     .hero-pill strong { font-weight: 700; color: #fff6ef; }
 
     .hero-inner h1 {
-      margin: 0 auto 22px;
+      margin: 0 auto 32px;
       max-width: 900px;
       font-size: clamp(34px, 5.4vw, 72px);
       line-height: 1.1;
@@ -235,14 +235,6 @@ export function renderLanding({ version = "" } = {}) {
       letter-spacing: -0.04em;
       color: #fff6ef;
       text-wrap: balance;
-    }
-    .hero-sub {
-      margin: 0 auto 34px;
-      max-width: 580px;
-      font-size: clamp(15.5px, 1.45vw, 18.5px);
-      line-height: 1.65;
-      letter-spacing: -0.01em;
-      color: rgba(255, 240, 228, 0.92);
     }
 
     /* Hero 命令与主按钮并排 */
@@ -1188,10 +1180,6 @@ export function renderLanding({ version = "" } = {}) {
         </div>
 
         <h1>换服务器迁 Docker<br>两步就能完整搬走</h1>
-
-        <p class="hero-sub">
-          不用再手工导镜像、拷数据卷、翻配置文件。旧服务器选好要搬的服务，新服务器粘贴一条链接，容器、数据、网络和 Compose 配置自动原样搬过去，迁完就能直接用。
-        </p>
 
         <div class="hero-actions">
           <div class="cmd-pill">
