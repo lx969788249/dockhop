@@ -34,7 +34,7 @@ export function renderLanding({ version = "" } = {}) {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>DockHop — 换服务器迁 Docker，两步完整搬走</title>
+  <title>换服务器迁 Docker，就用 DockHop</title>
   <meta name="description" content="免费开源的 Linux Docker 搬家工具：新旧服务器各跑一条命令，容器、数据卷、挂载目录、网络和 Compose 配置自动加密直传，迁完就能直接用，失败自动还原。">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%23ff7a2e'/%3E%3Cstop offset='100%25' stop-color='%239a2b08'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M10 31C16 10 40 8 51 22' fill='none' stroke='%23ff5b14' stroke-width='4.5' stroke-linecap='round'/%3E%3Cpath d='M44 21l8 2-2-8' fill='none' stroke='%23ff5b14' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpolygon points='32,26 48,35 32,44 16,35' fill='%23ffc9a3'/%3E%3Cpolygon points='16,35 32,44 32,59 16,50' fill='%23ff5b14'/%3E%3Cpolygon points='48,35 32,44 32,59 48,50' fill='url(%23g)'/%3E%3C/svg%3E">
   <style>
@@ -1175,7 +1175,7 @@ export function renderLanding({ version = "" } = {}) {
           <span><strong>免费开源</strong> · 专为 Linux 服务器与 NAS 打造的 Docker 搬家工具</span>
         </div>
 
-        <h1>换服务器迁 Docker<br>两步就能完整搬走</h1>
+        <h1>换服务器迁 Docker<br>就用 DockHop</h1>
 
         <div class="hero-actions">
           <div class="cmd-pill">
