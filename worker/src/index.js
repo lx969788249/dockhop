@@ -76,7 +76,7 @@ export default {
       return cli ? text("没有这个地址\n", 404) : Response.redirect(REPO, 302);
     }
     if (url.pathname === "/" && !cli) {
-      return serveLanding(env);
+      return serveLanding();
     }
     // 次数和脚本一起读，填进脚本里预留的 COUNT="" 这一行，程序开头的菜单直接显示，不用再来问
     // 一次（从国内访问这里常常要好几秒）。1 秒内读不到就不填，程序会自己再读。
@@ -118,13 +118,10 @@ export default {
   },
 };
 
-// serveLanding 为浏览器访问 https://dockhop.run 返回零外部依赖的落地页，并顺带填入缓存的最新版本与累计成功迁移次数。
-async function serveLanding(env) {
-  const [version, n] = await Promise.all([
-    within(readLatestVersion(), 800),
-    within(readCount(env), 800),
-  ]);
-  return new Response(renderLanding({ version: version ?? "", count: n }), {
+// serveLanding 为浏览器访问 https://dockhop.run 返回零外部依赖的落地页，并顺带填入缓存的最新版本。
+async function serveLanding() {
+  const version = await within(readLatestVersion(), 800);
+  return new Response(renderLanding({ version: version ?? "" }), {
     status: 200,
     headers: {
       "content-type": "text/html; charset=utf-8",
@@ -133,7 +130,7 @@ async function serveLanding(env) {
       "x-content-type-options": "nosniff",
       "referrer-policy": "no-referrer",
       "content-security-policy":
-        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline' https://static.cloudflareinsights.com; connect-src 'self' https://cloudflareinsights.com; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
     },
   });
 }

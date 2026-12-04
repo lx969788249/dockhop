@@ -377,7 +377,7 @@ test("v1.1.2 schema upgraded via migrate.sql passes /health and records both /co
   assert.equal(row.failed, 1);
 });
 
-test("Browser GET / serves landing page with live version & count, while CLI GET / and /run.sh still return run.sh", async () => {
+test("Browser GET / serves landing page with live version, while CLI GET / and /run.sh still return run.sh", async () => {
   const origFetch = globalThis.fetch;
   globalThis.fetch = async () =>
     new Response('#!/usr/bin/env bash\nVERSION="1.3.9"\nCOUNT=""\nPREFER=""\necho ok\n', { status: 200 });
@@ -395,8 +395,10 @@ test("Browser GET / serves landing page with live version & count, while CLI GET
     assert.ok(browserRes.headers.get("content-security-policy")?.includes("default-src 'none'"));
     const html = await browserRes.text();
     assert.ok(html.includes("v1.3.9"));
-    assert.ok(html.includes("7 次"));
+    assert.ok(html.includes("换服务器迁 Docker"));
     assert.ok(html.includes("bash &lt;(curl -fsSL https://dockhop.run)"));
+    assert.ok(!html.includes("审查引导脚本"));
+    assert.ok(!html.includes("nav-en"));
 
     // CLI 访问 / 照旧返回 run.sh 并填入 COUNT
     const cliRes = await worker.fetch(
@@ -419,10 +421,9 @@ test("Browser GET / serves landing page with live version & count, while CLI GET
     assert.ok((await viewScript.text()).includes('VERSION="1.3.9"'));
 
     // 异常版本号绝不被注入到 HTML
-    const sanitized = renderLanding({ version: '1.0"<script>alert(1)</script>', count: 0 });
+    const sanitized = renderLanding({ version: '1.0"<script>alert(1)</script>' });
     assert.ok(!sanitized.includes("<script>alert(1)"));
     assert.ok(sanitized.includes("最新版"));
-    assert.ok(!sanitized.includes("累计成功迁移"));
   } finally {
     globalThis.fetch = origFetch;
   }

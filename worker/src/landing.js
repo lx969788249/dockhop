@@ -1,5 +1,4 @@
-// dockhop.run 浏览器落地页：零外部资源依赖、边缘毫秒直出。
-// 暖纸底（#f8f4ee）+ 焦糖深棕（#140a05）+ 炽橙日出光晕（#ff5b14 / #ffc9a3），与新版 DockHop 徽标统一。
+// dockhop.run 浏览器落地页：面向首次访问者的清晰引导页，零外部依赖、边缘毫秒直出。
 
 const REPO_URL = "https://github.com/lx969788249/dockhop";
 const GITEE_URL = "https://gitee.com/lx969788249/dockhop";
@@ -9,14 +8,8 @@ const README_EN_URL = "https://github.com/lx969788249/dockhop/blob/main/README_E
 const ISSUES_URL = "https://github.com/lx969788249/dockhop/issues";
 const SAFE_VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
 
-export function renderLanding({ version = "", count = null } = {}) {
+export function renderLanding({ version = "" } = {}) {
   const safeVersion = SAFE_VERSION_RE.test(version) ? `v${version}` : "最新版";
-  const hasCount = Number.isSafeInteger(count) && count > 0;
-  const countText = hasCount ? `${count.toLocaleString("en-US")} 次` : "";
-  const heroPillCount = hasCount ? ` · 累计迁移 ${countText}` : "";
-  const metricSecond = hasCount
-    ? `<div class="cell"><div class="cell-k">累计成功迁移</div><div class="cell-v">${countText}</div><div class="cell-s">仅匿名计数，不存 IP 与业务信息</div></div>`
-    : `<div class="cell"><div class="cell-k">开源许可证</div><div class="cell-v">GPL-3.0</div><div class="cell-s">源码公开，可自由审查与编译</div></div>`;
 
   const logoSVG = `<svg width="24" height="24" viewBox="0 0 64 64" aria-hidden="true">
     <defs>
@@ -41,8 +34,8 @@ export function renderLanding({ version = "", count = null } = {}) {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>DockHop — 两步完成 Linux Docker 安全迁移</title>
-  <meta name="description" content="零依赖 Go 单二进制 Linux Docker 迁移工具：端到端加密传输，失败自动事务回滚，21 个真实双机 CI 场景持续验证，用完自动清理无残留。">
+  <title>DockHop — 换服务器迁 Docker，两步完整搬走</title>
+  <meta name="description" content="免费开源的 Linux Docker 搬家工具：新旧服务器各跑一条命令，容器、数据卷、挂载目录、网络和 Compose 配置自动加密直传，迁完就能直接用，失败自动还原。">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%23ff7a2e'/%3E%3Cstop offset='100%25' stop-color='%239a2b08'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M10 31C16 10 40 8 51 22' fill='none' stroke='%23ff5b14' stroke-width='4.5' stroke-linecap='round'/%3E%3Cpath d='M44 21l8 2-2-8' fill='none' stroke='%23ff5b14' stroke-width='4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpolygon points='32,26 48,35 32,44 16,35' fill='%23ffc9a3'/%3E%3Cpolygon points='16,35 32,44 32,59 16,50' fill='%23ff5b14'/%3E%3Cpolygon points='48,35 32,44 32,59 48,50' fill='url(%23g)'/%3E%3C/svg%3E">
   <style>
     :root {
@@ -59,7 +52,7 @@ export function renderLanding({ version = "", count = null } = {}) {
       --peach: #ffc9a3;
       --label: #c2410c;
       --text: #1a0e08;
-      --text-2: rgba(26, 14, 8, 0.62);
+      --text-2: rgba(26, 14, 8, 0.64);
       --text-3: rgba(26, 14, 8, 0.54);
       --hair: rgba(20, 10, 5, 0.08);
       --ex-line: rgba(20, 10, 5, 0.16);
@@ -100,24 +93,24 @@ export function renderLanding({ version = "", count = null } = {}) {
       left: 50%;
       transform: translateX(-50%);
       z-index: 50;
-      width: min(740px, calc(100% - 32px));
+      width: min(720px, calc(100% - 32px));
       height: 50px;
       padding: 0 7px 0 16px;
       display: grid;
       grid-template-columns: 1fr auto 1fr;
       align-items: center;
       border-radius: 16px;
-      background: rgba(20, 10, 5, 0.42);
+      background: rgba(20, 10, 5, 0.56);
       color: #fff6ef;
       backdrop-filter: blur(14px) saturate(140%);
       -webkit-backdrop-filter: blur(14px) saturate(140%);
-      box-shadow: inset 0 1px rgba(255, 255, 255, 0.1), 0 0 0 1px rgba(255, 240, 228, 0.1);
-      transition: background-color .25s ease, color .25s ease, box-shadow .25s ease;
+      box-shadow: inset 0 1px rgba(255, 255, 255, 0.1), 0 0 0 1px rgba(255, 240, 228, 0.12);
+      transition: background-color .15s ease, color .15s ease, box-shadow .15s ease;
     }
     .nav.on-light {
-      background: rgba(255, 255, 255, 0.78);
+      background: rgba(255, 255, 255, 0.88);
       color: var(--ink);
-      box-shadow: 0 0 0 1px rgba(20, 10, 5, 0.06), 0 8px 24px -14px rgba(80, 30, 5, 0.3);
+      box-shadow: 0 0 0 1px rgba(20, 10, 5, 0.07), 0 8px 24px -14px rgba(80, 30, 5, 0.28);
     }
     .nav-logo {
       display: inline-flex;
@@ -155,27 +148,10 @@ export function renderLanding({ version = "", count = null } = {}) {
       transition: transform .2s ease;
     }
     .nav-links a:hover::after { transform: scaleX(1); }
-    .nav-right {
-      justify-self: end;
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .nav-en {
-      font-size: 12.5px;
-      font-weight: 600;
-      padding: 0 8px;
-      height: 34px;
-      display: inline-flex;
-      align-items: center;
-      border-radius: 9px;
-      opacity: 0.78;
-      transition: opacity .15s;
-    }
-    .nav-en:hover { opacity: 1; }
     .nav-gh {
+      justify-self: end;
       height: 36px;
-      padding: 0 13px;
+      padding: 0 14px;
       border-radius: 11px;
       display: inline-flex;
       align-items: center;
@@ -193,7 +169,7 @@ export function renderLanding({ version = "", count = null } = {}) {
       color: #fff6ef;
     }
 
-    /* 电影感落日炽橙 Hero */
+    /* 落日炽橙 Hero */
     .hero-wrap {
       position: relative;
       padding: 132px 24px 0;
@@ -230,17 +206,15 @@ export function renderLanding({ version = "", count = null } = {}) {
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      padding: 6px 14px 6px 8px;
+      padding: 6px 15px 6px 8px;
       border-radius: 999px;
       background: rgba(255, 246, 239, 0.09);
       box-shadow: inset 0 1px rgba(255, 255, 255, 0.14), 0 0 0 1px rgba(255, 224, 200, 0.16);
       color: #fff0e4;
       font-size: 13.5px;
       font-weight: 500;
-      margin-bottom: 28px;
-      transition: background-color .15s;
+      margin-bottom: 26px;
     }
-    .hero-pill:hover { background: rgba(255, 246, 239, 0.15); }
     .hero-pill-badge {
       display: inline-flex;
       align-items: center;
@@ -254,7 +228,7 @@ export function renderLanding({ version = "", count = null } = {}) {
 
     .hero-inner h1 {
       margin: 0 auto 22px;
-      max-width: 920px;
+      max-width: 900px;
       font-size: clamp(34px, 5.4vw, 72px);
       line-height: 1.1;
       font-weight: 700;
@@ -264,11 +238,11 @@ export function renderLanding({ version = "", count = null } = {}) {
     }
     .hero-sub {
       margin: 0 auto 34px;
-      max-width: 560px;
+      max-width: 580px;
       font-size: clamp(15.5px, 1.45vw, 18.5px);
-      line-height: 1.62;
+      line-height: 1.65;
       letter-spacing: -0.01em;
-      color: rgba(255, 240, 228, 0.9);
+      color: rgba(255, 240, 228, 0.92);
     }
 
     /* Hero 命令与主按钮并排 */
@@ -326,7 +300,7 @@ export function renderLanding({ version = "", count = null } = {}) {
 
     .btn-light {
       height: 48px;
-      padding: 0 20px;
+      padding: 0 22px;
       border-radius: 11px;
       background: #ffffff;
       color: var(--ink);
@@ -335,7 +309,7 @@ export function renderLanding({ version = "", count = null } = {}) {
       letter-spacing: -0.01em;
       display: inline-flex;
       align-items: center;
-      gap: 8px;
+      gap: 7px;
       box-shadow: 0 1px 2px rgba(20, 10, 5, 0.12), 0 14px 30px -14px rgba(80, 30, 5, 0.45);
       transition: transform .15s, background-color .15s;
     }
@@ -412,7 +386,7 @@ export function renderLanding({ version = "", count = null } = {}) {
       margin-bottom: 16px;
       border-bottom: 1px solid rgba(255, 232, 214, 0.1);
       font-size: 13.5px;
-      color: rgba(255, 240, 228, 0.78);
+      color: rgba(255, 240, 228, 0.82);
     }
     .stage-dots {
       display: inline-flex;
@@ -508,30 +482,30 @@ export function renderLanding({ version = "", count = null } = {}) {
       margin: 0 auto;
     }
     .section {
-      padding-top: 124px;
+      padding-top: 120px;
     }
     .section-head {
-      max-width: 720px;
+      max-width: 760px;
       margin: 0 auto 44px;
       text-align: center;
     }
     .section-head h2 {
       margin: 0 0 12px;
       font-size: clamp(28px, 3.8vw, 44px);
-      line-height: 1.1;
+      line-height: 1.12;
       font-weight: 700;
       letter-spacing: -0.035em;
       color: var(--ink);
     }
     .section-head p {
       margin: 0;
-      font-size: 17px;
-      line-height: 1.58;
+      font-size: 16.8px;
+      line-height: 1.62;
       letter-spacing: -0.01em;
       color: var(--text-2);
     }
 
-    /* Bento 1px 宫格（沿用 TasteSkill 的 .cells 质感） */
+    /* Bento 1px 宫格 */
     .cells {
       display: grid;
       gap: 1px;
@@ -545,7 +519,7 @@ export function renderLanding({ version = "", count = null } = {}) {
       padding: 24px 26px;
     }
     .metrics-strip {
-      padding-top: 56px;
+      padding-top: 52px;
     }
     .metrics-cells {
       grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -553,24 +527,23 @@ export function renderLanding({ version = "", count = null } = {}) {
     .cell-k {
       font-size: 12.5px;
       font-weight: 600;
-      color: var(--text-3);
+      color: var(--label);
       margin-bottom: 6px;
     }
     .cell-v {
-      font-size: 22px;
+      font-size: 21px;
       font-weight: 700;
       letter-spacing: -0.03em;
       color: var(--ink);
-      font-variant-numeric: tabular-nums;
-      margin-bottom: 4px;
+      margin-bottom: 5px;
     }
     .cell-s {
-      font-size: 13px;
+      font-size: 13.2px;
       color: var(--text-2);
-      line-height: 1.45;
+      line-height: 1.5;
     }
 
-    /* 4 张交替图文特性大卡（1:1 还原 TasteSkill 28px 圆角 + 暖桃/深棕画框 + 十字准星） */
+    /* 4 张交替图文特性大卡 */
     .feats {
       display: flex;
       flex-direction: column;
@@ -612,7 +585,6 @@ export function renderLanding({ version = "", count = null } = {}) {
         radial-gradient(75% 55% at 50% 0%, rgba(122, 35, 6, 0.45), transparent 64%),
         #140a05;
     }
-    /* 角落建筑十字准星 + 同心圆环 */
     .fx-mark {
       position: absolute;
       font-family: var(--mono);
@@ -650,7 +622,7 @@ export function renderLanding({ version = "", count = null } = {}) {
       position: relative;
       z-index: 2;
       width: 100%;
-      max-width: 376px;
+      max-width: 380px;
       background: #ffffff;
       border-radius: 16px;
       box-shadow: 0 0 0 1px rgba(20, 10, 5, 0.08), 0 22px 44px -22px rgba(20, 10, 5, 0.36);
@@ -672,10 +644,9 @@ export function renderLanding({ version = "", count = null } = {}) {
       gap: 4px;
     }
     .mock-tags span {
-      padding: 2px 6px;
+      padding: 2px 7px;
       border-radius: 5px;
       background: var(--sunk);
-      font-family: var(--mono);
       font-size: 11px;
       color: var(--text-2);
     }
@@ -701,13 +672,6 @@ export function renderLanding({ version = "", count = null } = {}) {
       font-size: 13px;
       font-weight: 600;
       color: var(--ink);
-    }
-    .mock-title.strike {
-      font-family: var(--mono);
-      font-size: 12px;
-      text-decoration: line-through;
-      color: var(--text-3);
-      font-weight: 500;
     }
     .mock-sub {
       font-size: 12px;
@@ -742,12 +706,13 @@ export function renderLanding({ version = "", count = null } = {}) {
       align-items: center;
       font-size: 12px;
       font-weight: 600;
+      gap: 8px;
     }
     .mock-foot .ok-txt { color: var(--ok-ink); }
     .mock-foot .dim-txt { color: var(--text-3); font-weight: 500; white-space: nowrap; }
 
     .feature-copy {
-      padding: 40px 44px;
+      padding: 36px 34px;
       display: flex;
       flex-direction: column;
       justify-content: center;
@@ -755,8 +720,8 @@ export function renderLanding({ version = "", count = null } = {}) {
     }
     .feature-copy h3 {
       margin: 0;
-      font-size: clamp(24px, 2.5vw, 31px);
-      line-height: 1.15;
+      font-size: clamp(22px, 2.25vw, 27px);
+      line-height: 1.22;
       font-weight: 700;
       letter-spacing: -0.03em;
       color: var(--ink);
@@ -764,11 +729,11 @@ export function renderLanding({ version = "", count = null } = {}) {
     .feature-copy p {
       margin: 0;
       font-size: 15.8px;
-      line-height: 1.66;
+      line-height: 1.7;
       color: var(--text-2);
     }
 
-    /* 分叉对比区（仿 TasteSkill Example 正交分支） */
+    /* 分叉对比区 */
     .ex-prompt {
       max-width: 720px;
       margin: 0 auto;
@@ -786,7 +751,7 @@ export function renderLanding({ version = "", count = null } = {}) {
     .ex-prompt p {
       margin: 0;
       font-size: 15.8px;
-      line-height: 1.6;
+      line-height: 1.62;
       color: var(--ink);
       font-weight: 500;
     }
@@ -846,7 +811,7 @@ export function renderLanding({ version = "", count = null } = {}) {
       box-shadow: var(--shadow-card);
     }
     .ex-card.featured {
-      box-shadow: 0 0 0 1px rgba(255, 91, 20, 0.2), 0 1px 2px rgba(20, 10, 5, 0.04), 0 22px 46px -26px rgba(180, 60, 10, 0.28);
+      box-shadow: 0 0 0 1px rgba(255, 91, 20, 0.22), 0 1px 2px rgba(20, 10, 5, 0.04), 0 22px 46px -26px rgba(180, 60, 10, 0.28);
     }
     .ex-list {
       list-style: none;
@@ -861,7 +826,7 @@ export function renderLanding({ version = "", count = null } = {}) {
       align-items: flex-start;
       gap: 10px;
       font-size: 14.6px;
-      line-height: 1.55;
+      line-height: 1.58;
       color: var(--text-2);
     }
     .ex-card.featured .ex-list li { color: var(--ink); }
@@ -880,7 +845,7 @@ export function renderLanding({ version = "", count = null } = {}) {
     .ex-dot.bad { background: var(--sunk); color: var(--text-3); }
     .ex-dot.good { background: #fff0e5; color: var(--label); }
 
-    /* 命令切换卡 + 21 场景实测 */
+    /* 命令切换卡 + 常见应用实测 */
     .install-card {
       background: var(--surface);
       border-radius: 24px;
@@ -917,7 +882,7 @@ export function renderLanding({ version = "", count = null } = {}) {
     }
     .install-note {
       margin: 0 0 14px;
-      font-size: 14.5px;
+      font-size: 14.8px;
       color: var(--text-2);
     }
     .install-note code, .faq-cell code {
@@ -960,8 +925,9 @@ export function renderLanding({ version = "", count = null } = {}) {
     }
     .ci-bento p {
       margin: 0 0 16px;
-      font-size: 14px;
+      font-size: 14.2px;
       color: var(--text-2);
+      line-height: 1.6;
     }
     .pills {
       display: flex;
@@ -991,7 +957,7 @@ export function renderLanding({ version = "", count = null } = {}) {
     }
     .ci-more:hover { text-decoration: underline; }
 
-    /* 2x3 Bento 常见问题（无折叠手风琴，一眼扫完） */
+    /* 2x3 Bento 常见问题 */
     .faq-cells {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
@@ -1005,7 +971,7 @@ export function renderLanding({ version = "", count = null } = {}) {
     .faq-cell p {
       margin: 0;
       font-size: 14.5px;
-      line-height: 1.62;
+      line-height: 1.65;
       color: var(--text-2);
     }
     .faq-cell a {
@@ -1014,9 +980,9 @@ export function renderLanding({ version = "", count = null } = {}) {
       text-underline-offset: 2px;
     }
 
-    /* 暖纸过渡到深棕日出巨幅页脚 */
+    /* 深棕日出巨幅页脚 */
     .footer-band {
-      margin-top: 124px;
+      margin-top: 120px;
       position: relative;
       background: var(--ink-deep);
       color: #fff6ef;
@@ -1031,14 +997,14 @@ export function renderLanding({ version = "", count = null } = {}) {
     }
     .foot-top {
       display: grid;
-      grid-template-columns: 1.5fr 1fr 1fr;
+      grid-template-columns: 1.55fr 1fr 1fr;
       gap: 40px;
       padding-bottom: 56px;
     }
     .foot-cta h2 {
       margin: 0 0 10px;
-      font-size: clamp(30px, 3.6vw, 48px);
-      line-height: 1.08;
+      font-size: clamp(28px, 3.5vw, 44px);
+      line-height: 1.1;
       font-weight: 700;
       letter-spacing: -0.04em;
       color: #fff6ef;
@@ -1108,7 +1074,6 @@ export function renderLanding({ version = "", count = null } = {}) {
       color: #b9a69a;
     }
 
-    /* 底部日出巨幅 DockHop 字标 */
     .foot-sunrise {
       position: relative;
       margin-top: 12px;
@@ -1148,33 +1113,18 @@ export function renderLanding({ version = "", count = null } = {}) {
 
     /* 响应式 */
     @media (max-width: 900px) {
-      .nav {
-        grid-template-columns: 1fr auto;
-      }
+      .nav { grid-template-columns: 1fr auto; }
       .nav-links { display: none; }
       .stage-grid { grid-template-columns: 1fr; }
-      .hop-bridge {
-        flex-direction: row;
-        padding: 4px 0;
-      }
-      .hop-bridge svg {
-        width: 44px;
-        height: 28px;
-        transform: rotate(90deg);
-      }
+      .hop-bridge { flex-direction: row; padding: 4px 0; }
+      .hop-bridge svg { width: 44px; height: 28px; transform: rotate(90deg); }
       .metrics-cells { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .feature, .feature.flip {
-        grid-template-columns: 1fr;
-        min-height: 0;
-      }
+      .feature, .feature.flip { grid-template-columns: 1fr; min-height: 0; }
       .feature.flip .feature-art { order: 0; }
       .feature.flip .feature-copy { order: 1; }
       .feature-copy { padding: 28px 22px 26px; }
       .ex-fork { display: none; }
-      .ex-grid {
-        grid-template-columns: 1fr;
-        margin-top: 20px;
-      }
+      .ex-grid { grid-template-columns: 1fr; margin-top: 20px; }
       .ci-bento { grid-template-columns: 1fr; }
       .faq-cells { grid-template-columns: 1fr; }
       .foot-top { grid-template-columns: 1fr; gap: 32px; }
@@ -1205,8 +1155,8 @@ export function renderLanding({ version = "", count = null } = {}) {
       .section { padding-top: 84px; }
       .install-card { padding: 20px 18px; }
       .install-bar code { font-size: 12px; }
-      .cmd-cream { width: 100%; justify-content: space-between; padding: 0 6px 0 12px; }
-      .cmd-cream code { font-size: clamp(11px, 3.1vw, 13px); }
+      .cmd-cream { width: 100%; justify-content: space-between; gap: 6px; padding: 0 5px 0 11px; }
+      .cmd-cream code { font-size: clamp(10.6px, 2.85vw, 12.6px); letter-spacing: -0.02em; }
     }
   </style>
 </head>
@@ -1217,33 +1167,30 @@ export function renderLanding({ version = "", count = null } = {}) {
       <span>DockHop</span>
     </a>
     <nav class="nav-links" aria-label="主导航">
-      <a href="#features">特性</a>
-      <a href="#compare">对比</a>
-      <a href="#install">命令</a>
+      <a href="#workflow">怎么用</a>
+      <a href="#features">为什么选它</a>
+      <a href="#compare">对比手动</a>
       <a href="#faq">常见问题</a>
     </nav>
-    <div class="nav-right">
-      <a class="nav-en" href="${README_EN_URL}" target="_blank" rel="noopener">EN</a>
-      <a class="nav-gh" href="${REPO_URL}" target="_blank" rel="noopener">
-        ${ghIconSVG}
-        <span>${safeVersion}</span>
-      </a>
-    </div>
+    <a class="nav-gh" href="${REPO_URL}" target="_blank" rel="noopener">
+      ${ghIconSVG}
+      <span>GitHub</span>
+    </a>
   </header>
 
   <main>
     <div class="hero-wrap" id="hero">
       <div class="hero-grain" aria-hidden="true"></div>
       <div class="hero-inner">
-        <a class="hero-pill" href="${APPS_CI_URL}" target="_blank" rel="noopener">
+        <div class="hero-pill">
           <span class="hero-pill-badge">${logoSVG}</span>
-          <span><strong>DockHop ${safeVersion}</strong> · 21 个真机双机 CI 场景全绿${heroPillCount}</span>
-        </a>
+          <span><strong>免费开源</strong> · 专为 Linux 服务器与 NAS 打造的 Docker 搬家工具</span>
+        </div>
 
-        <h1>两步，把整套 Docker<br>安全搬去新服务器</h1>
+        <h1>换服务器迁 Docker<br>两步就能完整搬走</h1>
 
         <p class="hero-sub">
-          零依赖 Go 单二进制，无需配置 SSH、不拉取辅助镜像。旧机短暂停机打包即恢复，加密直传支持断点续传，迁入失败自动事务回滚，用完自动清理无残留。
+          不用再手工导镜像、拷数据卷、翻配置文件。旧服务器选好要搬的服务，新服务器粘贴一条链接，容器、数据、网络和 Compose 配置自动原样搬过去，迁完就能直接用。
         </p>
 
         <div class="hero-actions">
@@ -1251,15 +1198,15 @@ export function renderLanding({ version = "", count = null } = {}) {
             <code><span class="cmd-dollar">$</span>bash &lt;(curl -fsSL https://dockhop.run)</code>
             <button class="copy-ico" type="button" data-copy="bash <(curl -fsSL https://dockhop.run)" aria-label="复制运行命令">${copyIconSVG}</button>
           </div>
-          <a class="btn-light" href="/run.sh">审查引导脚本 run.sh</a>
+          <a class="btn-light" href="${REPO_URL}#readme" target="_blank" rel="noopener">查看使用文档</a>
         </div>
 
-        <div class="stage-tabs-wrap">
-          <div class="stage-tabs" role="tablist" aria-label="切换迁移阶段演示">
-            <button class="stage-tab" role="tab" aria-selected="true" data-stage="pack" type="button">1. 旧机打包</button>
-            <button class="stage-tab" role="tab" aria-selected="false" data-stage="transfer" type="button">2. 加密直传</button>
-            <button class="stage-tab" role="tab" aria-selected="false" data-stage="restore" type="button">3. 新机还原</button>
-            <button class="stage-tab rb" role="tab" aria-selected="false" data-stage="rollback" type="button">模拟失败：自动回滚</button>
+        <div class="stage-tabs-wrap" id="workflow">
+          <div class="stage-tabs" role="tablist" aria-label="查看迁移过程">
+            <button class="stage-tab" role="tab" aria-selected="true" data-stage="pack" type="button">第一步：旧机打包</button>
+            <button class="stage-tab" role="tab" aria-selected="false" data-stage="transfer" type="button">第二步：加密传输</button>
+            <button class="stage-tab" role="tab" aria-selected="false" data-stage="restore" type="button">第三步：自动启动</button>
+            <button class="stage-tab rb" role="tab" aria-selected="false" data-stage="rollback" type="button">万一失败怎么办？</button>
           </div>
         </div>
 
@@ -1267,7 +1214,7 @@ export function renderLanding({ version = "", count = null } = {}) {
           <div class="work-stage">
             <div class="stage-meta">
               <span class="stage-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-              <span id="stageCaption">只在打包数据时短暂停机，打包完源机立即恢复运行，导出镜像与传输不影响线上服务。</span>
+              <span id="stageCaption">旧服务器只在打包数据时短暂暂停几秒，打完包立刻恢复访问，不影响线上业务。</span>
             </div>
             <div class="stage-grid">
               <div class="pane">
@@ -1283,7 +1230,7 @@ export function renderLanding({ version = "", count = null } = {}) {
                   <path class="hop-dash" d="M6 38 C 18 8, 54 8, 66 38" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>
                   <path d="M59 34 L 66 39 L 68 31" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
                 </svg>
-                <span class="hop-tag" id="hopTag">HTTPS + age</span>
+                <span class="hop-tag" id="hopTag">加密直传</span>
               </div>
 
               <div class="pane">
@@ -1302,20 +1249,24 @@ export function renderLanding({ version = "", count = null } = {}) {
     <div class="container-wide metrics-strip">
       <div class="cells metrics-cells">
         <div class="cell">
-          <div class="cell-k">当前发行版</div>
-          <div class="cell-v">${safeVersion}</div>
-          <div class="cell-s">支持 x86_64 / arm64 / armv7</div>
-        </div>
-        ${metricSecond}
-        <div class="cell">
-          <div class="cell-k">每版真机双机 CI</div>
-          <div class="cell-v">21 个场景</div>
-          <div class="cell-s">跨 Docker 20.10 ↔ 27.5 ↔ 29</div>
+          <div class="cell-k">零上手门槛</div>
+          <div class="cell-v">只需两步</div>
+          <div class="cell-s">旧机选服务、新机贴链接，全程中文提示不用配 SSH</div>
         </div>
         <div class="cell">
-          <div class="cell-k">零依赖与零残留</div>
-          <div class="cell-v">单二进制</div>
-          <div class="cell-s">不拉 alpine 辅助镜像，用完即删</div>
+          <div class="cell-k">几乎不停服</div>
+          <div class="cell-v">秒级停机</div>
+          <div class="cell-s">只在打包数据时短暂停一下，打包完源机立刻恢复</div>
+        </div>
+        <div class="cell">
+          <div class="cell-k">不怕搞砸</div>
+          <div class="cell-v">失败自动还原</div>
+          <div class="cell-s">哪怕中途报错或断电，新服务器自动回到迁移前原样</div>
+        </div>
+        <div class="cell">
+          <div class="cell-k">干净利落</div>
+          <div class="cell-v">用完即删</div>
+          <div class="cell-s">不用装软件、不常驻后台，迁完自动清理所有临时文件</div>
         </div>
       </div>
     </div>
@@ -1323,8 +1274,8 @@ export function renderLanding({ version = "", count = null } = {}) {
     <section class="section" id="features">
       <div class="container">
         <div class="section-head">
-          <h2>四条安全底线，敢在生产机上用</h2>
-          <p>把隐蔽配置、弱网续传、失败回滚和双盘空间都做进主流程，不再提心吊胆地拼脚本。</p>
+          <h2>搬 Docker 最怕的 4 件事，全替你兜底</h2>
+          <p>不是简单把文件拷过去，而是把整套运行环境和失败兜底一次性做好。</p>
         </div>
 
         <div class="feats">
@@ -1337,36 +1288,36 @@ export function renderLanding({ version = "", count = null } = {}) {
               <span class="fx-rings" aria-hidden="true"></span>
               <div class="mock">
                 <div class="mock-head">
-                  <span>容器与 Compose 完整还原</span>
-                  <span class="mock-tags"><span>API</span><span>原样重建</span></span>
+                  <span>本次搬家清单</span>
+                  <span class="mock-tags"><span>原样迁移</span></span>
                 </div>
                 <div class="mock-rows">
                   <div class="mock-row">
-                    <div class="mock-main"><span class="mock-title">GPU / 设备与资源限制</span><span class="mock-sub">--gpus、--stop-timeout、健康检查</span></div>
-                    <span class="badge-ok">✓ 保留</span>
+                    <div class="mock-main"><span class="mock-title">容器镜像与原版本</span><span class="mock-sub">新机已有或仓库可拉时自动跳过传大文件</span></div>
+                    <span class="badge-ok">✓ 已包含</span>
                   </div>
                   <div class="mock-row">
-                    <div class="mock-main"><span class="mock-title">自定义网络与固定 IP</span><span class="mock-sub">172.20.0.10 · internal 隔离与别名</span></div>
-                    <span class="badge-ok">✓ 保留</span>
+                    <div class="mock-main"><span class="mock-title">数据库卷与挂载目录</span><span class="mock-sub">文件权限、属主、软硬链接完整保留</span></div>
+                    <span class="badge-ok">✓ 已包含</span>
                   </div>
                   <div class="mock-row">
-                    <div class="mock-main"><span class="mock-title">Compose 项目与外部引用</span><span class="mock-sub">compose.yml、.env 与相对路径文件</span></div>
-                    <span class="badge-ok">✓ 保留</span>
+                    <div class="mock-main"><span class="mock-title">端口、网络与显卡配置</span><span class="mock-sub">自定义网络、固定 IP、环境变量不遗漏</span></div>
+                    <span class="badge-ok">✓ 已包含</span>
                   </div>
                   <div class="mock-row">
-                    <div class="mock-main"><span class="mock-title">容器可写层未挂载改动</span><span class="mock-sub">新增、修改与删除记录一并重放</span></div>
-                    <span class="badge-warm">自动捕获</span>
+                    <div class="mock-main"><span class="mock-title">Compose 与容器内改动</span><span class="mock-sub">compose.yml、.env 和容器内临时修改</span></div>
+                    <span class="badge-warm">自动带走</span>
                   </div>
                 </div>
                 <div class="mock-foot">
-                  <span class="ok-txt">✓ 迁完照常 compose up</span>
-                  <span class="dim-txt">零配置漂移</span>
+                  <span class="ok-txt">✓ 迁完照常 docker compose 管理</span>
+                  <span class="dim-txt">开箱即用</span>
                 </div>
               </div>
             </div>
             <div class="feature-copy">
-              <h3>完整保真，配置零遗漏</h3>
-              <p>直接通过 Docker API 读取与重建容器原始配置，而不是粗糙拼凑命令行参数。GPU、自定义停止超时、固定 IP、匿名卷、Compose 项目以及容器内部未挂载但修改过的文件，全部原样迁到新机。</p>
+              <h3>什么都不丢，迁完直接用</h3>
+              <p>镜像、数据库数据卷、挂载目录、端口、环境变量、自定义网络和 Compose 项目一次打包带走，连你平时进容器里随手改过的文件也不会丢。新服务器不用重新搭环境，迁完直接访问就能用。</p>
             </div>
           </article>
 
@@ -1379,36 +1330,36 @@ export function renderLanding({ version = "", count = null } = {}) {
               <span class="fx-rings" aria-hidden="true"></span>
               <div class="mock">
                 <div class="mock-head">
-                  <span>WAL 事务日志回滚</span>
-                  <span class="mock-tags"><span>fail</span><span>OOM</span><span>断电</span></span>
+                  <span>安全回滚保护</span>
+                  <span class="mock-tags"><span>报错</span><span>断线</span><span>断电</span></span>
                 </div>
                 <div class="mock-rows">
                   <div class="mock-row">
-                    <div class="mock-main"><span class="mock-title strike">port-8090-conflict</span><span class="mock-sub">清理本次新建容器与自定义网络</span></div>
-                    <span class="badge-ok">✓ 已撤销</span>
+                    <div class="mock-main"><span class="mock-title">新机端口被占导致启动失败</span><span class="mock-sub">自动删除本次新建的半成品容器和网络</span></div>
+                    <span class="badge-ok">✓ 已清理</span>
                   </div>
                   <div class="mock-row">
-                    <div class="mock-main"><span class="mock-title strike">replaced-volume-data</span><span class="mock-sub">从已校验备份还原原有数据卷</span></div>
+                    <div class="mock-main"><span class="mock-title">新机原本有同名数据库卷</span><span class="mock-sub">从迁移前自动留存的备份里完整还原</span></div>
                     <span class="badge-ok">✓ 已还原</span>
                   </div>
                   <div class="mock-row">
-                    <div class="mock-main"><span class="mock-title strike">existing-compose-stack</span><span class="mock-sub">被替换的原有服务恢复运行状态</span></div>
+                    <div class="mock-main"><span class="mock-title">新机原本运行中的旧业务</span><span class="mock-sub">自动恢复回迁移前的正常运行状态</span></div>
                     <span class="badge-ok">✓ 已恢复</span>
                   </div>
                   <div class="mock-row">
-                    <div class="mock-main"><span class="mock-title strike">sigkill-mid-restore</span><span class="mock-sub">下次运行自动检测未完成日志并补救</span></div>
-                    <span class="badge-ok">✓ 已接管</span>
+                    <div class="mock-main"><span class="mock-title">中途 SSH 断开或意外断电</span><span class="mock-sub">下次运行自动识别并接着收拾干净</span></div>
+                    <span class="badge-ok">✓ 自动兜底</span>
                   </div>
                 </div>
                 <div class="mock-foot">
-                  <span class="dim-txt">EngineID 绑定防误删</span>
-                  <span class="ok-txt">0 残留 · 回到原样</span>
+                  <span class="dim-txt">先备份、再动手</span>
+                  <span class="ok-txt">绝不留烂摊子</span>
                 </div>
               </div>
             </div>
             <div class="feature-copy">
-              <h3>失败自动回滚，零残留</h3>
-              <p>对新服务器的每一处改动都先落盘写进事务日志。遇到端口冲突、配置报错、按 Ctrl+C，甚至进程被强杀或断电重启，DockHop 都能把本次迁入内容清理干净、把被替换的原有服务和数据放回原处。</p>
+              <h3>失败自动还原，不留残局</h3>
+              <p>最怕迁到一半出错，新服务器被写得一团糟。DockHop 每次改动前都会先备份记录，无论遇到端口冲突、配置报错、手动取消还是意外断电，都会自动把新服务器完完整整恢复成迁移前的样子。</p>
             </div>
           </article>
 
@@ -1421,36 +1372,36 @@ export function renderLanding({ version = "", count = null } = {}) {
               <span class="fx-rings" aria-hidden="true"></span>
               <div class="mock">
                 <div class="mock-head">
-                  <span>端到端加密与流式核验</span>
-                  <span class="mock-tags"><span>TLS</span><span>age</span><span>SHA-256</span></span>
+                  <span>隐私安全与弱网续传</span>
+                  <span class="mock-tags"><span>点对点</span><span>加密</span></span>
                 </div>
                 <div class="mock-rows">
                   <div class="mock-row">
-                    <div class="mock-main"><span class="mock-title">一次性证书指纹绑定</span><span class="mock-sub">拒绝中间人劫持与错误端口连接</span></div>
-                    <span class="badge-ok">✓ 已验证</span>
+                    <div class="mock-main"><span class="mock-title">新旧服务器直接加密传输</span><span class="mock-sub">绝不经过任何第三方中转服务器</span></div>
+                    <span class="badge-ok">✓ 端到端</span>
                   </div>
                   <div class="mock-row">
-                    <div class="mock-main"><span class="mock-title">age 加密 + 自动断点续传</span><span class="mock-sub">跨国或弱网断线后自动从断点继续</span></div>
-                    <span class="badge-ok">✓ 已启用</span>
+                    <div class="mock-main"><span class="mock-title">一次性临时迁移链接</span><span class="mock-sub">迁入成功自动销毁，随时可一键作废</span></div>
+                    <span class="badge-ok">✓ 用完失效</span>
                   </div>
                   <div class="mock-row">
-                    <div class="mock-main"><span class="mock-title">边写盘边算 SHA-256</span><span class="mock-sub">防同密钥文件调包，免大文件二次读盘</span></div>
-                    <span class="badge-ok">✓ 一致</span>
+                    <div class="mock-main"><span class="mock-title">跨国弱网断线自动续传</span><span class="mock-sub">传几个 GB 中途断了自动从断点接着下</span></div>
+                    <span class="badge-ok">✓ 断点续传</span>
                   </div>
                   <div class="mock-row">
-                    <div class="mock-main"><span class="mock-title">卷与目录双端归档清点</span><span class="mock-sub">条目数、字节数与流摘要全程核对</span></div>
-                    <span class="badge-ok">✓ 通过</span>
+                    <div class="mock-main"><span class="mock-title">自动核对文件完整无损</span><span class="mock-sub">确认每个文件一字不差才开始写入</span></div>
+                    <span class="badge-ok">✓ 校验通过</span>
                   </div>
                 </div>
                 <div class="mock-foot">
-                  <span class="ok-txt">✓ 两机直连，绝不经过第三方中转</span>
-                  <span class="dim-txt">用完即毁</span>
+                  <span class="ok-txt">✓ 数据始终只留在你的机器间</span>
+                  <span class="dim-txt">安全放心</span>
                 </div>
               </div>
             </div>
             <div class="feature-copy">
-              <h3>端到端加密与流式校验</h3>
-              <p>数据只在新旧两台服务器之间加密直传，不经过任何中转。传输层采用证书指纹绑定的 HTTPS，迁移包与镜像文件经 age 加密，并在打包、下载、解包写入多道关卡持续核验完整性，断线自动续传。</p>
+              <h3>加密直传，断网也能续</h3>
+              <p>数据只在新旧两台服务器之间点对点加密发送，不经过任何外部服务器。就算跨国线路波动、传几个 GB 半途断线也不用重来，会自动从断点继续下载并核对数据完整，迁完后链接立刻失效。</p>
             </div>
           </article>
 
@@ -1463,36 +1414,36 @@ export function renderLanding({ version = "", count = null } = {}) {
               <span class="fx-rings" aria-hidden="true"></span>
               <div class="mock">
                 <div class="mock-head">
-                  <span>零依赖与双盘自适应</span>
-                  <span class="mock-tags"><span>iStoreOS</span><span>NAS</span><span>VPS</span></span>
+                  <span>软路由 / NAS / VPS 都能用</span>
+                  <span class="mock-tags"><span>免安装</span><span>零残留</span></span>
                 </div>
                 <div class="mock-rows">
                   <div class="mock-row">
-                    <div class="mock-main"><span class="mock-title">静态 Go 单二进制</span><span class="mock-sub">不依赖系统库，不拉取 alpine 镜像</span></div>
-                    <span class="badge-ok">✓ 离线可用</span>
+                    <div class="mock-main"><span class="mock-title">不用装任何额外软件</span><span class="mock-sub">不需要配 SSH，不拉取国外辅助镜像</span></div>
+                    <span class="badge-ok">✓ 国内直跑</span>
                   </div>
                   <div class="mock-row">
-                    <div class="mock-main"><span class="mock-title">系统盘 /root 仅剩 1.2GB</span><span class="mock-sub">默认工作目录装不下，自动探测数据盘</span></div>
-                    <span class="badge-warm">静默切盘</span>
+                    <div class="mock-main"><span class="mock-title">小系统盘自动借用大硬盘</span><span class="mock-sub">系统盘空间不够时自动切到数据盘暂存</span></div>
+                    <span class="badge-warm">自动切盘</span>
                   </div>
                   <div class="mock-row">
-                    <div class="mock-main"><span class="mock-title">/mnt/nvme0n1/.dockhop-work</span><span class="mock-sub">自动借用 Docker 所在大盘暂存 420GB</span></div>
-                    <span class="badge-ok">✓ 空间充足</span>
+                    <div class="mock-main"><span class="mock-title">主流硬件架构全支持</span><span class="mock-sub">x86 云服务器、ARM 软路由与树莓派通用</span></div>
+                    <span class="badge-ok">✓ 全平台</span>
                   </div>
                   <div class="mock-row">
-                    <div class="mock-main"><span class="mock-title">任务结束自动清场</span><span class="mock-sub">自动删除二进制、临时包与空工作目录</span></div>
+                    <div class="mock-main"><span class="mock-title">迁完自动打扫干净</span><span class="mock-sub">自动删除临时包和程序自身，不常驻后台</span></div>
                     <span class="badge-ok">✓ 零残留</span>
                   </div>
                 </div>
                 <div class="mock-foot">
-                  <span class="dim-txt">SHA-256 校验后运行</span>
-                  <span class="ok-txt">不常驻 · 不留垃圾</span>
+                  <span class="dim-txt">Docker 20.10 到最新版均支持</span>
+                  <span class="ok-txt">干净省心</span>
                 </div>
               </div>
             </div>
             <div class="feature-copy">
-              <h3>零依赖、自动切盘与零残留</h3>
-              <p>不安装任何常驻守护进程，也不需要拉取外部辅助镜像，国内机房与离线内网都能顺利运行。遇到软路由、NAS 或双盘 VPS 系统盘偏小时，会自动改用 Docker 所在大容量本地盘暂存，迁移结束自动清场。</p>
+              <h3>软路由和 NAS 也能轻松用</h3>
+              <p>国内服务器自动走国内高速线路，不依赖任何系统库也不需要能连 Docker Hub。遇到软路由、NAS 或双盘 VPS 系统盘太小时，会自动借用 Docker 所在的大硬盘暂存文件，迁完自动清干净。</p>
             </div>
           </article>
         </div>
@@ -1502,39 +1453,39 @@ export function renderLanding({ version = "", count = null } = {}) {
     <section class="section" id="compare">
       <div class="container">
         <div class="section-head">
-          <h2>为什么不自己手动 tar + scp？</h2>
-          <p>单个静态容器手工搬很快，但只要碰上数据库卷、多个 Compose 和跨版本 Docker，坑全藏在切流之后。</p>
+          <h2>自己手动迁 vs 用 DockHop</h2>
+          <p>偶尔搬一个小容器可以手工来，但只要机器上跑着数据库、博客和好几个 Compose 项目，省下的都是通宵排错的时间。</p>
         </div>
 
         <div class="ex-prompt">
-          <div class="ex-prompt-k">真实换机场景</div>
-          <p>把一台运行着 1Panel、Halo、PostgreSQL 和 Nextcloud 的旧服务器（Docker 20.10），零遗漏迁移到另一台新版 Docker 29 服务器，同时尽量缩短业务停机时间。</p>
+          <div class="ex-prompt-k">常见换机场景</div>
+          <p>旧 VPS 或 NAS 上跑着博客、网盘、密码库和数据库，想原封不动搬到新机器上，不想通宵踩坑，也不想网站长时间打不开。</p>
         </div>
         <div class="ex-fork" aria-hidden="true"></div>
 
         <div class="ex-grid">
           <div class="ex-col">
-            <span class="ex-tag old">手动 tar / rsync / docker save</span>
+            <span class="ex-tag old">自己手工打包迁移</span>
             <div class="ex-card">
               <ul class="ex-list">
-                <li><span class="ex-dot bad">×</span><span>容易漏迁匿名卷、自定义网络固定 IP、别名、GPU 与自定义 stop_timeout</span></li>
-                <li><span class="ex-dot bad">×</span><span>容器可写层里临时改过但未挂载出来的文件直接丢失</span></li>
-                <li><span class="ex-dot bad">×</span><span>往往全程停机直到镜像导出与跨机拷贝全部结束</span></li>
-                <li><span class="ex-dot bad">×</span><span>跨国传几个 GB 断线重来，新机已有相同镜像也得傻传一遍</span></li>
-                <li><span class="ex-dot bad">×</span><span>迁到一半遇到端口冲突或磁盘满，新机已改脏只能手工清理</span></li>
+                <li><span class="ex-dot bad">×</span><span>挨个导镜像、打包数据卷、翻找挂载目录和 .env，折腾一两小时</span></li>
+                <li><span class="ex-dot bad">×</span><span>自定义网络、固定 IP、匿名卷或容器里改过的配置经常跑起来才发现丢了</span></li>
+                <li><span class="ex-dot bad">×</span><span>整个搬运期间业务一直停服，跨国传大文件断线一次就要重头再来</span></li>
+                <li><span class="ex-dot bad">×</span><span>新机器万一端口冲突或启动失败，留下一堆半成品只能手工一点点删</span></li>
+                <li><span class="ex-dot bad">×</span><span>新旧机器 Docker 版本跨度一大，经常莫名其妙报错起不来</span></li>
               </ul>
             </div>
           </div>
 
           <div class="ex-col">
-            <span class="ex-tag new">使用 DockHop ${safeVersion}</span>
+            <span class="ex-tag new">用 DockHop 两步搬家</span>
             <div class="ex-card featured">
               <ul class="ex-list">
-                <li><span class="ex-dot good">✓</span><span>直连 Docker API 原样读取重建，保留全部运行参数与网络拓扑</span></li>
-                <li><span class="ex-dot good">✓</span><span>自动捕获容器可写层新增、修改与删除记录并准确还原</span></li>
-                <li><span class="ex-dot good">✓</span><span>仅在打包数据阶段短暂停机数秒，打包完源机立即恢复在线</span></li>
-                <li><span class="ex-dot good">✓</span><span>自动跳过新机已有或可按摘要拉取的镜像，大文件断线自动续传</span></li>
-                <li><span class="ex-dot good">✓</span><span>每步写入 WAL 事务日志，任何异常自动回滚到迁入前原样</span></li>
+                <li><span class="ex-dot good">✓</span><span>一条命令交互勾选，容器、数据卷、目录、网络与 Compose 一次全搬走</span></li>
+                <li><span class="ex-dot good">✓</span><span>容器里未挂载的临时修改与全部运行参数原样还原，迁完直接能访问</span></li>
+                <li><span class="ex-dot good">✓</span><span>只在打包数据时短暂停几秒，打包完旧机器马上恢复正常访问</span></li>
+                <li><span class="ex-dot good">✓</span><span>新机已有的镜像自动跳过不重传，大文件断线自动从断点接着下</span></li>
+                <li><span class="ex-dot good">✓</span><span>任何一步出错自动回滚还原，新旧服务器跨版本迁移一样稳妥</span></li>
               </ul>
             </div>
           </div>
@@ -1545,18 +1496,18 @@ export function renderLanding({ version = "", count = null } = {}) {
     <section class="section" id="install">
       <div class="container">
         <div class="section-head">
-          <h2>一条命令开跑，21 场景真机验收</h2>
-          <p>按需切换常用参数；每次发版都在两台真实 Docker 宿主机上自动验收后才对外发布。</p>
+          <h2>复制这一行，马上开始搬家</h2>
+          <p>平时直接用默认交互向导就够了；有换端口、走内网或只搬单个服务的需求，也可以直接加参数。</p>
         </div>
 
         <div class="install-card">
-          <div class="tabs" role="tablist" aria-label="选择常用运行方式">
-            <button class="tab" role="tab" aria-selected="true" data-cmd="basic" type="button">两步交互迁移</button>
-            <button class="tab" role="tab" aria-selected="false" data-cmd="port" type="button">自定义端口 / 内网</button>
-            <button class="tab" role="tab" aria-selected="false" data-cmd="auto" type="button">指定服务 / 自动确认</button>
-            <button class="tab" role="tab" aria-selected="false" data-cmd="audit" type="button">先审查引导脚本</button>
+          <div class="tabs" role="tablist" aria-label="选择使用场景">
+            <button class="tab" role="tab" aria-selected="true" data-cmd="basic" type="button">最常用：两步交互搬家</button>
+            <button class="tab" role="tab" aria-selected="false" data-cmd="port" type="button">换一个放行端口</button>
+            <button class="tab" role="tab" aria-selected="false" data-cmd="lan" type="button">局域网 / 内网高速传</button>
+            <button class="tab" role="tab" aria-selected="false" data-cmd="pick" type="button">只搬指定一两个服务</button>
           </div>
-          <p class="install-note" id="cmdNote">在旧服务器选 <code>[1] 迁出</code>，在新服务器跑同一条命令选 <code>[2] 迁入</code> 粘贴链接即可。</p>
+          <p class="install-note" id="cmdNote">旧服务器运行后选 <code>[1] 迁出</code>，新服务器跑同一条命令选 <code>[2] 迁入</code> 粘贴链接，全程中文提示跟着走。</p>
           <div class="install-bar">
             <code id="cmdText"><span class="cmd-dollar">$</span>bash &lt;(curl -fsSL https://dockhop.run)</code>
             <button class="copy-ico" id="cmdCopyBtn" type="button" data-copy="bash <(curl -fsSL https://dockhop.run)" aria-label="复制当前命令">${copyIconSVG}</button>
@@ -1565,33 +1516,31 @@ export function renderLanding({ version = "", count = null } = {}) {
 
         <div class="cells ci-bento">
           <div class="cell">
-            <h3>持续验收的真实应用与边界场景</h3>
-            <p>涵盖多容器数据库依赖、跨项目共享网络、单服务 Compose、离线无仓库与特殊文件权限。</p>
+            <h3>主流常见应用均已双机实测跑通</h3>
+            <p>不只是简单容器——带数据库依赖、跨项目共享网络、面板安装的多容器应用，每次更新前都会在真实双机环境逐一实测。</p>
             <div class="pills">
               <span class="pill">WordPress</span>
               <span class="pill">Nextcloud</span>
-              <span class="pill">Gitea</span>
-              <span class="pill">Vaultwarden</span>
-              <span class="pill">Uptime Kuma</span>
+              <span class="pill">1Panel</span>
               <span class="pill">Halo</span>
+              <span class="pill">Vaultwarden</span>
+              <span class="pill">Gitea</span>
+              <span class="pill">Uptime Kuma</span>
               <span class="pill">Memos</span>
-              <span class="pill">1Panel 共享网络</span>
-              <span class="pill">离线无仓库</span>
-              <span class="pill">Digest 镜像</span>
-              <span class="pill">硬链接 / ACL / 稀疏文件</span>
+              <span class="pill">MySQL / PostgreSQL</span>
+              <span class="pill">Redis</span>
             </div>
           </div>
           <div class="cell">
-            <h3>跨 Docker 版本双向兼容矩阵</h3>
-            <p>覆盖 Docker 29 默认 containerd 镜像存储带来的导出格式与差异层变化。</p>
+            <h3>老机器升级新机器，跨版本一样稳</h3>
+            <p>支持从几年前的老版 Docker 直接迁到最新版，也支持从新版迁回老版，换系统升级更省心。</p>
             <div class="pills">
-              <span class="pill mono">20.10 → 29</span>
-              <span class="pill mono">29 → 20.10</span>
-              <span class="pill mono">20.10 → 27.5</span>
-              <span class="pill mono">27.5 → 20.10</span>
-              <span class="pill mono">29 → 29 (containerd)</span>
+              <span class="pill mono">Docker 20.10 → 29</span>
+              <span class="pill mono">Docker 29 → 20.10</span>
+              <span class="pill mono">20.10 ↔ 27.5</span>
+              <span class="pill">x86_64 / ARM64 / ARMv7</span>
             </div>
-            <a class="ci-more" href="${APPS_CI_URL}" target="_blank" rel="noopener">查看 GitHub Actions 实时验收记录 →</a>
+            <a class="ci-more" href="${APPS_CI_URL}" target="_blank" rel="noopener">查看每次发版的真实双机测试记录 →</a>
           </div>
         </div>
       </div>
@@ -1600,33 +1549,33 @@ export function renderLanding({ version = "", count = null } = {}) {
     <section class="section" id="faq">
       <div class="container">
         <div class="section-head">
-          <h2>常见问题</h2>
+          <h2>你可能还关心这些</h2>
         </div>
 
         <div class="cells faq-cells">
           <div class="cell faq-cell">
-            <h3>新服务器连不上旧服务器怎么办？</h3>
-            <p>绝大多数情况是旧服务器未放行入站端口（默认 TCP <code>8080</code>）。在云安全组和防火墙放行端口，或使用 <code>out --port 9000</code> 换端口；NAT 或内网直连可加 <code>out --host 目标IP</code>。</p>
+            <h3>新机器连不上旧机器怎么办？</h3>
+            <p>多半是旧机器的防火墙或云安全组没放行 TCP <code>8080</code> 端口。放行后在新机器重新粘贴链接就行，也可以加 <code>out --port 9000</code> 换一个已放行的端口重新迁出。</p>
           </div>
           <div class="cell faq-cell">
-            <h3>旧服务器会停机多久？</h3>
-            <p>只在打包数据卷与挂载目录时短暂停机，打包完立刻恢复在线——小服务不到 1 秒，几百 MB 数据库约几十秒。导出镜像与跨机传输期间源机照常提供服务。</p>
+            <h3>搬家过程中，我的网站要停多久？</h3>
+            <p>只在打包数据的那一小会儿暂停——小服务不到 1 秒，几百 MB 数据库约几十秒，打包完旧机器立刻恢复访问。后面导出镜像和跨机传输期间，网站照常能打开。</p>
           </div>
           <div class="cell faq-cell">
-            <h3>系统盘很小（软路由 / NAS / 双盘 VPS）行吗？</h3>
-            <p>可以。两端都会提前核算空间；当默认系统盘空间不足、而 Docker 数据目录位于另一块更大的本地盘时，会自动静默切盘暂存并自动清理，也可通过 <code>DOCKHOP_HOME</code> 手动指定。</p>
+            <h3>旧机器里的原数据会被删掉或弄坏吗？</h3>
+            <p>不会。旧服务器全程只读打包，绝不删改你原有的容器和数据。就算迁到一半不想迁了，旧服务器里的服务也完好无损，照常运行。</p>
           </div>
           <div class="cell faq-cell">
-            <h3>入口命令 <code>curl | bash</code> 安全吗？</h3>
-            <p>引导脚本 <a href="/run.sh">/run.sh</a> 全文公开，且固定内嵌各架构二进制的 SHA-256 校验值，校验通过才运行、结束即删。也可直接从 GitHub Releases 下载并自行核对 <code>SHA256SUMS</code>。</p>
+            <h3>软路由、NAS 或小系统盘 VPS 能用吗？</h3>
+            <p>可以。系统盘空间不够时，DockHop 会自动借用你 Docker 所在的大容量硬盘来做临时打包，迁完自动删掉临时文件，不占硬盘空间。</p>
           </div>
           <div class="cell faq-cell">
-            <h3>会上传我的服务器或业务数据吗？</h3>
-            <p>绝不会。迁移数据只在你的两台服务器间加密直传。迁入成功仅向 <code>dockhop.run</code> 发一条空计数请求；失败日志上传默认关闭且深度脱敏。设 <code>DOCKHOP_NO_STATS=1</code> 可彻底关闭统计。</p>
+            <h3>数据安全吗？会不会传到别人服务器上？</h3>
+            <p>完全不会。所有数据只在新旧两台服务器之间加密直传，不经任何中转服务器；迁完链接立刻作废。入口脚本 <a href="/run.sh">run.sh</a> 也完全公开，可随时查看。</p>
           </div>
           <div class="cell faq-cell">
-            <h3>支持哪些系统与架构？</h3>
-            <p>支持 Linux <code>x86_64</code>、<code>arm64</code> 与 <code>armv7</code>，要求 Docker <code>20.10+</code> 与 root 权限；国内服务器自动优先走 Gitee 镜像下载程序，海外自动走 GitHub。</p>
+            <h3>完全免费吗？需要提前装什么软件？</h3>
+            <p>完全免费开源（GPL-3.0）。只要两台 Linux 服务器装好了 Docker，用 root 权限运行上面那一行命令就行，不需要提前装任何依赖，用完自动清理。</p>
           </div>
         </div>
       </div>
@@ -1637,8 +1586,8 @@ export function renderLanding({ version = "", count = null } = {}) {
     <div class="footer-inner">
       <div class="foot-top">
         <div class="foot-cta">
-          <h2>两步迁走 Docker</h2>
-          <p>在旧服务器和新服务器终端里运行同一条命令。</p>
+          <h2>换机搬 Docker，<br>其实就这么简单</h2>
+          <p>在旧机和新机的终端里运行同一条命令即可开始。</p>
           <div class="cmd-cream">
             <code><span class="cmd-dollar">$</span>bash &lt;(curl -fsSL https://dockhop.run)</code>
             <button class="copy-ico" type="button" data-copy="bash <(curl -fsSL https://dockhop.run)" aria-label="复制运行命令">${copyIconSVG}</button>
@@ -1646,29 +1595,29 @@ export function renderLanding({ version = "", count = null } = {}) {
         </div>
 
         <div class="foot-col">
-          <h3>文档与脚本</h3>
+          <h3>使用与文档</h3>
           <ul>
-            <li><a href="/run.sh">审查引导脚本 run.sh</a></li>
-            <li><a href="${REPO_URL}#readme" target="_blank" rel="noopener">中文使用文档</a></li>
+            <li><a href="${REPO_URL}#readme" target="_blank" rel="noopener">完整使用文档</a></li>
+            <li><a href="${CHANGELOG_URL}" target="_blank" rel="noopener">版本更新记录</a></li>
             <li><a href="${README_EN_URL}" target="_blank" rel="noopener">English README</a></li>
-            <li><a href="${CHANGELOG_URL}" target="_blank" rel="noopener">设计改动记录</a></li>
+            <li><a href="/run.sh">查看入口脚本 run.sh</a></li>
           </ul>
         </div>
 
         <div class="foot-col">
-          <h3>项目</h3>
+          <h3>开源项目</h3>
           <ul>
             <li><a href="${REPO_URL}" target="_blank" rel="noopener">GitHub 仓库</a></li>
             <li><a href="${GITEE_URL}" target="_blank" rel="noopener">Gitee 国内镜像</a></li>
-            <li><a href="${APPS_CI_URL}" target="_blank" rel="noopener">21 场景 CI 验收</a></li>
-            <li><a href="${ISSUES_URL}" target="_blank" rel="noopener">反馈问题</a></li>
+            <li><a href="${APPS_CI_URL}" target="_blank" rel="noopener">双机测试记录</a></li>
+            <li><a href="${ISSUES_URL}" target="_blank" rel="noopener">提建议 / 反馈问题</a></li>
           </ul>
         </div>
       </div>
 
       <div class="foot-bar">
-        <span>DockHop ${safeVersion} · 用 Go 编写的零依赖 Docker 迁移工具</span>
-        <span>GPL-3.0 开源许可证${hasCount ? ` · 累计完成 ${countText}迁移` : ""}</span>
+        <span>DockHop ${safeVersion} · 免费开源的 Linux Docker 搬家工具</span>
+        <span>GPL-3.0 开源许可证</span>
       </div>
     </div>
 
@@ -1685,12 +1634,12 @@ export function renderLanding({ version = "", count = null } = {}) {
 
       /* 悬浮顶栏：根据当前所处深色/浅色区块实时切换毛玻璃配色 */
       var nav = document.getElementById("topNav");
-      var horizon = document.querySelector(".work-frame");
+      var hero = document.getElementById("hero");
       var footer = document.getElementById("siteFooter");
       function syncNavTheme() {
-        if (!nav || !horizon) return;
+        if (!nav || !hero) return;
         var navMid = 43;
-        var overHero = horizon.getBoundingClientRect().top > navMid;
+        var overHero = hero.getBoundingClientRect().bottom > navMid + 24;
         var overFooter = footer ? footer.getBoundingClientRect().top <= navMid : false;
         nav.classList.toggle("on-light", !overHero && !overFooter);
       }
@@ -1698,40 +1647,40 @@ export function renderLanding({ version = "", count = null } = {}) {
       window.addEventListener("resize", syncNavTheme, { passive: true });
       syncNavTheme();
 
-      /* 双机迁移阶段切换 */
+      /* 双机迁移过程演示 */
       var stages = {
         pack: {
-          caption: "只在打包数据时短暂停机，打包完源机立即恢复运行，导出镜像与传输不影响线上服务。",
+          caption: "旧服务器只在打包数据时短暂暂停几秒，打完包立刻恢复访问，不影响线上业务。",
           tag: "准备就绪",
           mode: "",
           old: [
             "<span class='t-dim'>$ bash &lt;(curl -fsSL https://dockhop.run)</span>",
             "<span class='t-accent'>[1] 迁出</span>（在这台服务器上打包）",
             "",
-            "[1/6] 检查环境 <span class='t-ok'>✓</span> Docker 27.5 · Compose v2.32",
-            "[2/6] 选择要迁移的服务 <span class='t-ok'>✓</span> halo, postgres",
-            "[3/6] 读取配置 <span class='t-ok'>✓</span> 2 个容器 · 需要约 1.2GB",
-            "[4/6] 停机打包数据 <span class='t-ok'>✓</span> 停机 8 秒（已恢复运行）",
+            "[1/6] 检查环境 <span class='t-ok'>✓</span> Docker 27.5 · Compose v2",
+            "[2/6] 选择要搬的服务 <span class='t-ok'>✓</span> halo, postgres",
+            "[3/6] 核算空间与配置 <span class='t-ok'>✓</span> 2 个容器 · 约 1.2GB",
+            "[4/6] 停机打包数据 <span class='t-ok'>✓</span> 仅停机 8 秒（已恢复运行）",
             "[5/6] 打包镜像 · 2/2 halo:2.20 <span class='t-ok'>✓</span> 2 个镜像",
             "[6/6] 启动下载服务 <span class='t-accent'>● 等待新服务器连接</span>"
           ].join("\\n"),
           target: [
-            "<span class='t-dim'># 在新服务器上执行同一条命令</span>",
+            "<span class='t-dim'># 登录新服务器，运行同一条命令</span>",
             "<span class='t-dim'>$ bash &lt;(curl -fsSL https://dockhop.run)</span>",
             "",
-            "<span class='t-dim'>等待旧服务器生成一次性加密迁移链接…</span>",
+            "<span class='t-dim'>旧服务器打包完会给出一条临时加密链接，</span>",
+            "<span class='t-dim'>复制到新服务器里粘贴即可自动开始搬家。</span>",
             "",
-            "<span class='t-dim'>链接包含证书指纹与 age 解密密钥，</span>",
-            "<span class='t-dim'>迁入成功或按 Esc 后立即失效。</span>"
+            "<span class='t-dim'>迁完后链接自动失效，不用担心泄露。</span>"
           ].join("\\n")
         },
         transfer: {
-          caption: "证书指纹绑定 HTTPS + age 流加密直传，弱网中断自动续传，边写盘边计算 SHA-256。",
-          tag: "HTTPS + age",
+          caption: "新旧两台服务器点对点加密直传，不经任何中转；传大文件断网自动续传，新机已有的镜像自动跳过。",
+          tag: "加密直传",
           mode: "",
           old: [
             "[6/6] 启动下载服务",
-            "  迁移链接：<span class='t-peach'>https://203.0.113.10:8080/a9f3…#AGE1…</span>",
+            "  迁移链接：<span class='t-peach'>https://203.0.113.10:8080/a9f3…#密钥</span>",
             "",
             "  <span class='t-accent'>⚠ 请保持窗口开着，迁入成功后自动结束</span>",
             "",
@@ -1740,54 +1689,54 @@ export function renderLanding({ version = "", count = null } = {}) {
           ].join("\\n"),
           target: [
             "<span class='t-accent'>[2] 迁入</span>（从旧服务器恢复到这台机器）",
-            "粘贴迁移链接：<span class='t-peach'>https://203.0.113.10:8080/a9f3…#AGE1…</span>",
+            "粘贴迁移链接：<span class='t-peach'>https://203.0.113.10:8080/a9f3…#密钥</span>",
             "",
-            "[1/6] 检查环境 <span class='t-ok'>✓</span> Docker 29.2 · Compose v2.34",
-            "[2/6] 迁入前检查 <span class='t-ok'>✓</span> 空间、端口与网络无冲突",
-            "  <span class='t-dim'>postgres:16 可按摘要直接拉取，跳过传输</span>",
+            "[1/6] 检查环境 <span class='t-ok'>✓</span> Docker 29.2 · Compose v2",
+            "[2/6] 迁入前检查 <span class='t-ok'>✓</span> 空间与端口无冲突",
+            "  <span class='t-dim'>postgres:16 可直接从仓库拉取，跳过传输</span>",
             "[3/6] 下载迁移包 █████████░░░ 72% · 68MB/s"
           ].join("\\n")
         },
         restore: {
-          caption: "解包核验全部归档摘要后才开始改动目标机；按 depends_on 顺序拉起并验活，旧机自动收尾。",
-          tag: "已核验提交",
+          caption: "确认数据完好无损后自动恢复卷和目录，按依赖顺序拉起所有容器；两边自动清理临时文件。",
+          tag: "搬家完成",
           mode: "",
           old: [
             "[6/6] 启动下载服务 <span class='t-ok'>✓</span> 新服务器已迁入成功",
             "",
             "<span class='t-ok'>✅ 迁出完成</span>",
-            "  下载服务已关闭，迁移链接已失效",
-            "  已自动清理临时打包文件与程序自身",
-            "  源服务器停机耗时：8 秒（全部容器正常）"
+            "  临时链接已自动作废",
+            "  已自动清理临时文件与程序自身",
+            "  旧服务器数据完好，业务正常运行中"
           ].join("\\n"),
           target: [
-            "[3/6] 下载迁移包 <span class='t-ok'>✓</span> 1.2GB · 校验通过",
-            "[4/6] 加载镜像 <span class='t-ok'>✓</span> 2 个镜像（1 个仓库直拉）",
-            "[5/6] 恢复数据 <span class='t-ok'>✓</span> 1 卷 · 1 目录 · 4,812 文件核对一致",
-            "[6/6] 启动服务 <span class='t-ok'>✓</span> postgres → halo 均健康运行",
+            "[3/6] 下载迁移包 <span class='t-ok'>✓</span> 1.2GB · 校验完整",
+            "[4/6] 加载镜像 <span class='t-ok'>✓</span> 2 个镜像已就位",
+            "[5/6] 恢复数据 <span class='t-ok'>✓</span> 数据卷与目录已原样还原",
+            "[6/6] 启动服务 <span class='t-ok'>✓</span> postgres → halo 运行正常",
             "",
-            "<span class='t-ok'>✅ 迁入成功</span>（已自动清理临时文件）"
+            "<span class='t-ok'>✅ 迁入成功</span>（已自动清理所有临时文件）"
           ].join("\\n")
         },
         rollback: {
-          caption: "即使最后一步启动容器失败，WAL 事务日志也会自动清理本次改动并还原旧服务，新机不留残局。",
-          tag: "触发回滚",
+          caption: "万一最后一步发现端口被占或启动报错，新服务器会自动撤回所有改动、还原原有服务，绝不留烂摊子。",
+          tag: "自动还原",
           mode: "rollback",
           old: [
             "[6/6] 启动下载服务",
             "  <span class='t-accent'>! 新服务器迁入失败：端口 8090 被占用</span>",
             "",
             "  这里继续保持等待：",
-            "  在新服务器处理好端口冲突后，",
-            "  用同一条链接重跑迁入即可（免重新下载）。"
+            "  在新服务器腾出端口后，用同一条链接",
+            "  重跑一次迁入就行（已下好的包不用重下）。"
           ].join("\\n"),
           target: [
-            "[5/6] 恢复数据 <span class='t-ok'>✓</span> 已先备份原有数据卷与容器",
-            "[6/6] 启动服务 <span class='t-err'>✗</span> halo 启动失败：TCP 8090 已占用",
+            "[5/6] 恢复数据 <span class='t-ok'>✓</span> 改动前已自动备份原有服务",
+            "[6/6] 启动服务 <span class='t-err'>✗</span> halo 启动失败：8090 端口已被占用",
             "",
-            "<span class='t-accent'>正在按 WAL 事务日志自动回滚…</span>",
-            "  <span class='t-ok'>✓</span> 删除本次新建容器、网络与数据",
-            "  <span class='t-ok'>✓</span> 还原被替换的原有服务与数据卷",
+            "<span class='t-accent'>正在自动还原新服务器…</span>",
+            "  <span class='t-ok'>✓</span> 删除本次新建的容器、网络与数据",
+            "  <span class='t-ok'>✓</span> 放回被替换的原有服务与数据卷",
             "",
             "<span class='t-err'>✗ 迁入失败，新服务器已完整回到迁入前原样</span>"
           ].join("\\n")
@@ -1818,23 +1767,23 @@ export function renderLanding({ version = "", count = null } = {}) {
       });
       showStage("pack");
 
-      /* 常用命令 Tab 切换 */
+      /* 常用命令切换 */
       var cmds = {
         basic: {
-          note: "在旧服务器选 <code>[1] 迁出</code>，在新服务器跑同一条命令选 <code>[2] 迁入</code> 粘贴链接即可。",
+          note: "旧服务器运行后选 <code>[1] 迁出</code>，新服务器跑同一条命令选 <code>[2] 迁入</code> 粘贴链接，全程中文提示跟着走。",
           cmd: "bash <(curl -fsSL https://dockhop.run)"
         },
         port: {
-          note: "安全组只放行特定端口，或两台机器在同一内网时，通过 <code>--port</code> 与 <code>--host</code> 指定直连地址。",
-          cmd: "bash <(curl -fsSL https://dockhop.run) out --port 9000 --host 10.0.0.2"
+          note: "云服务器安全组没开默认 <code>8080</code> 端口时，用 <code>--port</code> 换成你已放行的任意端口。",
+          cmd: "bash <(curl -fsSL https://dockhop.run) out --port 9000"
         },
-        auto: {
-          note: "用 <code>--include</code> 跳过选择菜单，或在目标机用 <code>--yes</code> 自动按推荐策略处理常规预检项。",
+        lan: {
+          note: "同机房或局域网 NAS 之间换机，用 <code>--host</code> 指定内网 IP，直接跑满内网高速带宽。",
+          cmd: "bash <(curl -fsSL https://dockhop.run) out --host 10.0.0.2"
+        },
+        pick: {
+          note: "不想整机全搬，用 <code>--include</code> 直接指定要搬走的容器名或 Compose 项目名。",
           cmd: "bash <(curl -fsSL https://dockhop.run) out --include halo,postgres"
-        },
-        audit: {
-          note: "想先完整阅读脚本和内嵌 SHA-256 校验值再运行，可直接拉取 <code>/run.sh</code> 审查。",
-          cmd: "curl -fsSL https://dockhop.run/run.sh | less"
         }
       };
       var cmdNote = document.getElementById("cmdNote");
