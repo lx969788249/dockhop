@@ -191,9 +191,8 @@ export function renderLanding({ version = "" } = {}) {
       position: absolute;
       inset: 0;
       pointer-events: none;
-      opacity: 0.2;
+      opacity: 0.08;
       background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.55'/%3E%3C/svg%3E");
-      mix-blend-mode: overlay;
     }
     .hero-inner {
       position: relative;
@@ -320,10 +319,8 @@ export function renderLanding({ version = "" } = {}) {
       gap: 4px;
       padding: 4px;
       border-radius: 13px;
-      background: rgba(255, 246, 239, 0.46);
-      backdrop-filter: blur(12px);
-      -webkit-backdrop-filter: blur(12px);
-      box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.48), 0 10px 26px -14px rgba(80, 30, 5, 0.3);
+      background: rgba(255, 244, 235, 0.44);
+      box-shadow: inset 0 1px rgba(255, 255, 255, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.46), 0 10px 26px -14px rgba(80, 30, 5, 0.3);
     }
     .stage-tab {
       height: 36px;
@@ -356,9 +353,7 @@ export function renderLanding({ version = "" } = {}) {
       margin: 0 auto;
       padding: 10px;
       border-radius: 26px;
-      background: rgba(255, 255, 255, 0.62);
-      backdrop-filter: blur(16px);
-      -webkit-backdrop-filter: blur(16px);
+      background: rgba(255, 250, 245, 0.72);
       box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.8), 0 1px 2px rgba(20, 10, 5, 0.06), 0 40px 90px -40px rgba(120, 40, 5, 0.48);
     }
     .work-stage {
@@ -367,6 +362,7 @@ export function renderLanding({ version = "" } = {}) {
       color: #fff6ef;
       padding: 20px;
       text-align: left;
+      contain: layout paint;
       box-shadow: inset 0 1px rgba(255, 240, 228, 0.08);
     }
     .stage-meta {
