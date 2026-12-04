@@ -1,8 +1,8 @@
 // dockhop.run：一行命令 bash <(curl -fsSL https://dockhop.run) 用的短地址。
 //
 // curl、wget 来访问时，直接返回仓库 main 分支上的 run.sh（在 Cloudflare 上缓存 5 分钟），并填上
-// 成功完成迁移的次数和先从哪里下载程序；浏览器来访问时，跳到 GitHub 上的项目页。程序本身由 run.sh
-// 从 Gitee 或 GitHub 下载，不经过这里。
+// 成功完成迁移的次数和先从哪里下载程序；浏览器访问首页时返回项目介绍落地页（访问 /run.sh 仍可
+// 查看完整引导脚本）。程序本身由 run.sh 从 Gitee 或 GitHub 下载，不经过这里。
 //
 // /count 是成功完成迁移的次数：程序开头的菜单显示它（通过一行命令运行时用 run.sh 里填好的，直接
 // 运行程序时来这里读）；迁入成功时程序发一个空的 POST，次数加 1。
@@ -10,6 +10,8 @@
 // {"point":"in:start"}，只认固定代号，不含任何服务器信息），failed 和对应错误点计数各加 1。
 // /report 仅在用户于交互终端明确输入 y 同意后，接收经过深度脱敏的错误日志，返回短编号并存入 D1
 //（不对外提供任何读取接口，仅开发者通过 D1 查询，且自动清理旧记录）。
+
+import { renderLanding } from "./landing.js";
 
 const SCRIPT = "https://raw.githubusercontent.com/lx969788249/dockhop/main/run.sh";
 const REPO = "https://github.com/lx969788249/dockhop";
@@ -74,7 +76,7 @@ export default {
       return cli ? text("没有这个地址\n", 404) : Response.redirect(REPO, 302);
     }
     if (url.pathname === "/" && !cli) {
-      return Response.redirect(REPO, 302);
+      return serveLanding(env);
     }
     // 次数和脚本一起读，填进脚本里预留的 COUNT="" 这一行，程序开头的菜单直接显示，不用再来问
     // 一次（从国内访问这里常常要好几秒）。1 秒内读不到就不填，程序会自己再读。
@@ -101,6 +103,7 @@ export default {
       headers: {
         "content-type": "text/plain; charset=utf-8",
         "cache-control": "public, max-age=300",
+        "vary": "User-Agent",
         "x-content-type-options": "nosniff",
       },
     });
@@ -114,6 +117,40 @@ export default {
     await task;
   },
 };
+
+// serveLanding 为浏览器访问 https://dockhop.run 返回零外部依赖的落地页，并顺带填入缓存的最新版本与累计成功迁移次数。
+async function serveLanding(env) {
+  const [version, n] = await Promise.all([
+    within(readLatestVersion(), 800),
+    within(readCount(env), 800),
+  ]);
+  return new Response(renderLanding({ version: version ?? "", count: n }), {
+    status: 200,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "public, max-age=300",
+      "vary": "User-Agent",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      "content-security-policy":
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    },
+  });
+}
+
+async function readLatestVersion() {
+  try {
+    const resp = await fetch(SCRIPT, { cf: { cacheTtl: 300, cacheEverything: true } });
+    if (!resp.ok) {
+      await resp.body?.cancel();
+      return "";
+    }
+    const text = await resp.text();
+    return text.match(/^VERSION="([^"]+)"$/m)?.[1] ?? "";
+  } catch {
+    return "";
+  }
+}
 
 // count 读出或增加成功完成迁移的次数。出了问题（例如免费额度用完）返回 503，程序会当作
 // 读不到：菜单里不显示这一行，迁移照常进行。

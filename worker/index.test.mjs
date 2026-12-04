@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import worker from "./src/index.js";
+import { renderLanding } from "./src/landing.js";
 
 function fakeEnv({ limitOK = true, hasNewTables = true, hasFailedCol = true, hasCounterRow = true, dbDown = false } = {}) {
   const state = {
@@ -374,4 +375,55 @@ test("v1.1.2 schema upgraded via migrate.sql passes /health and records both /co
   const row = db.prepare("SELECT n, failed FROM counter").get();
   assert.equal(row.n, 6);
   assert.equal(row.failed, 1);
+});
+
+test("Browser GET / serves landing page with live version & count, while CLI GET / and /run.sh still return run.sh", async () => {
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response('#!/usr/bin/env bash\nVERSION="1.3.9"\nCOUNT=""\nPREFER=""\necho ok\n', { status: 200 });
+  try {
+    const { env } = fakeEnv();
+    const browserRes = await worker.fetch(
+      new Request("https://dockhop.run/", {
+        headers: { "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
+      }),
+      env
+    );
+    assert.equal(browserRes.status, 200);
+    assert.match(browserRes.headers.get("content-type"), /^text\/html/);
+    assert.equal(browserRes.headers.get("vary"), "User-Agent");
+    assert.ok(browserRes.headers.get("content-security-policy")?.includes("default-src 'none'"));
+    const html = await browserRes.text();
+    assert.ok(html.includes("v1.3.9"));
+    assert.ok(html.includes("7 次"));
+    assert.ok(html.includes("bash &lt;(curl -fsSL https://dockhop.run)"));
+
+    // CLI 访问 / 照旧返回 run.sh 并填入 COUNT
+    const cliRes = await worker.fetch(
+      new Request("https://dockhop.run/", { headers: { "user-agent": "curl/8.7.1" } }),
+      env
+    );
+    assert.equal(cliRes.status, 200);
+    assert.match(cliRes.headers.get("content-type"), /^text\/plain/);
+    assert.equal(cliRes.headers.get("vary"), "User-Agent");
+    const script = await cliRes.text();
+    assert.ok(script.includes('COUNT="7"'));
+
+    // 浏览器访问 /run.sh 可直接审查原脚本
+    const viewScript = await worker.fetch(
+      new Request("https://dockhop.run/run.sh", { headers: { "user-agent": "Mozilla/5.0" } }),
+      env
+    );
+    assert.equal(viewScript.status, 200);
+    assert.match(viewScript.headers.get("content-type"), /^text\/plain/);
+    assert.ok((await viewScript.text()).includes('VERSION="1.3.9"'));
+
+    // 异常版本号绝不被注入到 HTML
+    const sanitized = renderLanding({ version: '1.0"<script>alert(1)</script>', count: 0 });
+    assert.ok(!sanitized.includes("<script>alert(1)"));
+    assert.ok(sanitized.includes("最新版"));
+    assert.ok(!sanitized.includes("累计成功迁移"));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
