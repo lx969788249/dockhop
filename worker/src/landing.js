@@ -172,17 +172,19 @@ export function renderLanding({ version = "" } = {}) {
     /* 落日炽橙 Hero */
     .hero-wrap {
       position: relative;
-      padding: 132px 24px 0;
+      padding: 132px 24px 64px;
       background:
-        radial-gradient(110% 62% at 50% 72%, rgba(255, 122, 46, 0.56), transparent 64%),
+        linear-gradient(180deg, rgba(248, 244, 238, 0) 68%, rgba(248, 244, 238, 0.72) 84%, #f8f4ee 95%, #f8f4ee 100%),
+        radial-gradient(105% 48% at 50% 60%, rgba(255, 122, 46, 0.54), transparent 66%),
         linear-gradient(180deg,
           #140a05 0%,
           #1d0d06 20%,
-          #4b1705 44%,
-          #b83509 62%,
-          #ff5b14 73%,
-          #ff8238 82%,
-          #ffc9a3 91%,
+          #4b1705 42%,
+          #b83509 58%,
+          #ff5b14 69%,
+          #ff8e47 78%,
+          #ffd3b3 87%,
+          #f8f4ee 95%,
           #f8f4ee 100%
         );
       overflow: hidden;
@@ -193,6 +195,8 @@ export function renderLanding({ version = "" } = {}) {
       pointer-events: none;
       opacity: 0.08;
       background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.55'/%3E%3C/svg%3E");
+      -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 66%, transparent 92%);
+      mask-image: linear-gradient(180deg, #000 0%, #000 66%, transparent 92%);
     }
     .hero-inner {
       position: relative;
@@ -508,7 +512,7 @@ export function renderLanding({ version = "" } = {}) {
       padding: 24px 26px;
     }
     .metrics-strip {
-      padding-top: 52px;
+      padding-top: 0;
     }
     .metrics-cells {
       grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1120,7 +1124,7 @@ export function renderLanding({ version = "" } = {}) {
     }
     @media (max-width: 560px) {
       .container, .container-wide { width: calc(100% - 32px); }
-      .hero-wrap { padding: 108px 16px 0; }
+      .hero-wrap { padding: 108px 16px 48px; }
       .hero-pill { font-size: 12.2px; padding: 5px 12px 5px 6px; }
       .hero-actions { flex-direction: column; width: 100%; }
       .cmd-pill {
@@ -1624,7 +1628,7 @@ export function renderLanding({ version = "" } = {}) {
       function syncNavTheme() {
         if (!nav || !hero) return;
         var navMid = 43;
-        var overHero = hero.getBoundingClientRect().bottom > navMid + 24;
+        var overHero = hero.getBoundingClientRect().bottom > navMid + 76;
         var overFooter = footer ? footer.getBoundingClientRect().top <= navMid : false;
         nav.classList.toggle("on-light", !overHero && !overFooter);
       }
