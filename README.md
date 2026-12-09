@@ -1,19 +1,22 @@
 <div align="center">
 
+<a href="https://dockhop.run">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.png">
   <img alt="DockHop" src="docs/images/logo-light.png" width="420">
 </picture>
+</a>
 
 **只需两步，把整个 Docker 服务安全、完整地搬到新服务器**
 
+[![官网](https://img.shields.io/badge/Website-dockhop.run-ff5b14?style=flat)](https://dockhop.run)
 [![CI](https://github.com/lx969788249/dockhop/actions/workflows/ci.yml/badge.svg)](https://github.com/lx969788249/dockhop/actions/workflows/ci.yml)
 [![Apps](https://github.com/lx969788249/dockhop/actions/workflows/apps.yml/badge.svg)](https://github.com/lx969788249/dockhop/actions/workflows/apps.yml)
 [![Release](https://img.shields.io/github/v/release/lx969788249/dockhop)](https://github.com/lx969788249/dockhop/releases/latest)
 [![Stars](https://img.shields.io/github/stars/lx969788249/dockhop?style=flat&logo=github)](https://github.com/lx969788249/dockhop/stargazers)
 ![Platform](https://img.shields.io/badge/platform-Linux-FCC624?logo=linux&logoColor=black)
 
-**简体中文** | [English](README_EN.md)
+**简体中文** | [English](README_EN.md) | [访问官网 (dockhop.run)](https://dockhop.run)
 
 [快速开始](#快速开始) · [和手动迁移的区别](#和手动迁移的区别) · [迁移哪些东西](#迁移哪些东西) · [更多用法](#更多用法) · [常见问题](#常见问题)
 
