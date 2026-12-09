@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import worker from "./src/index.js";
+import worker, { _resetLandingCacheForTest } from "./src/index.js";
 import { renderLanding } from "./src/landing.js";
 
 function fakeEnv({ limitOK = true, hasNewTables = true, hasFailedCol = true, hasCounterRow = true, dbDown = false } = {}) {
@@ -377,21 +377,42 @@ test("v1.1.2 schema upgraded via migrate.sql passes /health and records both /co
   assert.equal(row.failed, 1);
 });
 
-test("Browser GET / serves landing page with live version, while CLI GET / and /run.sh still return run.sh", async () => {
+test("Browser GET / serves landing page with SWR cache & security headers, while CLI GET / and /run.sh still return run.sh", async () => {
   const origFetch = globalThis.fetch;
-  globalThis.fetch = async () =>
-    new Response('#!/usr/bin/env bash\nVERSION="1.3.9"\nCOUNT=""\nPREFER=""\necho ok\n', { status: 200 });
+  const origCaches = globalThis.caches;
+  _resetLandingCacheForTest();
+  let fetchCalls = 0;
+  let upstreamVersion = "1.3.9";
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    return new Response(`#!/usr/bin/env bash\nVERSION="${upstreamVersion}"\nCOUNT=""\nPREFER=""\necho ok\n`, { status: 200 });
+  };
+  const edgeStore = new Map();
+  globalThis.caches = {
+    default: {
+      async match(req) {
+        const entry = edgeStore.get(typeof req === "string" ? req : req.url);
+        return entry ? entry.clone() : undefined;
+      },
+      async put(req, res) {
+        edgeStore.set(typeof req === "string" ? req : req.url, res.clone());
+      },
+    },
+  };
   try {
     const { env } = fakeEnv();
-    const browserRes = await worker.fetch(
+    const browserReq = () =>
       new Request("https://dockhop.run/", {
         headers: { "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
-      }),
-      env
-    );
+      });
+
+    const browserRes = await worker.fetch(browserReq(), env);
     assert.equal(browserRes.status, 200);
     assert.match(browserRes.headers.get("content-type"), /^text\/html/);
+    assert.equal(browserRes.headers.get("cache-control"), "public, max-age=300, stale-while-revalidate=86400");
     assert.equal(browserRes.headers.get("vary"), "User-Agent");
+    assert.equal(browserRes.headers.get("strict-transport-security"), "max-age=31536000");
+    assert.ok(browserRes.headers.get("permissions-policy")?.includes("camera=()"));
     assert.ok(browserRes.headers.get("content-security-policy")?.includes("default-src 'none'"));
     const html = await browserRes.text();
     assert.ok(html.includes("v1.3.9"));
@@ -399,6 +420,32 @@ test("Browser GET / serves landing page with live version, while CLI GET / and /
     assert.ok(html.includes("bash &lt;(curl -fsSL https://dockhop.run)"));
     assert.ok(!html.includes("审查引导脚本"));
     assert.ok(!html.includes("nav-en"));
+    assert.equal(fetchCalls, 1);
+
+    // 紧接着第二次浏览器访问直接命中实例内存缓存，不再请求上游 GitHub
+    const warmRes = await worker.fetch(browserReq(), env);
+    assert.equal(warmRes.status, 200);
+    assert.ok((await warmRes.text()).includes("v1.3.9"));
+    assert.equal(fetchCalls, 1);
+
+    // 模拟冷实例命中过期边缘版本号缓存：立刻返回旧版本页面，同时在 ctx.waitUntil 后台刷新成 1.4.0
+    _resetLandingCacheForTest();
+    edgeStore.set(
+      "https://dockhop.run/__cache/version-v1",
+      new Response("1.3.9", { headers: { "x-fetched-at": "1" } })
+    );
+    upstreamVersion = "1.4.0";
+    const bgTasks = [];
+    const staleRes = await worker.fetch(browserReq(), env, { waitUntil: (p) => bgTasks.push(p) });
+    assert.equal(staleRes.status, 200);
+    assert.ok((await staleRes.text()).includes("v1.3.9"));
+    assert.equal(bgTasks.length, 1);
+    await Promise.all(bgTasks);
+    assert.equal(fetchCalls, 2);
+
+    const refreshedRes = await worker.fetch(browserReq(), env);
+    assert.ok((await refreshedRes.text()).includes("v1.4.0"));
+    assert.equal(fetchCalls, 2);
 
     // CLI 访问 / 照旧返回 run.sh 并填入 COUNT
     const cliRes = await worker.fetch(
@@ -418,7 +465,7 @@ test("Browser GET / serves landing page with live version, while CLI GET / and /
     );
     assert.equal(viewScript.status, 200);
     assert.match(viewScript.headers.get("content-type"), /^text\/plain/);
-    assert.ok((await viewScript.text()).includes('VERSION="1.3.9"'));
+    assert.ok((await viewScript.text()).includes('VERSION="1.4.0"'));
 
     // 异常版本号绝不被注入到 HTML
     const sanitized = renderLanding({ version: '1.0"<script>alert(1)</script>' });
@@ -426,5 +473,7 @@ test("Browser GET / serves landing page with live version, while CLI GET / and /
     assert.ok(sanitized.includes("最新版"));
   } finally {
     globalThis.fetch = origFetch;
+    globalThis.caches = origCaches;
+    _resetLandingCacheForTest();
   }
 });

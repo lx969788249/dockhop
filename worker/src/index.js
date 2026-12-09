@@ -15,6 +15,11 @@ import { renderLanding } from "./landing.js";
 
 const SCRIPT = "https://raw.githubusercontent.com/lx969788249/dockhop/main/run.sh";
 const REPO = "https://github.com/lx969788249/dockhop";
+const VERSION_CACHE_KEY = "https://dockhop.run/__cache/version-v1";
+const LANDING_FRESH_MS = 5 * 60 * 1000; // 5 分钟内直接命中内存缓存，过期后先返回旧值再后台刷新
+
+let landingCache = null; // { version, html, fetchedAt }
+let versionRefresh = null; // 进行中的后台刷新 Promise，避免并发穿透 GitHub
 
 const POINT_RE = /^(in|out):[a-z_]{1,24}$/;
 const PLATFORM_RE = /^[a-z0-9_/-]{1,32}$/;
@@ -50,7 +55,7 @@ const text = (body, status) =>
   new Response(body, { status, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } });
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     // 明文 HTTP 不返回脚本：路上的人可以改掉它，而它是以 root 运行的，程序的校验值也写在它里面。
     // 不写 https:// 的老命令会先走 HTTP，跳到 https 之后 curl -L 会跟过去。
@@ -76,7 +81,7 @@ export default {
       return cli ? text("没有这个地址\n", 404) : Response.redirect(REPO, 302);
     }
     if (url.pathname === "/" && !cli) {
-      return serveLanding();
+      return serveLanding(request, ctx);
     }
     // 次数和脚本一起读，填进脚本里预留的 COUNT="" 这一行，程序开头的菜单直接显示，不用再来问
     // 一次（从国内访问这里常常要好几秒）。1 秒内读不到就不填，程序会自己再读。
@@ -118,21 +123,120 @@ export default {
   },
 };
 
-// serveLanding 为浏览器访问 https://dockhop.run 返回零外部依赖的落地页，并顺带填入缓存的最新版本。
-async function serveLanding() {
-  const version = await within(readLatestVersion(), 800);
-  return new Response(renderLanding({ version: version ?? "" }), {
+// serveLanding 为浏览器访问 https://dockhop.run 返回零外部依赖的落地页。
+// 使用“实例内存缓存 HTML + 边缘缓存版本号 + 后台 SWR 刷新”，既避免阻塞等 GitHub，也保证发版新页面立刻生效、绝不与 CLI run.sh 混缓存。
+async function serveLanding(request, ctx) {
+  const now = Date.now();
+  let html;
+  if (landingCache) {
+    html = landingCache.html;
+    if (now - landingCache.fetchedAt >= LANDING_FRESH_MS) {
+      scheduleVersionRefresh(ctx);
+    }
+  } else {
+    const edge = await readEdgeCachedVersion();
+    if (edge) {
+      landingCache = { version: edge.version, html: renderLanding({ version: edge.version }), fetchedAt: edge.fetchedAt };
+      html = landingCache.html;
+      if (now - edge.fetchedAt >= LANDING_FRESH_MS) {
+        scheduleVersionRefresh(ctx);
+      }
+    } else {
+      const task = refreshLatestVersion();
+      if (ctx && typeof ctx.waitUntil === "function") {
+        ctx.waitUntil(task);
+      }
+      const version = (await within(task, 800)) ?? "";
+      html = landingCache ? landingCache.html : renderLanding({ version });
+    }
+  }
+  return new Response(request.method === "HEAD" ? null : html, {
     status: 200,
     headers: {
       "content-type": "text/html; charset=utf-8",
-      "cache-control": "public, max-age=300",
+      "cache-control": "public, max-age=300, stale-while-revalidate=86400",
       "vary": "User-Agent",
+      "strict-transport-security": "max-age=31536000",
       "x-content-type-options": "nosniff",
       "referrer-policy": "no-referrer",
+      "permissions-policy": "camera=(), microphone=(), geolocation=()",
       "content-security-policy":
         "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline' https://static.cloudflareinsights.com; connect-src 'self' https://cloudflareinsights.com; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
     },
   });
+}
+
+function scheduleVersionRefresh(ctx) {
+  const task = refreshLatestVersion();
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(task);
+  }
+}
+
+function refreshLatestVersion() {
+  if (versionRefresh) return versionRefresh;
+  versionRefresh = (async () => {
+    const version = await readLatestVersion();
+    const now = Date.now();
+    if (version) {
+      if (!landingCache || landingCache.version !== version) {
+        landingCache = { version, html: renderLanding({ version }), fetchedAt: now };
+      } else {
+        landingCache.fetchedAt = now;
+      }
+      await writeEdgeCachedVersion(version, now);
+      return version;
+    }
+    // GitHub 临时抖动时保留上次已知版本号，仅后移刷新时间避免每次请求都穿透重试。
+    if (landingCache) {
+      landingCache.fetchedAt = now;
+      return landingCache.version;
+    }
+    return "";
+  })().finally(() => {
+    versionRefresh = null;
+  });
+  return versionRefresh;
+}
+
+async function readEdgeCachedVersion() {
+  const cache = globalThis.caches?.default;
+  if (!cache) return null;
+  try {
+    const hit = await cache.match(new Request(VERSION_CACHE_KEY));
+    if (!hit) return null;
+    const version = (await hit.text()).trim();
+    if (!version) return null;
+    const fetchedAt = Number.parseInt(hit.headers.get("x-fetched-at") ?? "0", 10);
+    return { version, fetchedAt: Number.isFinite(fetchedAt) ? fetchedAt : 0 };
+  } catch {
+    return null;
+  }
+}
+
+async function writeEdgeCachedVersion(version, fetchedAt) {
+  const cache = globalThis.caches?.default;
+  if (!cache) return;
+  try {
+    await cache.put(
+      new Request(VERSION_CACHE_KEY),
+      new Response(version, {
+        headers: {
+          "content-type": "text/plain; charset=utf-8",
+          "cache-control": "public, max-age=86400",
+          "x-fetched-at": String(fetchedAt),
+        },
+      })
+    );
+  } catch {
+    // 边缘缓存写入失败不影响主链路
+  }
+}
+
+// 仅供单元测试隔离模块级缓存状态。
+export function _resetLandingCacheForTest() {
+  landingCache = null;
+  versionRefresh = null;
 }
 
 async function readLatestVersion() {
