@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/lx969788249/dockhop/internal/host"
 	"github.com/lx969788249/dockhop/internal/ui"
 )
 
@@ -26,34 +27,55 @@ var (
 // 不用重新下载、跳过已经迁入的；一个链接对应旧服务器上的一次迁出，换了新链接，旧的就用不上了。
 func (r *run) dropStale() {
 	keep := "in-" + r.opts.Link.Token
-	for _, dir := range []string{filepath.Join(r.Home, "work"), filepath.Join(r.Home, "state")} {
-		dropStaleIn(dir, keep)
-	}
+	dropStaleWorkDirs(r.defaultWorkBase(), keep)
+	dropStaleStateFiles(filepath.Join(r.Home, "state"), keep)
 }
 
-func dropStaleIn(dir, keep string) {
+func dropStaleWorkDirs(dir, keep string) {
 	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {
-		if name := strings.TrimSuffix(e.Name(), ".json"); strings.HasPrefix(name, "in-") && name != keep {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "in-") && e.Name() != keep {
 			_ = os.RemoveAll(filepath.Join(dir, e.Name()))
 		}
 	}
 }
 
-func (r *run) workBase(chk *checked) string {
-	if chk.d.Workdir != "" {
-		return chk.d.Workdir
+func dropStaleStateFiles(dir, keep string) {
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+			if name := strings.TrimSuffix(e.Name(), ".json"); strings.HasPrefix(name, "in-") && name != keep {
+				_ = os.Remove(filepath.Join(dir, e.Name()))
+			}
+		}
 	}
+}
+
+func (r *run) defaultWorkBase() string {
 	return filepath.Join(r.Home, "work")
 }
 
+func (r *run) workBase(chk *checked) string {
+	if chk.d.Workdir != "" && filepath.Clean(chk.d.Workdir) != filepath.Clean(r.defaultWorkBase()) {
+		return host.WorkspaceRoot(chk.d.Workdir)
+	}
+	return r.defaultWorkBase()
+}
+
 // prepareWorkdir 建这次迁入的工作目录（按链接里的下载口令起名：同一个链接重新迁入时接着用上次下载的），
-// 记进 pkg。
+// 记进 pkg。手动或自动换到外部目录时，只在 DockHop 自己创建并写入归属标记的 .dockhop-work 内操作，
+// 绝不扫描或删除用户父目录下的任何内容。
 func (r *run) prepareWorkdir(chk *checked, pkg *bundleFiles) error {
-	base := r.workBase(chk)
 	keep := "in-" + r.opts.Link.Token
-	if base != filepath.Join(r.Home, "work") {
-		dropStaleIn(base, keep)
+	base := r.defaultWorkBase()
+	if chk.d.Workdir != "" && filepath.Clean(chk.d.Workdir) != filepath.Clean(base) {
+		ws, err := host.PrepareOwnedWorkdir(chk.d.Workdir)
+		if err != nil {
+			return &ui.Failure{Reason: "无法准备工作目录 " + host.WorkspaceRoot(chk.d.Workdir), Err: err,
+				Hint: "换一个空目录存放下载文件后重试"}
+		}
+		base = ws
+		dropStaleWorkDirs(base, keep)
 	}
 	pkg.workdir = filepath.Join(base, keep)
 	pkg.dataDir = filepath.Join(pkg.workdir, "data")
@@ -159,7 +181,7 @@ func fileSHA256(path string) (string, error) {
 }
 
 // cleanFiles 删除工作文件：成功时全部删除；失败时只删解密后的数据，保留加密的
-// 下载文件，重试时不用重新下载。
+// 下载文件，重试时不用重新下载。外部工作区只在确认为 DockHop 归属且已清空时删除 .dockhop-work 自身，绝不删除用户父目录。
 func (r *run) cleanFiles(pkg *bundleFiles, success bool) {
 	if pkg.workdir == "" {
 		return
@@ -168,8 +190,8 @@ func (r *run) cleanFiles(pkg *bundleFiles, success bool) {
 	if success {
 		if err := os.RemoveAll(pkg.workdir); err != nil {
 			r.Screen.Warn("临时文件没能删除，请手动删除：%s", pkg.workdir)
-		} else if parent := filepath.Dir(pkg.workdir); parent != filepath.Join(r.Home, "work") {
-			_ = os.Remove(parent)
+		} else if parent := filepath.Dir(pkg.workdir); filepath.Clean(parent) != filepath.Clean(r.defaultWorkBase()) {
+			host.RemoveOwnedWorkdirIfEmpty(parent)
 		}
 	}
 }

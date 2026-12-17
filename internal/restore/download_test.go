@@ -113,3 +113,117 @@ func TestDropStale(t *testing.T) {
 		}
 	}
 }
+
+// 自定义外部下载目录完整生命周期：
+// 1. 准备、失败清理、同链接重试续传、换新链接回收旧任务、成功清理全过程都不碰用户父目录与无关文件（含 in- 前缀）；
+// 2. 自动选盘传进来的 .dockhop-work 不会重复套用子目录；
+// 3. 遇到无法确认归属的已有 .dockhop-work 直接报错并完整保留原内容。
+func TestCustomWorkdirLifecycleAndOwnership(t *testing.T) {
+	base := t.TempDir()
+	// 用户已有文件与目录（包括 in- 前缀目录和 in-backup.json）
+	os.MkdirAll(filepath.Join(base, "in-progress"), 0o700)
+	os.WriteFile(filepath.Join(base, "in-progress", "note.txt"), []byte("keep-1"), 0o600)
+	os.WriteFile(filepath.Join(base, "in-backup.json"), []byte("keep-2"), 0o600)
+	os.WriteFile(filepath.Join(base, "readme.txt"), []byte("keep-3"), 0o600)
+
+	assertUserFilesIntact := func(stage string) {
+		t.Helper()
+		for rel, want := range map[string]string{
+			"in-progress/note.txt": "keep-1",
+			"in-backup.json":       "keep-2",
+			"readme.txt":           "keep-3",
+		} {
+			got, err := os.ReadFile(filepath.Join(base, rel))
+			if err != nil || string(got) != want {
+				t.Fatalf("%s：%s 遭到改动：got=%q err=%v", stage, rel, got, err)
+			}
+		}
+	}
+
+	// 第一次迁入（token1）：创建 base/.dockhop-work/in-token1，写入加密包与解压数据后模拟失败。
+	r1 := testRun(t, Deps{}, Options{})
+	r1.opts.Link.Token = "token1"
+	chk := &checked{}
+	chk.d.Workdir = base
+	pkg1 := &bundleFiles{}
+	if err := r1.prepareWorkdir(chk, pkg1); err != nil {
+		t.Fatal(err)
+	}
+	wantWorkdir1 := filepath.Join(base, ".dockhop-work", "in-token1")
+	if pkg1.workdir != wantWorkdir1 {
+		t.Fatalf("workdir = %q, want %q", pkg1.workdir, wantWorkdir1)
+	}
+	os.WriteFile(filepath.Join(pkg1.workdir, "bundle"), []byte("encrypted-bundle"), 0o600)
+	os.MkdirAll(pkg1.dataDir, 0o700)
+	os.WriteFile(filepath.Join(pkg1.dataDir, "plain"), []byte("decrypted"), 0o600)
+
+	// 失败清理：只删 dataDir，保留加密下载包，保留用户文件。
+	r1.cleanFiles(pkg1, false)
+	if _, err := os.Stat(pkg1.dataDir); !os.IsNotExist(err) {
+		t.Fatal("失败后应清理解密数据 dataDir")
+	}
+	if _, err := os.Stat(filepath.Join(pkg1.workdir, "bundle")); err != nil {
+		t.Fatalf("失败后应保留加密下载包以便重试：%v", err)
+	}
+	assertUserFilesIntact("失败退出后")
+
+	// 同链接重试（即使传的是带 .dockhop-work 的自动选盘路径）：不应嵌套，且继续复用加密包。
+	chkAuto := &checked{}
+	chkAuto.d.Workdir = filepath.Join(base, ".dockhop-work")
+	pkgRetry := &bundleFiles{}
+	if err := r1.prepareWorkdir(chkAuto, pkgRetry); err != nil {
+		t.Fatal(err)
+	}
+	if pkgRetry.workdir != wantWorkdir1 {
+		t.Fatalf("自动选盘路径不应重复嵌套：got %q, want %q", pkgRetry.workdir, wantWorkdir1)
+	}
+	if data, err := os.ReadFile(filepath.Join(pkgRetry.workdir, "bundle")); err != nil || string(data) != "encrypted-bundle" {
+		t.Fatalf("同链接重试应复用已有加密下载包：data=%q err=%v", data, err)
+	}
+
+	// 换新链接（token2）：只回收确认归属工作区里的旧任务 in-token1，绝不碰用户文件。
+	r2 := testRun(t, Deps{}, Options{})
+	r2.opts.Link.Token = "token2"
+	pkg2 := &bundleFiles{}
+	if err := r2.prepareWorkdir(chk, pkg2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(wantWorkdir1); !os.IsNotExist(err) {
+		t.Fatal("换新链接时应回收旧任务 in-token1")
+	}
+	assertUserFilesIntact("换链接清理旧任务后")
+
+	// 成功清理：删掉 in-token2 和 .dockhop-work，但保留用户父目录和用户文件。
+	r2.cleanFiles(pkg2, true)
+	if _, err := os.Stat(filepath.Join(base, ".dockhop-work")); !os.IsNotExist(err) {
+		t.Fatal("成功后空的 .dockhop-work 应被清理")
+	}
+	assertUserFilesIntact("成功清理后")
+
+	// 空的自定义父目录在成功后也必须保留，绝不删掉用户目录本身。
+	emptyParent := t.TempDir()
+	chkEmpty := &checked{}
+	chkEmpty.d.Workdir = emptyParent
+	pkgEmpty := &bundleFiles{}
+	if err := r2.prepareWorkdir(chkEmpty, pkgEmpty); err != nil {
+		t.Fatal(err)
+	}
+	r2.cleanFiles(pkgEmpty, true)
+	if _, err := os.Stat(emptyParent); err != nil {
+		t.Fatalf("成功后绝不能删除用户的空父目录：%v", err)
+	}
+
+	// 无法确认归属的已有 .dockhop-work：直接报错并保留原内容。
+	unownedBase := t.TempDir()
+	unownedWS := filepath.Join(unownedBase, ".dockhop-work")
+	os.MkdirAll(filepath.Join(unownedWS, "in-other"), 0o700)
+	os.WriteFile(filepath.Join(unownedWS, "in-other", "secret.txt"), []byte("mine"), 0o600)
+	chkUnowned := &checked{}
+	chkUnowned.d.Workdir = unownedBase
+	if err := r2.prepareWorkdir(chkUnowned, &bundleFiles{}); err == nil {
+		t.Fatal("无法确认归属的 .dockhop-work 应被拒绝")
+	}
+	if data, err := os.ReadFile(filepath.Join(unownedWS, "in-other", "secret.txt")); err != nil || string(data) != "mine" {
+		t.Fatalf("拒绝时原目录内容必须完整保留：data=%q err=%v", data, err)
+	}
+}

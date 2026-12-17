@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/lx969788249/dockhop/internal/bundle"
+	"github.com/lx969788249/dockhop/internal/host"
+	"github.com/lx969788249/dockhop/internal/spec"
 	"github.com/lx969788249/dockhop/internal/ui"
 )
 
@@ -52,7 +54,7 @@ func (r *Runner) Run(plan *bundle.Plan, d *Decisions, o Options) (*Result, error
 	triedAutoDir := false
 	for round := 1; ; round++ {
 		if d.Workdir != "" {
-			o.BaseDir = d.Workdir
+			o.BaseDir = host.WorkspaceRoot(d.Workdir)
 		}
 		t, err := r.Collect()
 		if ui.Canceled(err) {
@@ -86,7 +88,7 @@ func (r *Runner) Run(plan *bundle.Plan, d *Decisions, o Options) (*Result, error
 			}
 			auto = false
 		}
-		if err := r.handle(asks, d, auto); err != nil {
+		if err := r.handle(asks, plan, t, d, auto); err != nil {
 			return res, err
 		}
 	}
@@ -126,7 +128,7 @@ func (r *Runner) stop(stops []Issue) error {
 
 // handle 处理这一轮要处理的问题（auto 时自动采用推荐的做法），都处理了返回 nil，接着重新检查。不能提问、
 // 又不自动处理时，列出问题停下。
-func (r *Runner) handle(asks []Issue, d *Decisions, auto bool) error {
+func (r *Runner) handle(asks []Issue, plan *bundle.Plan, t *Target, d *Decisions, auto bool) error {
 	if !r.Prompt.Interactive() && !auto {
 		r.Screen.Hold()
 		r.Screen.Println(fmt.Sprintf("发现 %d 个需要处理的问题，还没有下载或改动任何东西：", len(asks)))
@@ -139,7 +141,7 @@ func (r *Runner) handle(asks []Issue, d *Decisions, auto bool) error {
 		r.Screen.Println(fmt.Sprintf("发现 %d 个需要处理的问题（还没有下载或改动任何东西）：", len(asks)))
 	}
 	for i, a := range asks {
-		err := r.resolve(a, d, i+1, len(asks), auto)
+		err := r.resolve(a, plan, t, d, i+1, len(asks), auto)
 		if errors.Is(err, errRecheck) {
 			break
 		}
@@ -184,8 +186,8 @@ var errCancel = errors.New("取消")
 
 // resolve 处理一个问题。返回 nil 表示已经记下选择，errRecheck 表示要重新检查，
 // errCancel 表示取消迁入。auto 时自动采用推荐做法，没法自动处理时返回 errCancel。
-func (r *Runner) resolve(i Issue, d *Decisions, n, total int, auto bool) error {
-	q := &question{r: r, i: i, d: d, n: n, total: total, auto: auto}
+func (r *Runner) resolve(i Issue, plan *bundle.Plan, t *Target, d *Decisions, n, total int, auto bool) error {
+	q := &question{r: r, plan: plan, t: t, i: i, d: d, n: n, total: total, auto: auto}
 	switch i.Kind {
 	case "port", "host_ip":
 		return q.port()
@@ -213,6 +215,8 @@ func (r *Runner) resolve(i Issue, d *Decisions, n, total int, auto bool) error {
 // question 是检查发现的一个问题（共 total 个里的第 n 个），按用户的选择记进 d。
 type question struct {
 	r        *Runner
+	plan     *bundle.Plan
+	t        *Target
 	i        Issue
 	d        *Decisions
 	n, total int
@@ -493,19 +497,40 @@ func (q *question) diskBase() error {
 	case 1:
 		return errRecheck
 	case 2:
-		dir, err := q.r.Prompt.Ask("目录（例如 /data/dockhop）：", func(s string) error {
-			if !filepath.IsAbs(strings.TrimSpace(s)) {
-				return errors.New("请输入以 / 开头的完整路径")
-			}
-			return nil
+		dir, err := q.r.Prompt.Ask("目录（例如 /data/dockhop，会在其中建 .dockhop-work）：", func(s string) error {
+			return validateCustomWorkdir(s, q.plan, q.t)
 		})
 		if err != nil {
 			return err
 		}
-		q.d.Workdir = filepath.Clean(strings.TrimSpace(dir))
+		q.d.Workdir = host.WorkspaceRoot(strings.TrimSpace(dir))
 		return errRecheck
 	}
 	return errCancel
+}
+
+func validateCustomWorkdir(raw string, plan *bundle.Plan, t *Target) error {
+	p := strings.TrimSpace(raw)
+	if !filepath.IsAbs(p) {
+		return errors.New("请输入以 / 开头的完整路径")
+	}
+	clean := filepath.Clean(p)
+	if clean == "/" {
+		return errors.New("不能直接使用根目录 /，请指定子目录（例如 /data/dockhop）")
+	}
+	ws := host.WorkspaceRoot(clean)
+	if spec.IsSystemPrefix(ws) {
+		return errors.New("不能放到系统目录里，请换一个目录")
+	}
+	if plan != nil && HasHomeClash(plan, ws) {
+		return errors.New("这个目录和要迁入的数据目录重叠，请换一个目录")
+	}
+	if t != nil && t.Local {
+		if err := host.CheckOwnedWorkdir(ws); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // recheckOnly 处理只能由用户处理之后重新检查的问题。

@@ -308,8 +308,8 @@ func (r *run) cleanup() {
 		if r.workdir != "" {
 			if err := os.RemoveAll(r.workdir); err != nil {
 				r.Screen.Warn("临时文件没能删除，请手动删除：%s", r.workdir)
-			} else if parent := filepath.Dir(r.workdir); parent != filepath.Join(r.Home, "work") {
-				_ = os.Remove(parent)
+			} else if parent := filepath.Dir(r.workdir); filepath.Clean(parent) != filepath.Clean(filepath.Join(r.Home, "work")) {
+				host.RemoveOwnedWorkdirIfEmpty(parent)
 			}
 		}
 	})
@@ -325,11 +325,13 @@ func (r *run) chooseWorkdir(need int64, dockerRoot string) (host.Disk, error) {
 	}
 	if r.OwnHome {
 		if dir, altDisk, ok := host.DockerWorkdir(dockerRoot, disk.Dev, uint64(need)); ok && !spec.IsSystemPath(filepath.Dir(dir)) {
-			dropStaleIn(dir)
-			r.workdir = filepath.Join(dir, "out-"+r.rid)
-			r.Screen.Detail("默认工作目录所在磁盘空间不足（剩余 %s），临时迁移包改放到 %s（剩余 %s，结束后自动删除）",
-				ui.HumanBytes(int64(disk.Free)), dir, ui.HumanBytes(int64(altDisk.Free)))
-			return altDisk, nil
+			if ws, err := host.PrepareOwnedWorkdir(dir); err == nil {
+				dropStaleIn(ws)
+				r.workdir = filepath.Join(ws, "out-"+r.rid)
+				r.Screen.Detail("默认工作目录所在磁盘空间不足（剩余 %s），临时迁移包改放到 %s（剩余 %s，结束后自动删除）",
+					ui.HumanBytes(int64(disk.Free)), ws, ui.HumanBytes(int64(altDisk.Free)))
+				return altDisk, nil
+			}
 		}
 	}
 	return host.Disk{}, &ui.Failure{Reason: fmt.Sprintf("磁盘空间可能不够：迁移包最多需要约 %s（压缩前），%s 所在磁盘只剩 %s",

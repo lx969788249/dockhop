@@ -122,8 +122,8 @@ func dockerWorkdir(dockerRoot string, excludeDev, need uint64, diskOf func(strin
 	if checkWritable(parent) != nil {
 		return "", Disk{}, false
 	}
-	dir := filepath.Join(parent, ".dockhop-work")
-	if st, err := os.Lstat(dir); err == nil && (st.Mode()&os.ModeSymlink != 0 || !st.IsDir()) {
+	dir := filepath.Join(parent, WorkdirName)
+	if CheckOwnedWorkdir(dir) != nil {
 		return "", Disk{}, false
 	}
 	return dir, pd, true
