@@ -511,7 +511,7 @@ func collectProject(ctx context.Context, tool *compose.Tool, u *unit, binds []*b
 			p.services = services
 			for _, it := range u.items {
 				svc := it.c.Config.Labels[labelService]
-				if md := mountDrift(services[svc].Volumes, it.c, imgVols[it.c.Image]); md != "" {
+				if md := mountDrift(services[svc].Mounts(), it.c, imgVols[it.c.Image]); md != "" {
 					p.mountDrift = append(p.mountDrift, svc+"（"+md+"）")
 				}
 				if why := configDriftReason(services[svc], it.c); why != "" {
@@ -854,7 +854,7 @@ func driftReason(svc compose.Service, c *docker.Container) string {
 }
 
 func driftReasonWithImage(svc compose.Service, c *docker.Container, imgVols map[string]struct{}) string {
-	if md := mountDrift(svc.Volumes, c, imgVols); md != "" {
+	if md := mountDrift(svc.Mounts(), c, imgVols); md != "" {
 		return md
 	}
 	return configDriftReason(svc, c)

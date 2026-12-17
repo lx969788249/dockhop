@@ -105,16 +105,53 @@ func (v VolumeMount) Subpath() string {
 	return s
 }
 
+// FileObjectRef 是 Compose 服务里引用的单个 secret 或 config 项（短写法字符串或 {source, target} 对象）。
+type FileObjectRef struct {
+	Source string `json:"source"`
+	Target string `json:"target"`
+}
+
+func (r *FileObjectRef) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		r.Source = s
+		return nil
+	}
+	var obj struct {
+		Source string `json:"source"`
+		Target string `json:"target"`
+	}
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return err
+	}
+	r.Source, r.Target = obj.Source, obj.Target
+	return nil
+}
+
 // Service 是按现在的文件算出来的一个服务的配置（只取用到的部分）。
 type Service struct {
 	Image       string             `json:"image"`
 	Environment map[string]*string `json:"environment"`
 	Volumes     []VolumeMount      `json:"volumes"`
+	Secrets     []FileObjectRef    `json:"secrets"`
+	Configs     []FileObjectRef    `json:"configs"`
+	FileMounts  []VolumeMount      `json:"-"` // 顶层文件型 secrets / configs 解析出的只读 bind 挂载
 	Scale       *int               `json:"scale"`
 	Deploy      *struct {
 		Replicas *int `json:"replicas"`
 	} `json:"deploy"`
 	DependsOn any `json:"depends_on"` // 名字: {condition…}，或者名字的列表
+}
+
+// Mounts 返回服务声明的全部挂载：常规 volumes 加上顶层文件型 configs / secrets 展开的只读 bind 挂载。
+func (s Service) Mounts() []VolumeMount {
+	if len(s.FileMounts) == 0 {
+		return s.Volumes
+	}
+	out := make([]VolumeMount, 0, len(s.Volumes)+len(s.FileMounts))
+	out = append(out, s.Volumes...)
+	out = append(out, s.FileMounts...)
+	return out
 }
 
 // Needs 是服务依赖（depends_on）的其他服务，按名字排好。
@@ -181,13 +218,40 @@ func (t *Tool) Services(ctx context.Context, p Project) (map[string]Service, err
 	if err != nil {
 		return nil, err
 	}
+	return parseServicesJSON([]byte(out))
+}
+
+type fileObjectDef struct {
+	File        string `json:"file"`
+	Environment string `json:"environment"`
+	Content     string `json:"content"`
+	External    any    `json:"external"`
+}
+
+func (d fileObjectDef) isFileMount() bool {
+	if d.File == "" || d.Environment != "" || d.Content != "" {
+		return false
+	}
+	switch v := d.External.(type) {
+	case bool:
+		return !v
+	case map[string]any:
+		return false
+	default:
+		return true
+	}
+}
+
+func parseServicesJSON(raw []byte) (map[string]Service, error) {
 	var cfg struct {
 		Services map[string]Service `json:"services"`
 		Volumes  map[string]struct {
 			Name string `json:"name"`
 		} `json:"volumes"`
+		Configs map[string]fileObjectDef `json:"configs"`
+		Secrets map[string]fileObjectDef `json:"secrets"`
 	}
-	if err := json.Unmarshal([]byte(out), &cfg); err != nil {
+	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("读不懂 docker compose config 的输出：%v", err)
 	}
 	for name, svc := range cfg.Services {
@@ -202,9 +266,44 @@ func (t *Tool) Services(ctx context.Context, p Project) (map[string]Service, err
 				v.Volume = v.Source
 			}
 		}
+		svc.FileMounts = append(
+			resolveFileMounts(svc.Configs, cfg.Configs, "/"),
+			resolveFileMounts(svc.Secrets, cfg.Secrets, "/run/secrets")...,
+		)
 		cfg.Services[name] = svc
 	}
 	return cfg.Services, nil
+}
+
+// resolveFileMounts 按 Docker Compose 的挂载规则，把文件型 configs（默认 /<source>）和
+// secrets（默认 /run/secrets/<source>）转成只读 bind 挂载；非文件型（environment、content、external）跳过。
+func resolveFileMounts(refs []FileObjectRef, defs map[string]fileObjectDef, defaultDir string) []VolumeMount {
+	var out []VolumeMount
+	for _, ref := range refs {
+		if ref.Source == "" {
+			continue
+		}
+		def, ok := defs[ref.Source]
+		if !ok || !def.isFileMount() {
+			continue
+		}
+		target := ref.Target
+		switch {
+		case target == "":
+			target = path.Join(defaultDir, ref.Source)
+		case !strings.HasPrefix(target, "/"):
+			target = path.Join(defaultDir, target)
+		default:
+			target = path.Clean(target)
+		}
+		out = append(out, VolumeMount{
+			Type:     "bind",
+			Source:   def.File,
+			Target:   target,
+			ReadOnly: true,
+		})
+	}
+	return out
 }
 
 // ExecError 表示 Compose 子命令执行失败：Cmd 不含配置内容，Detail 为节选的原始报错行（仅本地显示与记录）。

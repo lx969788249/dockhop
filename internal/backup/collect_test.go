@@ -581,3 +581,132 @@ func TestCollectLazyVolumeUsage(t *testing.T) {
 		t.Fatalf("挂载多个卷时 /system/df 应只调用 1 次，实际调用 %d 次", dfCalls)
 	}
 }
+
+// 文件型 secrets / configs：短写法、自定义目标、相对路径、多服务共用文件均在源端放行；
+// 移除声明、更换源文件、变更目标路径或读写模式不匹配时必须报出真实差异，且绝不泄露密码文件内容。
+func TestFileSecretAndConfigDriftChecks(t *testing.T) {
+	tool, err := compose.Detect(t.Context(), "")
+	if err != nil || tool.Legacy() {
+		t.Skip("需要 Docker Compose v2 或更高版本")
+	}
+	root := t.TempDir()
+	proj := filepath.Join(root, "site")
+	shared := filepath.Join(root, "shared")
+	os.MkdirAll(proj, 0o700)
+	os.MkdirAll(shared, 0o700)
+
+	const secretBody = "SUPER_SECRET_SENTINEL_VALUE_999"
+	secLocal := filepath.Join(proj, "db_password.txt")
+	secOther := filepath.Join(proj, "other_password.txt")
+	secParent := filepath.Join(shared, "shared.key")
+	cfgFile := filepath.Join(proj, "app.conf")
+	os.WriteFile(secLocal, []byte(secretBody), 0o600)
+	os.WriteFile(secOther, []byte("OTHER_SECRET_VALUE"), 0o600)
+	os.WriteFile(secParent, []byte("PARENT_SECRET_VALUE"), 0o600)
+	os.WriteFile(cfgFile, []byte("port=8080\n"), 0o600)
+
+	yamlPath := filepath.Join(proj, "compose.yaml")
+	writeYAML := func(body string) {
+		if err := os.WriteFile(yamlPath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeYAML(`services:
+  db:
+    image: mysql:8
+    secrets:
+      - db_password
+      - source: shared_key
+        target: /etc/mysql/shared.key
+    configs:
+      - app_cfg
+      - source: app_cfg
+        target: /etc/app/custom.conf
+  app:
+    image: nginx
+    secrets:
+      - source: db_password
+        target: app_db_pass
+secrets:
+  db_password:
+    file: ./db_password.txt
+  shared_key:
+    file: ../shared/shared.key
+configs:
+  app_cfg:
+    file: ./app.conf
+`)
+
+	dbC := &docker.Container{Name: "/site-db-1", Mounts: []docker.Mount{
+		{Type: "bind", Source: secLocal, Destination: "/run/secrets/db_password", Mode: "ro", RW: false},
+		{Type: "bind", Source: secParent, Destination: "/etc/mysql/shared.key", Mode: "ro", RW: false},
+		{Type: "bind", Source: cfgFile, Destination: "/app_cfg", Mode: "ro", RW: false},
+		{Type: "bind", Source: cfgFile, Destination: "/etc/app/custom.conf", Mode: "ro", RW: false},
+	}}
+	dbC.Config.Labels = map[string]string{labelService: "db"}
+	dbC.Config.Image = "mysql:8"
+
+	appC := &docker.Container{Name: "/site-app-1", Mounts: []docker.Mount{
+		{Type: "bind", Source: secLocal, Destination: "/run/secrets/app_db_pass", Mode: "ro", RW: false},
+	}}
+	appC.Config.Labels = map[string]string{labelService: "app"}
+	appC.Config.Image = "nginx"
+
+	check := func(items ...*item) (*projectInfo, error) {
+		u := &unit{project: "site", workingDir: proj, files: []string{yamlPath}, items: items}
+		r := testRun(t, Deps{}, Options{})
+		p, err := collectProject(t.Context(), tool, u, []*bindInfo{{path: secLocal}, {path: secParent}, {path: cfgFile}}, nil, nil, r.Screen)
+		if err != nil {
+			return nil, err
+		}
+		return p, r.confirmDrift(&collected{projects: []*projectInfo{p}})
+	}
+
+	// 1. 全部声明与运行态一致：通过
+	if p, err := check(&item{c: dbC}, &item{c: appC}); err != nil || len(p.mountDrift) != 0 {
+		t.Fatalf("声明一致时不应报漂移：drift=%v err=%v", p.mountDrift, err)
+	}
+
+	// 2. 密码文件来源被换成另一个文件：报真实差异，且绝不输出密码内容
+	writeYAML(`services:
+  db:
+    image: mysql:8
+    secrets: [db_password]
+secrets:
+  db_password:
+    file: ./other_password.txt
+`)
+	dbSingle := &docker.Container{Name: "/site-db-1", Mounts: []docker.Mount{
+		{Type: "bind", Source: secLocal, Destination: "/run/secrets/db_password", Mode: "ro", RW: false},
+	}}
+	dbSingle.Config.Labels = map[string]string{labelService: "db"}
+	dbSingle.Config.Image = "mysql:8"
+	p, err := check(&item{c: dbSingle})
+	if err == nil || !strings.Contains(err.Error(), "other_password.txt") {
+		t.Fatalf("来源变更必须报差异：drift=%v err=%v", p.mountDrift, err)
+	}
+	if strings.Contains(err.Error(), secretBody) {
+		t.Fatalf("报错绝不能泄露密码文件内容：%v", err)
+	}
+
+	// 3. 密码文件被从 Compose 移除：仍报“已移除原挂载”
+	writeYAML("services:\n  db:\n    image: mysql:8\n")
+	if _, err := check(&item{c: dbSingle}); err == nil || !strings.Contains(err.Error(), "已移除原挂载") {
+		t.Fatalf("移除密码文件声明必须拦截：%v", err)
+	}
+
+	// 4. 目标路径改变：报真实差异
+	writeYAML(`services:
+  db:
+    image: mysql:8
+    secrets:
+      - source: db_password
+        target: /run/secrets/renamed_pw
+secrets:
+  db_password:
+    file: ./db_password.txt
+`)
+	if _, err := check(&item{c: dbSingle}); err == nil || !strings.Contains(err.Error(), "renamed_pw") {
+		t.Fatalf("目标路径变更必须报差异：%v", err)
+	}
+}

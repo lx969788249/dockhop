@@ -23,3 +23,7 @@ if docker ps -a --format '{{.Names}}' | grep -q debug; then
   exit 1
 fi
 echo "  ✓ profiles 里的 debug 服务没有被创建"
+api="$(service_container dm_tricky api)"
+expect_contains "文件型 Compose secret 内容" "$(docker exec "$api" cat /run/secrets/api_secret)" "tricky-file-secret-ok"
+expect_contains "文件型 Compose secret 只读属性" \
+  "$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/run/secrets/api_secret"}}{{.RW}}{{end}}{{end}}' "$api")" "false"

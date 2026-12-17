@@ -11,7 +11,9 @@ import (
 	"testing"
 
 	"github.com/lx969788249/dockhop/internal/bundle"
+	"github.com/lx969788249/dockhop/internal/compose"
 	"github.com/lx969788249/dockhop/internal/crypto"
+	"github.com/lx969788249/dockhop/internal/docker"
 	"github.com/lx969788249/dockhop/internal/ui"
 )
 
@@ -182,5 +184,87 @@ func TestScanRejectsArchiveStatsMismatch(t *testing.T) {
 		Volumes: []bundle.Volume{{Name: "v", Parts: 1, Stats: &wrongDigest}},
 	}}); err == nil || !strings.Contains(err.Error(), "校验和") {
 		t.Fatalf("流校验和不一致必须拒绝：%v", err)
+	}
+}
+
+// 迁入端 checkProject 在临时目录解析含文件型 secrets / configs（包括 ../ 相对路径）的 Compose 项目时，
+// 路径映射回原宿主机路径并与运行容器比对通过；真实删改声明时仍拦截，且绝不泄露密码内容。
+func TestCheckProjectFileSecretsAndRelativePaths(t *testing.T) {
+	tool, err := compose.Detect(t.Context(), "")
+	if err != nil || tool.Legacy() {
+		t.Skip("需要 Docker Compose v2 或更高版本")
+	}
+	workDir := "/srv/apps/site"
+	secretLocal := filepath.Join(workDir, "db_password.txt")
+	secretShared := "/srv/apps/shared/common.key"
+	cfgLocal := filepath.Join(workDir, "app.conf")
+
+	buildPkg := func(yamlBody string) (*bundleFiles, bundle.Project) {
+		base := t.TempDir()
+		dataDir := filepath.Join(base, "data")
+		partDir := filepath.Join(dataDir, "compose", "site", "dir")
+		os.MkdirAll(partDir, 0o700)
+		var tb bytes.Buffer
+		tw := tar.NewWriter(&tb)
+		tw.WriteHeader(&tar.Header{Name: "compose.yaml", Typeflag: tar.TypeReg, Mode: 0o600, Size: int64(len(yamlBody))})
+		tw.Write([]byte(yamlBody))
+		tw.Close()
+		os.WriteFile(filepath.Join(partDir, "part-000001"), tb.Bytes(), 0o600)
+		return &bundleFiles{workdir: base, dataDir: dataDir}, bundle.Project{
+			Name:        "site",
+			WorkingDir:  workDir,
+			ConfigArgs:  []string{"compose.yaml"},
+			ConfigFiles: []string{filepath.Join(workDir, "compose.yaml")},
+			DirParts:    1,
+		}
+	}
+
+	c := &docker.Container{Name: "/site-db-1", Mounts: []docker.Mount{
+		{Type: "bind", Source: secretLocal, Destination: "/run/secrets/db_password", Mode: "ro", RW: false},
+		{Type: "bind", Source: secretShared, Destination: "/etc/mysql/common.key", Mode: "ro", RW: false},
+		{Type: "bind", Source: cfgLocal, Destination: "/app_cfg", Mode: "ro", RW: false},
+	}}
+	sc := &scope{items: []*citem{{c: c, m: bundle.Container{Name: "site-db-1", Project: "site", Service: "db"}}}}
+	r := testRun(t, Deps{}, Options{})
+
+	// 1. 项目目录内相对路径 + ../ 跨目录相对路径 + 文件型 config 均应通过迁入端挂载检查
+	pkgOK, projOK := buildPkg(`services:
+  db:
+    image: mysql:8
+    secrets:
+      - db_password
+      - source: shared_key
+        target: /etc/mysql/common.key
+    configs: [app_cfg]
+secrets:
+  db_password:
+    file: ./db_password.txt
+  shared_key:
+    file: ../shared/common.key
+configs:
+  app_cfg:
+    file: ./app.conf
+`)
+	if err := r.checkProject(t.Context(), tool, pkgOK, sc, projOK); err != nil {
+		t.Fatalf("合法文件型 secrets/configs 应在迁入检查通过：%v", err)
+	}
+
+	// 2. 迁入包中移除 db_password 密码文件声明：必须在迁入前拦截
+	pkgDrift, projDrift := buildPkg(`services:
+  db:
+    image: mysql:8
+    secrets:
+      - source: shared_key
+        target: /etc/mysql/common.key
+    configs: [app_cfg]
+secrets:
+  shared_key:
+    file: ../shared/common.key
+configs:
+  app_cfg:
+    file: ./app.conf
+`)
+	if err := r.checkProject(t.Context(), tool, pkgDrift, sc, projDrift); err == nil || !strings.Contains(err.Error(), "/run/secrets/db_password") {
+		t.Fatalf("移除密码挂载必须在迁入检查拦截：%v", err)
 	}
 }

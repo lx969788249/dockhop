@@ -22,6 +22,7 @@ services:
     command: ["sh", "-c", "mkdir -p /srv/state && touch /srv/state/ready && exec sleep infinity"]
     volumes:
       - state:/srv/state
+    secrets: [api_secret]
     healthcheck:
       test: ["CMD", "test", "-f", "/srv/state/ready"]
       interval: 2s
@@ -38,3 +39,6 @@ networks:
     name: dm_shared
 volumes:
   state: {}
+secrets:
+  api_secret:
+    file: ./config/api_secret.txt

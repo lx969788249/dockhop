@@ -302,12 +302,19 @@ func (r *run) checkProject(ctx context.Context, tool *compose.Tool, pkg *bundleF
 		r.Log.Printf("Compose 项目 %s 的文件随挂载目录迁移，迁移包里没有单独的配置文件，跳过检查", p.Name)
 		return nil
 	}
-	stage := filepath.Join(pkg.workdir, "check-"+p.Name)
-	_ = os.RemoveAll(stage)
+	stageRoot := filepath.Join(pkg.workdir, "check-"+p.Name)
+	_ = os.RemoveAll(stageRoot)
+	stage := stageRoot
+	mapWork, mapStage := p.WorkingDir, stageRoot
+	if cleanWork := filepath.Clean(p.WorkingDir); filepath.IsAbs(cleanWork) && cleanWork != "/" {
+		// 在 stageRoot 下镜像原始绝对路径层级，这样 ../shared/secret.txt 等向上相对路径也能还原回原宿主机路径。
+		stage = filepath.Join(stageRoot, strings.TrimPrefix(cleanWork, "/"))
+		mapWork, mapStage = "/", stageRoot
+	}
 	if err := os.MkdirAll(stage, 0o700); err != nil {
 		return nil
 	}
-	defer os.RemoveAll(stage)
+	defer os.RemoveAll(stageRoot)
 	rc := bundle.OpenStream(pkg.dataDir, "compose/"+p.Name+"/"+stream, parts)
 	_, err := bundle.ExtractTree(rc, stage)
 	rc.Close()
@@ -329,7 +336,7 @@ func (r *run) checkProject(ctx context.Context, tool *compose.Tool, pkg *bundleF
 	err = tool.Exec(ctx, stageProj, r.Log.LocalPrintf, "config", "-q")
 	if err == nil {
 		if services, serr := tool.Services(ctx, stageProj); serr == nil && services != nil {
-			return checkProjectMountsAt(p.Name, p.WorkingDir, stage, services, sc.items)
+			return checkProjectMountsAt(p.Name, mapWork, mapStage, services, sc.items)
 		} else if serr != nil {
 			r.Log.LocalPrintf("检查 Compose 项目 %s 挂载声明时读不出配置：%v", p.Name, serr)
 		}
@@ -347,7 +354,8 @@ func (r *run) checkProject(ctx context.Context, tool *compose.Tool, pkg *bundleF
 	if errors.As(err, &ce) && ce.Detail != "" {
 		detail = ce.Detail
 	}
-	return &composeCheckError{detail: strings.ReplaceAll(detail, stage, p.WorkingDir)}
+	detail = strings.ReplaceAll(detail, stage, p.WorkingDir)
+	return &composeCheckError{detail: strings.ReplaceAll(detail, stageRoot, "")}
 }
 
 // checkProjectMounts 核对 Compose 配置展开的挂载声明是否与旧服务器运行容器的实际挂载一致。
@@ -367,7 +375,7 @@ func checkProjectMountsAt(project, workDir, stageDir string, services map[string
 		}
 		mismatches := spec.CompareMounts(
 			spec.ContainerMounts(it.c),
-			spec.ComposeMounts(svc.Volumes, workDir, stageDir),
+			spec.ComposeMounts(svc.Mounts(), workDir, stageDir),
 			spec.MountCompareOpts{
 				IgnoreMissingAnon: true,
 				SkipRemoved:       len(it.c.HostConfig.VolumesFrom) > 0,

@@ -321,3 +321,68 @@ esac
 		}
 	}
 }
+
+// 文件型 secrets / configs 解析成只读 bind 挂载（支持短写法、相对/绝对自定义 target、多服务共享），
+// 非文件型（environment、content、external）不生成 bind 挂载。
+func TestParseFileSecretsAndConfigs(t *testing.T) {
+	raw := `{
+		"services": {
+			"db": {
+				"image": "mysql:8",
+				"volumes": [{"type": "volume", "source": "pgdata", "target": "/var/lib/mysql"}],
+				"secrets": [
+					"short_sec",
+					{"source": "db_pass", "target": "rel_pass"},
+					{"source": "db_pass", "target": "/etc/mysql/pass.txt"},
+					{"source": "env_sec", "target": "/run/secrets/env_sec"},
+					{"source": "ext_sec"}
+				],
+				"configs": [
+					{"source": "app_cfg"},
+					{"source": "app_cfg", "target": "sub.conf"},
+					{"source": "app_cfg", "target": "/etc/app/app.conf"},
+					{"source": "inline_cfg"},
+					{"source": "ext_cfg"}
+				]
+			},
+			"app": {
+				"image": "nginx",
+				"secrets": [{"source": "db_pass", "target": "/run/secrets/db_pass"}]
+			}
+		},
+		"volumes": {"pgdata": {"name": "site_pgdata"}},
+		"secrets": {
+			"short_sec": {"file": "/srv/site/short.txt"},
+			"db_pass": {"file": "/srv/site/db_password.txt"},
+			"env_sec": {"environment": "SECRET_ENV"},
+			"ext_sec": {"external": true}
+		},
+		"configs": {
+			"app_cfg": {"file": "/srv/site/app.conf"},
+			"inline_cfg": {"content": "hello"},
+			"ext_cfg": {"external": {"name": "global_cfg"}}
+		}
+	}`
+	svcs, err := parseServicesJSON([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDB := []VolumeMount{
+		{Type: "volume", Source: "pgdata", Target: "/var/lib/mysql", Volume: "site_pgdata"},
+		{Type: "bind", Source: "/srv/site/app.conf", Target: "/app_cfg", ReadOnly: true},
+		{Type: "bind", Source: "/srv/site/app.conf", Target: "/sub.conf", ReadOnly: true},
+		{Type: "bind", Source: "/srv/site/app.conf", Target: "/etc/app/app.conf", ReadOnly: true},
+		{Type: "bind", Source: "/srv/site/short.txt", Target: "/run/secrets/short_sec", ReadOnly: true},
+		{Type: "bind", Source: "/srv/site/db_password.txt", Target: "/run/secrets/rel_pass", ReadOnly: true},
+		{Type: "bind", Source: "/srv/site/db_password.txt", Target: "/etc/mysql/pass.txt", ReadOnly: true},
+	}
+	if !reflect.DeepEqual(svcs["db"].Mounts(), wantDB) {
+		t.Fatalf("db.Mounts() =\n%+v\nwant\n%+v", svcs["db"].Mounts(), wantDB)
+	}
+	wantApp := []VolumeMount{
+		{Type: "bind", Source: "/srv/site/db_password.txt", Target: "/run/secrets/db_pass", ReadOnly: true},
+	}
+	if !reflect.DeepEqual(svcs["app"].Mounts(), wantApp) {
+		t.Fatalf("app.Mounts() =\n%+v\nwant\n%+v", svcs["app"].Mounts(), wantApp)
+	}
+}
