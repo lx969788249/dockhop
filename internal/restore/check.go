@@ -63,7 +63,10 @@ func (r *run) fetchPlan(ctx context.Context) (*bundle.Plan, error) {
 func (r *run) check(ctx context.Context, chk *checked, tool *compose.Tool) (string, error) {
 	s := r.Screen
 	r.skipDone(ctx, chk)
-	runner := &preflight.Runner{Screen: s, Prompt: r.Prompt, Auto: r.opts.Yes, AutoWorkdir: r.pickWorkdir,
+	runner := &preflight.Runner{Screen: s, Prompt: r.Prompt, Auto: r.opts.Yes,
+		AutoWorkdir: func(plan *bundle.Plan, t *preflight.Target, _ *preflight.Result) string {
+			return r.pickWorkdir(plan, t, &chk.d)
+		},
 		Collect: func() (*preflight.Target, error) {
 			v := ""
 			if tool != nil {
@@ -118,18 +121,21 @@ func localWork(w preflight.Writes, t *preflight.Target) []string {
 }
 
 // pickWorkdir 在默认下载目录所在磁盘空间不足、且 Docker 数据目录在另一块更大的本地盘上时，
-// 静默切到其同盘父目录 .dockhop-work（避开与迁入要写入的目录重叠），不打断用户。
-func (r *run) pickWorkdir(plan *bundle.Plan, t *preflight.Target, res *preflight.Result) string {
+// 静默切到其同盘父目录 .dockhop-work（避开与迁入要写入的目录重叠），并复用 preflight 的同盘峰值估算确认装得下。
+func (r *run) pickWorkdir(plan *bundle.Plan, t *preflight.Target, d *preflight.Decisions) string {
 	if !r.OwnHome || !t.Local || t.DockerRoot == "" {
 		return ""
 	}
 	var excludeDev uint64
-	if d, err := host.DiskOf(filepath.Join(r.Home, "work")); err == nil {
-		excludeDev = d.Dev
+	if dk, err := host.DiskOf(filepath.Join(r.Home, "work")); err == nil {
+		excludeDev = dk.Dev
 	}
-	need := uint64(max(res.NeedBytes, 0)) + uint64(max(plan.Sizes.Images, 0))
-	dir, disk, ok := host.DockerWorkdir(t.DockerRoot, excludeDev, need)
+	dir, disk, ok := host.DockerWorkdir(t.DockerRoot, excludeDev, 0)
 	if !ok || spec.IsSystemPath(filepath.Dir(dir)) || preflight.HasHomeClash(plan, dir) {
+		return ""
+	}
+	need := preflight.WorkdirNeed(plan, t, d, preflight.Options{Existing: r.opts.Existing, BaseDir: dir, Home: r.Home})
+	if int64(disk.Free) < need {
 		return ""
 	}
 	r.Screen.Detail("默认下载目录所在磁盘空间不足，临时文件已改放到 %s（剩余 %s，迁入完成后自动删除）",

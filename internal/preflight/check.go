@@ -368,18 +368,7 @@ func Evaluate(plan *bundle.Plan, t *Target, d *Decisions, o Options) *Result {
 	res := &Result{}
 	addIssue := func(i Issue) { res.Issues = append(res.Issues, i) }
 
-	// 要迁入的容器：去掉选择跳过的，以及因为新服务器上的已有容器不迁入的（见 Counterparts）。
-	existing := map[string]string{}
-	for name, tc := range t.Containers {
-		existing[name] = tc.Project
-	}
-	match := CounterpartsOf(plan.Containers, existing, d, o.Existing)
-	var containers []bundle.PlanContainer
-	for _, c := range plan.Containers {
-		if !d.SkippedContainer(c) && match.migrates(c) {
-			containers = append(containers, c)
-		}
-	}
+	match, containers := migratingContainers(plan, t, d, o.Existing)
 	res.Containers = len(containers)
 	w := WritesOf(plan, d, containers)
 	usedVolumes, usedBinds := map[string]bool{}, map[string]bool{}
@@ -400,7 +389,10 @@ func Evaluate(plan *bundle.Plan, t *Target, d *Decisions, o Options) *Result {
 	}
 	hardwareIssues(plan, t, d, containers, usedVolumes, addIssue)
 	homeIssues(plan, o.Home, addIssue)
-	res.NeedBytes = diskIssues(plan, t, d, o, usedVolumes, usedBinds, addIssue)
+	if d.Workdir != "" {
+		homeIssues(plan, host.WorkspaceRoot(d.Workdir), addIssue)
+	}
+	res.NeedBytes = diskIssues(plan, t, o, w, len(containers) > 0, addIssue)
 	held := existingContainerIssues(plan, t, d, o, match, addIssue)
 	existingProjectIssues(plan, d, o, match, held, addIssue)
 	keptDataIssues(plan, t, d, containers, match, addIssue)
@@ -881,84 +873,6 @@ func unitName(c bundle.PlanContainer) string {
 }
 
 func projectUnit(project string) string { return "Compose 项目 " + project }
-
-func diskIssues(plan *bundle.Plan, t *Target, d *Decisions, o Options, usedVolumes, usedBinds map[string]bool, addIssue func(Issue)) int64 {
-	if t.Disk == nil {
-		return 0
-	}
-	bundleBytes := plan.Sizes.Bundle + plan.Sizes.ImageFiles // 按镜像全部从旧服务器下载算
-	var keptVolumes, backups int64
-	for _, v := range plan.Volumes {
-		switch {
-		case d.KeepVolume(v.Name) || d.AttachVolume(v.Name) || !usedVolumes[v.Name]:
-			keptVolumes += v.Bytes
-		case t.Volumes[v.Name] != nil && t.VolumeBytes != nil:
-			// 替换已有的数据卷之前，先把原来的数据整份备份到回滚资料里，提交之后才删。
-			backups += max(t.VolumeBytes(v.Name), 0)
-		}
-	}
-	// 解开后的数据：格式版本 1 的镜像在包里会解开；格式版本 2 的镜像单独文件流式加载进 Docker，不占解压目录。
-	// 写进 Docker 的：镜像、数据卷、容器里的改动（写进新容器）。
-	extractedImages := plan.Sizes.Images
-	if len(plan.Images) > 0 || plan.Sizes.ImageFiles > 0 {
-		extractedImages = 0
-	}
-	extracted := extractedImages + plan.Sizes.Volumes + plan.Sizes.Binds + plan.Sizes.Projects + plan.Sizes.Changes
-	dockerNeed := plan.Sizes.Images + plan.Sizes.Volumes + plan.Sizes.Changes - keptVolumes
-	base, berr := t.Disk(o.BaseDir)
-	root, rerr := t.Disk(t.DockerRoot)
-	// 回滚资料在 DockHop 自己的目录下：和下载目录或者 Docker 的目录在同一块磁盘上时一起算，不然单独看。
-	var baseBackups int64
-	if backups > 0 {
-		switch home, err := t.Disk(o.Home); {
-		case err != nil:
-		case berr == nil && home.Dev == base.Dev:
-			baseBackups = backups
-		case rerr == nil && home.Dev == root.Dev:
-			dockerNeed += backups
-		case int64(home.Free) < backups:
-			addIssue(Issue{Level: Ask, Kind: "disk_rollback",
-				Title: fmt.Sprintf("磁盘空间不够：替换已有的数据卷之前要先把原来的数据备份到回滚资料里，需要约 %s，%s 所在磁盘只剩 %s",
-					ui.HumanBytes(backups), home.Path, ui.HumanBytes(int64(home.Free))),
-				Hint: "清理这块磁盘后重新检查，或者用环境变量 DOCKHOP_HOME 把 DockHop 的目录换到空间更大的磁盘"})
-		}
-	}
-	need := bundleBytes + extracted + baseBackups
-	if berr == nil && rerr == nil && base.Dev == root.Dev {
-		// 同一块磁盘：下载的包、解开的数据和加载进 Docker 的镜像会同时存在（数据用完就删）。
-		need = bundleBytes + extracted + plan.Sizes.Images + baseBackups
-		if int64(base.Free) < need {
-			addIssue(Issue{Level: Ask, Kind: "disk_base",
-				Title: fmt.Sprintf("磁盘空间不够：迁入需要约 %s，%s 所在磁盘只剩 %s", ui.HumanBytes(need), base.Path, ui.HumanBytes(int64(base.Free))),
-				Hint:  "清理磁盘后重新检查，或换一个空间更大的磁盘存放下载文件"})
-		} else if float64(base.Free) < float64(need)*1.2 {
-			addIssue(Issue{Level: Note, Kind: "disk_tight", Title: fmt.Sprintf("磁盘空间偏紧：迁入需要约 %s，剩余 %s", ui.HumanBytes(need), ui.HumanBytes(int64(base.Free)))})
-		}
-	} else {
-		if berr == nil && int64(base.Free) < need {
-			addIssue(Issue{Level: Ask, Kind: "disk_base",
-				Title: fmt.Sprintf("磁盘空间不够：下载和解开需要约 %s，%s 所在磁盘只剩 %s", ui.HumanBytes(need), base.Path, ui.HumanBytes(int64(base.Free))),
-				Hint:  "清理磁盘后重新检查，或换一个空间更大的磁盘存放下载文件"})
-		}
-		if rerr == nil && int64(root.Free) < dockerNeed {
-			addIssue(Issue{Level: Ask, Kind: "disk_docker",
-				Title: fmt.Sprintf("磁盘空间不够：Docker 存放镜像和数据卷需要约 %s，%s 所在磁盘只剩 %s", ui.HumanBytes(dockerNeed), root.Path, ui.HumanBytes(int64(root.Free))),
-				Hint:  "清理磁盘后重新检查（docker system prune 可以清理不用的镜像和容器）"})
-		}
-	}
-	for _, b := range plan.Binds {
-		if !usedBinds[b.Path] || b.Bytes == 0 {
-			continue
-		}
-		disk, err := t.Disk(b.Path)
-		if err == nil && int64(disk.Free) < b.Bytes {
-			addIssue(Issue{Level: Ask, Kind: "disk_bind",
-				Title: fmt.Sprintf("磁盘空间不够：目录 %s 需要约 %s，所在磁盘只剩 %s", b.Path, ui.HumanBytes(b.Bytes), ui.HumanBytes(int64(disk.Free))),
-				Hint:  "清理这块磁盘后重新检查"})
-		}
-	}
-	return need
-}
 
 // networkIssues 检查要迁入的网络：macvlan、ipvlan 要新服务器的网卡名称一样；和新服务器上已有的网络冲突的
 // （见 networkClash）要处理；固定 IP 被占着的也要处理（见 ipIssues）。

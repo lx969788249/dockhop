@@ -68,7 +68,8 @@ func TestEvaluateClean(t *testing.T) {
 	if len(r.Issues) != 0 || r.Containers != 3 {
 		t.Fatalf("没有问题时不应报告：%+v", r.Issues)
 	}
-	if r.NeedBytes != (100+200+50)<<20+200<<20 {
+	// 同一块盘上：下载包(100) + 解包(镜像200+卷50) + 加载镜像(200) + 写入数据卷同时保留分段(50) = 600MB。
+	if r.NeedBytes != (100+200+50)<<20+200<<20+50<<20 {
 		t.Errorf("同一块磁盘时需要的空间：%d", r.NeedBytes)
 	}
 }
@@ -78,7 +79,8 @@ func TestDiskCountsProjectsAndChanges(t *testing.T) {
 	p := testPlan()
 	p.Sizes.Projects, p.Sizes.Changes = 30<<20, 40<<20
 	r := Evaluate(p, testTarget(), &Decisions{}, Options{})
-	if r.NeedBytes != (100+200+50)<<20+200<<20+(30+40)<<20 {
+	// 单盘峰值在写入容器改动时：包(100)+解包镜像(200)+加载镜像(200)+卷写入后留1份(50)+项目包与目标(30+30)+改动包与容器层(40+40)=690MB。
+	if r.NeedBytes != (100+200+50+30+40)<<20+(200+30+40)<<20 {
 		t.Errorf("需要的空间：%d", r.NeedBytes)
 	}
 }
@@ -408,7 +410,7 @@ func TestEvaluateRemoteDocker(t *testing.T) {
 func TestEvaluateDiskAndDigest(t *testing.T) {
 	tg := testTarget()
 	tg.Disk = func(string) (host.Disk, error) { return host.Disk{Path: "/", Free: 100 << 20, Dev: 1}, nil }
-	if i := find(Evaluate(testPlan(), tg, &Decisions{}, Options{}), "disk_base"); i == nil || !strings.Contains(i.Title, "550MB") {
+	if i := find(Evaluate(testPlan(), tg, &Decisions{}, Options{}), "disk_base"); i == nil || !strings.Contains(i.Title, "600MB") {
 		t.Errorf("磁盘不够：%+v", i)
 	}
 	p := testPlan()
@@ -437,7 +439,7 @@ func TestEvaluateDiskCountsVolumeBackups(t *testing.T) {
 	}
 	tg.Disk = func(string) (host.Disk, error) { return host.Disk{Path: "/", Free: 2 << 30, Dev: 1}, nil }
 	o := Options{BaseDir: "/work", Home: "/root/.dockhop"}
-	if i := find(Evaluate(testPlan(), tg, &Decisions{}, o), "disk_base"); i == nil || !strings.Contains(i.Title, "3.5GB") {
+	if i := find(Evaluate(testPlan(), tg, &Decisions{}, o), "disk_base"); i == nil || !strings.Contains(i.Title, "3.6GB") {
 		t.Errorf("同一块磁盘：要算上备份原有数据卷的空间：%+v", i)
 	}
 	if i := find(Evaluate(testPlan(), tg, &Decisions{KeepVolumes: []string{"data"}}, o), "disk_base"); i != nil {
@@ -1136,4 +1138,203 @@ func TestRunnerAutoWorkdirSwitchesSilently(t *testing.T) {
 	if !HasHomeClash(&bundle.Plan{Binds: []bundle.PlanBind{{Path: "/mnt/nvme0n1-4"}}}, "/mnt/nvme0n1-4/.dockhop-work") {
 		t.Fatal("挂载目录包含 .dockhop-work 时必须判定为冲突")
 	}
+}
+
+// 手动更换下载目录时：拒绝根目录、系统目录前缀、与迁入目录重叠及无归属标记的 .dockhop-work，
+// 接受安全父目录并规范为 <dir>/.dockhop-work（避免重复嵌套）。
+func TestManualCustomWorkdirValidation(t *testing.T) {
+	unownedParent := t.TempDir()
+	if err := os.Mkdir(filepath.Join(unownedParent, ".dockhop-work"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	safeParent := t.TempDir()
+
+	p := testPlan()
+	p.Binds = []bundle.PlanBind{{Path: "/opt/site", Bytes: 10 << 20}}
+	p.Sizes.Bundle = 1 << 30
+	tg := testTarget()
+	tg.Disk = func(path string) (host.Disk, error) {
+		if strings.HasPrefix(path, "/root/.dockhop") {
+			return host.Disk{Path: "/root/.dockhop", Dev: 1, Total: 2 << 30, Free: 100 << 20}, nil
+		}
+		return host.Disk{Path: path, Dev: 2, Total: 100 << 30, Free: 50 << 30}, nil
+	}
+
+	// 依次输入：选 2（换目录）→ 无效路径 / → 系统前缀 /var/lib/docker → 重叠目录 /opt/site → 无归属目录 → 安全目录
+	input := strings.Join([]string{"2", "/", "/var/lib/docker", "/opt/site", unownedParent, safeParent}, "\n") + "\n"
+	runner := &Runner{
+		Screen:  ui.New(io.Discard, false, nil),
+		Prompt:  ui.NewPrompter(strings.NewReader(input), io.Discard),
+		Collect: func() (*Target, error) { return tg, nil },
+	}
+	d := &Decisions{}
+	if _, err := runner.Run(p, d, Options{BaseDir: "/root/.dockhop/work", Home: "/root/.dockhop"}); err != nil {
+		t.Fatalf("输入安全目录后应通过预检：%v", err)
+	}
+	want := filepath.Join(safeParent, ".dockhop-work")
+	if d.Workdir != want {
+		t.Fatalf("Decisions.Workdir = %q，应为 %q", d.Workdir, want)
+	}
+}
+
+// DH-02 综合边界测试：单盘放得下/放不下、分盘独立检查、多挂载不简单翻倍、跳过服务仍计解包不计目标副本、
+// 已有卷回滚备份叠加峰值、未知容量磁盘不误报、以及自动换盘共用同一峰值计算。
+func TestDiskBudgetPerDevicePeakScenarios(t *testing.T) {
+	const gib = 1 << 30
+	basePlan := func() *bundle.Plan {
+		return &bundle.Plan{
+			Source: testPlan().Source,
+			Containers: []bundle.PlanContainer{{
+				Name: "web", State: "running", Image: "nginx", Binds: []string{"/opt/site/uploads"},
+			}},
+			Images: []bundle.ImageFile{{File: "image-1", Bytes: 100 << 20, Size: 200 << 20}},
+			Binds:  []bundle.PlanBind{{Path: "/opt/site/uploads", Bytes: 8 * gib}},
+			Sizes:  bundle.PlanSizes{Binds: 8 * gib, Bundle: 2 * gib, Images: 200 << 20, ImageFiles: 100 << 20},
+		}
+	}
+	opts := Options{Home: "/root/.dockhop", BaseDir: "/root/.dockhop/work"}
+
+	// 1. 同盘 32 GiB 足够时通过。
+	t.Run("same-disk-32g-ok", func(t *testing.T) {
+		tg := testTarget()
+		tg.Disk = func(string) (host.Disk, error) { return host.Disk{Path: "/", Dev: 1, Free: 32 * gib}, nil }
+		res := Evaluate(basePlan(), tg, &Decisions{}, opts)
+		if find(res, "disk_base") != nil || find(res, "disk_bind") != nil {
+			t.Fatalf("32 GiB 同盘应当通过：%+v", res.Issues)
+		}
+	})
+
+	// 2. 下载盘与目标盘分离：各自足够时通过；各自不足时精准指出对应磁盘。
+	t.Run("split-disks", func(t *testing.T) {
+		mkTarget := func(baseFree, dockerFree, bindFree uint64) *Target {
+			tg := testTarget()
+			tg.Disk = func(p string) (host.Disk, error) {
+				switch {
+				case strings.HasPrefix(p, "/opt/site"):
+					return host.Disk{Path: "/data", Dev: 3, Free: bindFree}, nil
+				case p == "/var/lib/docker":
+					return host.Disk{Path: "/var/lib/docker", Dev: 2, Free: dockerFree}, nil
+				default:
+					return host.Disk{Path: "/", Dev: 1, Free: baseFree}, nil
+				}
+			}
+			return tg
+		}
+		// 下载盘 12 GiB（需 10.1 GiB）、Docker 盘 1 GiB（需 200 MiB）、目标盘 9 GiB（需 8 GiB）→ 全通过。
+		if res := Evaluate(basePlan(), mkTarget(12*gib, 1*gib, 9*gib), &Decisions{}, opts); len(res.Issues) != 0 {
+			t.Fatalf("分盘各自充足时不应告警：%+v", res.Issues)
+		}
+		// 仅目标盘不足（6 GiB < 8 GiB）→ 只报 disk_bind。
+		resBind := Evaluate(basePlan(), mkTarget(12*gib, 1*gib, 6*gib), &Decisions{}, opts)
+		if find(resBind, "disk_bind") == nil || find(resBind, "disk_base") != nil {
+			t.Fatalf("仅目标盘不足时应报 disk_bind：%+v", resBind.Issues)
+		}
+		// 仅下载盘不足（9 GiB < 10.1 GiB）→ 只报 disk_base。
+		resBase := Evaluate(basePlan(), mkTarget(9*gib, 1*gib, 9*gib), &Decisions{}, opts)
+		if find(resBase, "disk_base") == nil || find(resBase, "disk_bind") != nil {
+			t.Fatalf("仅下载盘不足时应报 disk_base：%+v", resBase.Issues)
+		}
+	})
+
+	// 3. 多个不同大小挂载目录同盘分批恢复：前一个分段释放后再解下一个，不统一乘二。
+	t.Run("multi-binds-sequential-release", func(t *testing.T) {
+		p := &bundle.Plan{
+			Source: testPlan().Source,
+			Containers: []bundle.PlanContainer{{
+				Name: "web", State: "running", Image: "nginx", Binds: []string{"/opt/a", "/opt/b"},
+			}},
+			Binds: []bundle.PlanBind{
+				{Path: "/opt/a", Bytes: 3 * gib},
+				{Path: "/opt/b", Bytes: 7 * gib},
+			},
+			Sizes: bundle.PlanSizes{Bundle: 2 * gib, Binds: 10 * gib},
+		}
+		// 同盘峰值 = 2(bundle) + 10(unpacked) + max(3, 7) = 19 GiB，而不是 2 + 20 = 22 GiB。
+		tg := testTarget()
+		tg.Disk = func(string) (host.Disk, error) { return host.Disk{Path: "/", Dev: 1, Free: 20 * gib}, nil }
+		if res := Evaluate(p, tg, &Decisions{}, opts); find(res, "disk_base") != nil {
+			t.Fatalf("分批释放分段后 20 GiB 应足够（不应统一乘二算成 22 GiB）：need=%d issues=%+v", res.NeedBytes, res.Issues)
+		}
+		tg.Disk = func(string) (host.Disk, error) { return host.Disk{Path: "/", Dev: 1, Free: 18 * gib}, nil }
+		if res := Evaluate(p, tg, &Decisions{}, opts); find(res, "disk_base") == nil {
+			t.Fatalf("18 GiB 小于 19 GiB 峰值应报空间不足：need=%d", res.NeedBytes)
+		}
+	})
+
+	// 4. 跳过部分服务：跳过目录不计目标副本，但迁移包内解开的分段仍占下载盘。
+	t.Run("skip-service-bind", func(t *testing.T) {
+		p := &bundle.Plan{
+			Source: testPlan().Source,
+			Containers: []bundle.PlanContainer{
+				{Name: "big", State: "running", Image: "nginx", Binds: []string{"/opt/big"}},
+				{Name: "small", State: "running", Image: "nginx", Binds: []string{"/opt/small"}},
+			},
+			Binds: []bundle.PlanBind{
+				{Path: "/opt/big", Bytes: 6 * gib},
+				{Path: "/opt/small", Bytes: 2 * gib},
+			},
+			Sizes: bundle.PlanSizes{Bundle: 2 * gib, Binds: 8 * gib},
+		}
+		tg := testTarget()
+		tg.Disk = func(string) (host.Disk, error) { return host.Disk{Path: "/", Dev: 1, Free: 13 * gib}, nil }
+		// 跳过 big：解包仍占 2+8=10 GiB，但只写 small(+2 GiB)=12 GiB ≤ 13 GiB（不跳过则需 16 GiB）。
+		if res := Evaluate(p, tg, &Decisions{SkipContainers: []string{"big"}}, opts); find(res, "disk_base") != nil {
+			t.Fatalf("跳过大目录后 13 GiB 应足够（需 12 GiB）：need=%d issues=%+v", res.NeedBytes, res.Issues)
+		}
+		// 若下载盘只剩 9 GiB，即使跳过全部写入目录，解开迁移包本身（10 GiB）仍会报 disk_base。
+		tg.Disk = func(string) (host.Disk, error) { return host.Disk{Path: "/", Dev: 1, Free: 9 * gib}, nil }
+		if res := Evaluate(p, tg, &Decisions{SkipContainers: []string{"big"}}, opts); find(res, "disk_base") == nil {
+			t.Fatalf("包内仍会解开 10 GiB，9 GiB 必须报空间不足：need=%d", res.NeedBytes)
+		}
+	})
+
+	// 5. 同盘叠加已有卷回滚备份 + 大目录恢复峰值。
+	t.Run("volume-backup-plus-bind-peak", func(t *testing.T) {
+		p := basePlan()
+		p.Containers[0].Volumes = []string{"dbdata"}
+		p.Volumes = []bundle.PlanVolume{{Name: "dbdata", Driver: "local", Bytes: 1 * gib}}
+		p.Sizes.Volumes = 1 * gib
+		tg := testTarget()
+		tg.Volumes["dbdata"] = &docker.Volume{Name: "dbdata", Driver: "local"}
+		tg.VolumeBytes = func(string) int64 { return 5 * gib }
+		// 单盘：bundle(2) + unpacked(1+8) + image(0.2) + 卷备份留到提交(5) + 大目录恢复并发(8) = 24.2 GiB。
+		tg.Disk = func(string) (host.Disk, error) { return host.Disk{Path: "/", Dev: 1, Free: 22 * gib}, nil }
+		if res := Evaluate(p, tg, &Decisions{}, opts); find(res, "disk_base") == nil {
+			t.Fatalf("叠加 5 GiB 卷回滚备份后 22 GiB 不足：need=%d", res.NeedBytes)
+		}
+		// WorkdirNeed 应与 Evaluate.NeedBytes 完全一致。
+		if got := WorkdirNeed(p, tg, &Decisions{}, opts); got != Evaluate(p, tg, &Decisions{}, opts).NeedBytes {
+			t.Fatalf("WorkdirNeed=%d 与 Evaluate.NeedBytes 不一致", got)
+		}
+	})
+
+	// 6. 未知容量磁盘不误报空间不足；换盘可解决同盘空间不足。
+	t.Run("unknown-disk-and-switch-workdir", func(t *testing.T) {
+		tg := testTarget()
+		tg.Disk = func(string) (host.Disk, error) { return host.Disk{}, fmt.Errorf("ramfs") }
+		if res := Evaluate(basePlan(), tg, &Decisions{}, opts); find(res, "disk_base") != nil || find(res, "disk_bind") != nil {
+			t.Fatalf("不报容量的文件系统不应误报空间不足：%+v", res.Issues)
+		}
+		// 同盘 14 GiB 不够，但换下载目录到 20 GiB 的二号盘后（原盘仅需 8.2 GiB，二号盘仅需 10.1 GiB）应通过。
+		tg2 := testTarget()
+		tg2.Disk = func(p string) (host.Disk, error) {
+			if strings.HasPrefix(p, "/mnt/extra") {
+				return host.Disk{Path: "/mnt/extra", Dev: 2, Free: 20 * gib}, nil
+			}
+			return host.Disk{Path: "/", Dev: 1, Free: 14 * gib}, nil
+		}
+		runner := &Runner{
+			Screen:      ui.New(io.Discard, false, nil),
+			Prompt:      ui.NewPrompter(nil, io.Discard),
+			Collect:     func() (*Target, error) { return tg2, nil },
+			AutoWorkdir: func(*bundle.Plan, *Target, *Result) string { return "/mnt/extra/.dockhop-work" },
+		}
+		d := &Decisions{}
+		if _, err := runner.Run(basePlan(), d, opts); err != nil {
+			t.Fatalf("自动换到第二块盘后应当通过：err=%v", err)
+		}
+		if d.Workdir != "/mnt/extra/.dockhop-work" {
+			t.Fatalf("Workdir=%q", d.Workdir)
+		}
+	})
 }
