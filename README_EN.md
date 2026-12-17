@@ -94,10 +94,10 @@ bash <(curl -fsSL https://dockhop.run) out --port 9000
 |---|---|
 | `out --port <port>` | Listening port for the temporary HTTPS download server (default `8080`) |
 | `out --host <addr>` | Explicit IP or hostname embedded in the link (useful behind NAT, multi-NIC hosts, or LAN transfers) |
-| `out --include a,b` | Migrate only the specified containers or Compose projects without showing the selection menu |
+| `out --include a,b` | Migrate only the specified containers by container name (naming any container in a Compose project migrates the entire project) without showing the selection menu |
 | `out --stop-shared` | Temporarily stop other containers sharing volumes or bind paths with selected services, then restart them after packing |
-| `in --yes` | Auto-accept recommended choices for routine preflight checks (high-risk overwrite conflicts still require explicit confirmation) |
-| `in --existing replace\|skip\|fail` | How to handle existing same-name services on target: replace (backed up first), skip, or abort |
+| `in --yes` | Auto-accept recommended options. Without `--existing`, existing same-name services are automatically replaced (backed up first for rollback). Pass `--existing fail` to stop on same-name service conflicts, or `--existing skip` to keep and skip them (remote shared volumes and network isolation changes still require manual confirmation) |
+| `in --existing replace\|skip\|fail` | Policy for existing same-name service conflicts on target: replace (backed up first; default under `--yes`), skip, or stop on same-name service conflicts |
 | `in --keep-succeeded` | When migrating multiple independent service groups and some fail to start, keep healthy groups and roll back only the failed ones |
 
 | Environment Variable | Description |

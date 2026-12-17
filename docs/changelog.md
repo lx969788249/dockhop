@@ -2,6 +2,15 @@
 
 现在是怎么设计的见 [design.md](design.md)，这里只记每个版本在设计上改了什么、为什么改。给用户看的更新说明在 GitHub 的发布页上（也写在 Git 的附注标签里）。
 
+## 下一个版本
+
+集中修复代码审查发现的三项核心迁移缺陷（自选下载目录误删风险、单盘迁入空间低估、Compose 文件型 `secrets`/`configs` 误报挂载漂移）及两处命令说明歧义。结构体检（`internal/codecheck`）：1066 个函数，认知复杂度中位 3 / 95% 20 / 99% 33 / 最大 64，最深嵌套 4 层，例外表仍仅保留原有 `spec Rebuild.Build`（零新增）。
+
+- 修复（DH-01，外部下载工作区归属隔离）：新增 `internal/host/workdir.go`（`WorkspaceRoot`、`IsOwnedWorkdir`、`CheckOwnedWorkdir`、`PrepareOwnedWorkdir`、`RemoveOwnedWorkdirIfEmpty`），将用户手动选择或自动切盘的外部目录统一规范为 `<目录>/.dockhop-work`（已有该后缀时不重复套用）并写入 `.dockhop-owner` 归属标记；`restore.prepareWorkdir` 与 `backup.chooseWorkdir` 仅在已确认归属的工作区内创建与回收 `in-*`/`out-*` 任务目录（`dropStaleWorkDirs` 只删目录、不再误扫用户父目录下的 `in-progress/`、`in-backup.json` 等文件），成功收尾时只移除已清空的 `.dockhop-work` 本身、绝不删除用户父目录；遇无归属标记或软链接的已有 `.dockhop-work` 拒绝改动并完整保留原内容；手动换目录提示（`preflight/resolve.go`）复用 `HasHomeClash` 与系统前缀/归属校验。
+- 修复（DH-02，按设备号与真实恢复阶段估算磁盘峰值）：新增 `internal/preflight/disk.go`（`simulateDisks`、`WorkdirNeed`），沿用 `WritesOf` 的实际写入选择，按设备号 `Dev` 逐阶段模拟下载包、全量解包分段、镜像流式加载后释放下载文件、已有卷回滚备份落 `home` 保留至提交、逐个写卷/解目录后释放对应分段（目录原子改名不重复计费）、项目安装临时目录及容器可写层改动的真实并发峰值；避免统一乘二误拦分盘与分批恢复，并让预检、自动换盘（`restore.pickWorkdir`）和界面展示共用同一份计算结果。
+- 修复（DH-03，支持 Compose 文件型 `secrets` 与 `configs` 挂载核对）：`compose.Service` 新增 `FileObjectRef` 与 `Service.Mounts()`，`Services` 解析顶层文件型 `secrets`（默认 `/run/secrets/<source>`）和 `configs`（默认 `/<source>`）展开为只读 `bind` 挂载（支持短写法、相对/绝对自定义 `target` 与多服务共享，跳过 `environment`/`content`/`external` 非文件型声明），迁出端 `collectProject`/`driftReason` 与迁入端 `checkProjectMountsAt` 统一复用 `Service.Mounts()` 与 `spec.CompareMounts`；迁入端 `checkProject` 在临时检查根下镜像原始 `WorkingDir` 层级，使 `./` 与 `../` 相对路径均能准确还原回原宿主机路径核对，真实删改来源/目标/读写模式仍严格拦截且不泄露密码内容。
+- 文档（DOC-01 / DOC-02）：同步修正中英文 README、`dockhop --help` 与官网 `dockhop.run` 示例说明——明确 `in --yes` 在未指定 `--existing` 时遇到同名服务会自动选择替换（需停止或跳过请显式加 `--existing fail` / `--existing skip`），并明确 `out --include` 接受容器名（填 Compose 项目中任一容器名即迁移整个项目）。
+
 ## v1.3.9
 
 优化打包/加载镜像遇到 Docker 层间隙停顿时的进度反馈，消除进度条长时间静止不动带来的焦虑感。发布前结构体检（`internal/codecheck`）：1041 个函数，认知复杂度中位 3 / 95% 20 / 99% 33 / 最大 64，最深嵌套 4 层，例外表仍仅保留原有 `spec Rebuild.Build`（零新增）。

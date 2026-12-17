@@ -1771,7 +1771,7 @@ export function renderLanding({ version = "" } = {}) {
           cmd: "bash <(curl -fsSL https://dockhop.run) out --host 10.0.0.2"
         },
         pick: {
-          note: "不想整机全搬，用 <code>--include</code> 直接指定要搬走的容器名或 Compose 项目名。",
+          note: "不想整机全搬，用 <code>--include</code> 填写要搬走的容器名（写 Compose 项目里的任一容器名，会自动搬走整个项目）。",
           cmd: "bash <(curl -fsSL https://dockhop.run) out --include halo,postgres"
         }
       };

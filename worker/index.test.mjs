@@ -420,6 +420,7 @@ test("Browser GET / serves landing page with SWR cache & security headers, while
     assert.ok(html.includes("bash &lt;(curl -fsSL https://dockhop.run)"));
     assert.ok(!html.includes("审查引导脚本"));
     assert.ok(!html.includes("nav-en"));
+    assert.ok(!html.includes("容器名或 Compose 项目名"));
     assert.equal(fetchCalls, 1);
 
     // 紧接着第二次浏览器访问直接命中实例内存缓存，不再请求上游 GitHub
