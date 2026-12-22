@@ -2,11 +2,11 @@
 
 现在是怎么设计的见 [design.md](design.md)，这里只记每个版本在设计上改了什么、为什么改。给用户看的更新说明在 GitHub 的发布页上（也写在 Git 的附注标签里）。
 
-## 下一个版本
+## v1.5.0
 
-新增大文件 4 路并发分片下载，并围绕源端停机打包（`out:pack`）线上失败排查中暴露的四处结构性缺陷做根因修复：
+新增大文件 4 路并发分片下载，并围绕源端停机打包（`out:pack`）线上失败排查中暴露的四处结构性缺陷做根因修复。发布前结构体检（`internal/codecheck`）：1099 个函数，认知复杂度中位 3 / 95% 20 / 99% 33 / 最大 64，最深嵌套 4 层，例外表仍仅保留原有 `spec Rebuild.Build`（零新增）。
 
-- 改进（大文件 4 路并发 HTTP/1.1 Range 分片下载与区间进度统计）：`internal/transfer/parallel.go` 与 `client.go` 对 ≥ 32MB 且已知大小的迁移包/镜像文件默认启用 4 路并发 Range 下载（零新增参数、小文件沿用单连接流式 SHA-256），写入 `<目标>.part` 并原子维护 `<目标>.state` 断点状态，支持空闲连接动态劈分窃取慢连接尾段（工作窃取）、单路卡死独立超时重连、全部完成即时唤醒退避协程与落盘完毕后原子改名，遇不支持 `206` 自动回退单连接且无缝兼容已有单连接半截文件；同步在 `internal/transfer/ranges.go` 与 `server.go` 将旧服务器下载进度改造为按文件维护的已覆盖字节区间集合（`byteSet`），在多路并发乱序与重传场景下保持进度严格单调且仅在 `[0, size)` 全覆盖后触发 `DownloadComplete`。
+- 新增（大文件 4 路并发 HTTP/1.1 Range 分片下载与区间进度统计）：`internal/transfer/parallel.go` 与 `client.go` 对 ≥ 32MB 且已知大小的迁移包/镜像文件默认启用 4 路并发 Range 下载（零新增参数、小文件沿用单连接流式 SHA-256），写入 `<目标>.part` 并原子维护 `<目标>.state` 断点状态，支持空闲连接动态劈分窃取慢连接尾段（工作窃取）、续传启动前 `splitUnfinished` 预拆未完成区间、单路卡死独立超时重连、全部完成即时唤醒退避协程与落盘完毕后原子改名，遇不支持 `206` 自动回退单连接且无缝兼容已有单连接半截文件；同步在 `internal/transfer/ranges.go` 与 `server.go` 将旧服务器下载进度改造为按文件维护的已覆盖字节区间集合（`byteSet`），拆分 `contactMu` 并在锁内顺序投递进度事件，在多路并发乱序与重传场景下保持进度严格单调且仅在 `[0, size)` 全覆盖后触发 `DownloadComplete`。
 - 修复（源机 `restarting` 容器停机恢复形态统一）：`backup/state.go` 与 `backup/pack.go` 新增 `stoppedState` 在停机记录里如实保留 `running`、`paused`、`restarting` 三种形态（不再把 `restarting` 抹成 `running`）；`restored` 与 `verifySourceStarted` 按原形态核对（原本就在重启循环的容器重新拉起后回到运行或重启循环即视为回到原状，彻底退出或查询失败仍判失败；原为 `running` 的容器进入 `restarting` 依然严格拦截）；`healthyDeps` 不再等待原为 `restarting` 的上游容器健康就绪；`resumeSources` 在恢复结束后立即更新 `r.restored` 并清空 `r.stopped`（失败时保留 `out-stopped.json`），消除 `cleanup` 重复拉起与重复报错。
 - 修复（迁出失败点精准分类与解除 `out:restore_stopped` 遮蔽）：`backup/report.go` 为停机打包阶段定义语义错误类别（`errStopSource`、`errPackChanges`、`errPackVolume`、`errFileChanged`、`errPackHost`、`errRestoreStopped`），`failPoint(err)` 改为先按源容器未全恢复（`out:restore_stopped`）、写盘满（`syscall.ENOSPC` → `out:disk_full`）与语义类别映射固定错误点（`out:stop`、`out:pack_changes`、`out:pack_volume`、`out:pack_changed`、`out:pack_host`），再退回步骤号；同步为写盘 `ENOSPC` 与打包期间宿主机文件变化补上排查建议。
 - 修复（源端本地数据卷体积估算回退）：`backup/collect.go` 的 `readVolume` 在本机 Docker 上遇到 `local` 绑定卷（`o=bind`/`rbind`）被 `/system/df` 报 `0/-1` 或普通 `local` 卷缺失用量时，通过 `estimateLocalVolumeSize` / `volumeDirSize` 复用 `sizer` 按实际宿主机目录补测（自动避开远端共享卷、插件卷、非本机 Docker 与不可读目录权限拦截）；对仍无法估算的卷在停机前显式发出警告，减少打包中途写满磁盘的风险。
