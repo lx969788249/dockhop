@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -204,8 +205,11 @@ func TestParallelDownloadWorkStealing(t *testing.T) {
 func TestParallelDownloadInterruptAndResume(t *testing.T) {
 	data := make([]byte, 2<<20) // 2MB
 	rand.Read(data)
-	var servedBytes atomic.Int64
+	var phase atomic.Int32
+	phase.Store(1)
 	var dropOnce atomic.Int32
+	var reqMu sync.Mutex
+	var phase2Ranges []byteSpan
 	s, dir := startSizedServer(t, data, func(inner http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// 模拟第 1 个分片发一半就断开，验证自动重连续传。
@@ -219,12 +223,18 @@ func TestParallelDownloadInterruptAndResume(t *testing.T) {
 					start, end, len(data), end-start+1)
 				buf.Write(data[start : start+chunk])
 				buf.Flush()
-				servedBytes.Add(chunk)
 				conn.Close()
 				return
 			}
-			rw := &byteCounterRW{ResponseWriter: w, count: &servedBytes}
-			inner.ServeHTTP(rw, r)
+			if phase.Load() == 2 {
+				var start, end int64
+				if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err == nil {
+					reqMu.Lock()
+					phase2Ranges = append(phase2Ranges, byteSpan{start: start, end: end + 1})
+					reqMu.Unlock()
+				}
+			}
+			inner.ServeHTTP(w, r)
 		})
 	})
 
@@ -247,12 +257,24 @@ func TestParallelDownloadInterruptAndResume(t *testing.T) {
 	if _, err := os.Stat(dst + ".part"); err != nil {
 		t.Fatalf("中断后应保留 .part：%v", err)
 	}
-	if _, err := os.Stat(dst + ".state"); err != nil {
+	rawState, err := os.ReadFile(dst + ".state")
+	if err != nil {
 		t.Fatalf("中断后应保留 .state：%v", err)
 	}
+	var saved rangeState
+	if err := json.Unmarshal(rawState, &saved); err != nil {
+		t.Fatalf("解析 .state 失败：%v", err)
+	}
+	var savedDone int64
+	for _, r := range saved.Ranges {
+		savedDone += r.Done
+	}
+	if savedDone < 512<<10 || savedDone >= int64(len(data)) {
+		t.Fatalf("断点状态应记录已落盘字节：savedDone=%d", savedDone)
+	}
 
-	// 第 2 次：从断点续传，只下剩余部分，且首次进度回调应大于 0。
-	servedBytes.Store(0)
+	// 第 2 次：从断点续传，只请求剩余未完成区间（绝不重请已完成字节），首帧进度精确等于断点字节。
+	phase.Store(2)
 	var firstProgress int64 = -1
 	if err := c.Download(context.Background(), Part{URL: s.link.BundleURL(), Size: int64(len(data))}, dst, func(done, total int64) {
 		if firstProgress < 0 {
@@ -261,11 +283,27 @@ func TestParallelDownloadInterruptAndResume(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("断点续传失败：%v", err)
 	}
-	if firstProgress <= 0 || firstProgress >= int64(len(data)) {
-		t.Fatalf("续传首帧进度应反映已有断点字节，实际 %d", firstProgress)
+	if firstProgress != savedDone {
+		t.Fatalf("续传首帧进度应等于 .state 已落盘字节：got=%d want=%d", firstProgress, savedDone)
 	}
-	if servedBytes.Load() >= int64(len(data)) {
-		t.Fatalf("续传不应整份重下：本次发了 %d 字节，总大小 %d", servedBytes.Load(), len(data))
+	reqMu.Lock()
+	reqs := append([]byteSpan(nil), phase2Ranges...)
+	reqMu.Unlock()
+	if len(reqs) == 0 {
+		t.Fatal("续传应发出剩余区间的 Range 请求")
+	}
+	var covered byteSet
+	for _, req := range reqs {
+		for _, r := range saved.Ranges {
+			doneEnd := r.Start + r.Done
+			if req.start < doneEnd && req.end > r.Start {
+				t.Fatalf("续传重复请求了已完成区间：req=[%d,%d) done=[%d,%d)", req.start, req.end, r.Start, doneEnd)
+			}
+		}
+		covered.add(req.start, req.end)
+	}
+	if covered.total != int64(len(data))-savedDone {
+		t.Fatalf("续传请求的唯一字节数应恰好覆盖剩余部分：got=%d want=%d", covered.total, int64(len(data))-savedDone)
 	}
 	got, err := os.ReadFile(dst)
 	if err != nil || !bytes.Equal(got, data) {
@@ -276,17 +314,6 @@ func TestParallelDownloadInterruptAndResume(t *testing.T) {
 			t.Errorf("续传完成后应清理 %s", tmp)
 		}
 	}
-}
-
-type byteCounterRW struct {
-	http.ResponseWriter
-	count *atomic.Int64
-}
-
-func (w *byteCounterRW) Write(p []byte) (int, error) {
-	n, err := w.ResponseWriter.Write(p)
-	w.count.Add(int64(n))
-	return n, err
 }
 
 // 服务端不支持 Range（返回 200 OK）时，必须平滑退回单连接下载并清理临时文件；

@@ -144,7 +144,7 @@ func newRangeScheduler(size int64, conns int, tasks []*rangeTask, done int64, st
 		size:      size,
 		bufSize:   bufSize,
 		minSteal:  minSteal,
-		tasks:     tasks,
+		tasks:     splitUnfinished(tasks, conns, minSteal),
 		done:      done,
 		doneCh:    make(chan struct{}),
 		statePath: statePath,
@@ -156,6 +156,38 @@ func newRangeScheduler(size int64, conns int, tasks []*rangeTask, done int64, st
 		close(s.doneCh)
 	}
 	return s
+}
+
+// splitUnfinished 在续传启动前，若未完成区间少于 conns，将剩余最大的区间预先对半拆开，
+// 避免空闲 worker 刚启动就从正在传输的连接上抢尾段造成无谓断连。
+func splitUnfinished(tasks []*rangeTask, conns int, minSteal int64) []*rangeTask {
+	unfinished := 0
+	for _, t := range tasks {
+		if t.Start+t.Done < t.End {
+			unfinished++
+		}
+	}
+	for unfinished < conns {
+		bestIdx := -1
+		var bestRem int64
+		for i, t := range tasks {
+			if rem := t.End - (t.Start + t.Done); rem >= minSteal && rem > bestRem {
+				bestIdx, bestRem = i, rem
+			}
+		}
+		if bestIdx < 0 {
+			break
+		}
+		best := tasks[bestIdx]
+		mid := best.Start + best.Done + bestRem/2
+		right := &rangeTask{Start: mid, End: best.End}
+		best.End = mid
+		tasks = append(tasks, nil)
+		copy(tasks[bestIdx+2:], tasks[bestIdx+1:])
+		tasks[bestIdx+1] = right
+		unfinished++
+	}
+	return tasks
 }
 
 func (s *rangeScheduler) claim() *rangeTask {
