@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -297,10 +296,7 @@ func TestParallelDownloadFallbackAndErrors(t *testing.T) {
 	rand.Read(data)
 
 	// 1. 服务端忽略 Range 返回 200 OK：自动退回单线程完成。
-	var mu sync.Mutex
 	noRange := httptestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		mu.Unlock()
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(data)

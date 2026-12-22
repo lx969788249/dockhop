@@ -69,7 +69,9 @@ type Server struct {
 	reportedTotal int64               // 上次通知调用方的本轮总大小
 	reportedPos   int64               // 同一轮下载里通知调用方的单调进度上限，防多路并发乱序回退
 	complete      bool
-	contact       time.Time // 新服务器最后一次连过来的时间，见 LastContact
+
+	contactMu sync.Mutex
+	contact   time.Time // 新服务器最后一次连过来的时间，见 LastContact
 }
 
 // 新服务器下载时带上这两个请求头：这一轮里排在这个文件前面的文件合计多少字节、这一轮
@@ -215,8 +217,8 @@ func (s *Server) Shutdown(ctx context.Context) error { return s.srv.Shutdown(ctx
 // LastContact 是新服务器最后一次连过来的时间：取迁移计划、下载（下载时每发出一块都算）、迁入期间报到
 // （见 KeepAlive）、报告迁入结果；还没连过来时是下载服务建起来的时间。扫描端口的程序、路径不对的请求不算。
 func (s *Server) LastContact() time.Time {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.contactMu.Lock()
+	defer s.contactMu.Unlock()
 	return s.contact
 }
 
@@ -230,9 +232,9 @@ func (s *Server) contacted(h http.HandlerFunc) http.HandlerFunc {
 
 // touch 记下新服务器这时连过来了。
 func (s *Server) touch() {
-	s.mu.Lock()
+	s.contactMu.Lock()
 	s.contact = time.Now()
-	s.mu.Unlock()
+	s.contactMu.Unlock()
 }
 
 // alive 是新服务器迁入期间的报到（见 KeepAlive）：记下它连过来了（见 contacted），别的什么都不做。
@@ -314,6 +316,7 @@ func (s *Server) advance(path string, bundle bool, from, to int64, prefixCovered
 	}
 	done := false
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	bs := s.files[path]
 	if bs == nil {
 		bs = &byteSet{}
@@ -335,7 +338,7 @@ func (s *Server) advance(path string, bundle bool, from, to int64, prefixCovered
 	} else {
 		s.reportedTotal, s.reportedPos = reportSize, reportPos
 	}
-	s.mu.Unlock()
+	// 在锁内顺序投递进度与完成通知，确保多路并发写入时下游收到的进度严格单调不乱序。
 	s.notify(Event{Kind: DownloadProgress, Position: reportPos, Size: reportSize, Remote: remote})
 	if done {
 		s.notify(Event{Kind: DownloadComplete, Position: reportPos, Size: reportSize, Remote: remote})
