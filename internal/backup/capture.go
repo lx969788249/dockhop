@@ -77,7 +77,7 @@ func healthyDeps(projects []*projectInfo) map[string][]string {
 	out := map[string][]string{}
 	for _, p := range projects {
 		addProjectDeps(p, func(it, dep *item) {
-			if dep != it && dep.c.State.Running && !slices.Contains(out[it.c.ID], dep.c.ID) {
+			if dep != it && dep.c.State.Running && dep.c.State.Status != "restarting" && !slices.Contains(out[it.c.ID], dep.c.ID) {
 				out[it.c.ID] = append(out[it.c.ID], dep.c.ID)
 			}
 		}, func(s compose.Service) []string { return s.NeedsHealthy() })
@@ -466,15 +466,25 @@ func (h hostTar) entry(tw *tar.Writer, links map[host.FileID]string, p, real str
 	return tw.WriteHeader(hdr)
 }
 
+const fileChangedHint = "停止正在写入该目录的宿主机进程或定时任务后重新运行迁出"
+
 // fileUnchanged 在停机打包读完普通文件后复核文件大小、修改时间和 inode，拦截变长、同长度原地改写或被替换的文件。
 func fileUnchanged(f *os.File, real string, before fs.FileInfo) error {
 	if after, err := f.Stat(); err == nil {
 		if after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) || !os.SameFile(before, after) {
-			return fmt.Errorf("文件 %s 在停机打包期间发生了变化（大小或修改时间改变），可能有宿主机进程仍在写入，已中止打包", real)
+			return &ui.Failure{
+				Kind:   errFileChanged,
+				Reason: fmt.Sprintf("文件 %s 在停机打包期间发生了变化（大小或修改时间改变），可能有宿主机进程仍在写入，已中止打包", real),
+				Hint:   fileChangedHint,
+			}
 		}
 	}
 	if cur, err := os.Lstat(real); err == nil && !os.SameFile(before, cur) {
-		return fmt.Errorf("文件 %s 在停机打包期间被替换了，可能有宿主机进程仍在写入，已中止打包", real)
+		return &ui.Failure{
+			Kind:   errFileChanged,
+			Reason: fmt.Sprintf("文件 %s 在停机打包期间被替换了，可能有宿主机进程仍在写入，已中止打包", real),
+			Hint:   fileChangedHint,
+		}
 	}
 	return nil
 }
@@ -518,7 +528,11 @@ func copyOpen(ctx context.Context, w io.Writer, f io.Reader, p string, size int6
 		return fmt.Errorf("读取 %s 失败：%v", p, err)
 	}
 	if !allowShrink {
-		return fmt.Errorf("文件 %s 在停机打包期间变短了（%d → %d 字节），可能有其他进程仍在写入，已中止打包", p, size, n)
+		return &ui.Failure{
+			Kind:   errFileChanged,
+			Reason: fmt.Sprintf("文件 %s 在停机打包期间变短了（%d → %d 字节），可能有其他进程仍在写入，已中止打包", p, size, n),
+			Hint:   fileChangedHint,
+		}
 	}
 	logf("文件 %s 在打包时变短了（%d → %d 字节），用 0 补齐", p, size, n)
 	_, err = io.CopyN(w, zeroReader{}, size-n)

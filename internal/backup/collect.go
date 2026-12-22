@@ -224,6 +224,10 @@ func collect(ctx context.Context, dc *docker.Client, tool *compose.Tool, inv *in
 		}
 		return usage
 	}
+	var ownExcludes []string
+	if home != "" {
+		ownExcludes = []string{host.RealPath(home)}
+	}
 	vols := map[string]*volumeInfo{}
 	nets := map[string]*networkInfo{}
 	var bindPaths []*bindInfo
@@ -241,7 +245,7 @@ func collect(ctx context.Context, dc *docker.Client, tool *compose.Tool, inv *in
 				if vols[m.Name] != nil {
 					continue
 				}
-				v, err := readVolume(ctx, dc, m.Name, it.c.Image, volumeUsage())
+				v, err := readVolume(ctx, dc, m.Name, it.c.Image, volumeUsage(), ownExcludes)
 				if err != nil {
 					return nil, err
 				}
@@ -289,10 +293,6 @@ func collect(ctx context.Context, dc *docker.Client, tool *compose.Tool, inv *in
 		out.networks = append(out.networks, n)
 	}
 	sort.Slice(out.networks, func(i, j int) bool { return out.networks[i].name < out.networks[j].name })
-	var ownExcludes []string
-	if home != "" {
-		ownExcludes = []string{host.RealPath(home)}
-	}
 	var err error
 	if out.binds, err = mergeBinds(ctx, bindPaths, ownExcludes, screen); err != nil {
 		return nil, err
@@ -333,25 +333,79 @@ func inspectImageMeta(ctx context.Context, dc *docker.Client, id string) (int64,
 	return img.Size, vols
 }
 
-// readVolume 读取数据卷 name 的配置，大小从 usage 里取（没有的记成 -1，表示不知道）。imageID 是用到它的
-// 容器的镜像，打包时用它创建读数据的临时容器。
-func readVolume(ctx context.Context, dc *docker.Client, name, imageID string, usage map[string]int64) (*volumeInfo, error) {
+// readVolume 读取数据卷 name 的配置，大小优先从 usage（/system/df）里取；本机 Docker 上若遇到
+// local 绑定卷报 0/-1 或普通 local 卷缺失用量，回退按宿主机目录统计真实大小（测不到时记为 -1）。
+// imageID 是用到它的容器的镜像，打包时用它创建读数据的临时容器。
+func readVolume(ctx context.Context, dc *docker.Client, name, imageID string, usage map[string]int64, ownExcludes []string) (*volumeInfo, error) {
 	raw, err := dc.InspectVolumeRaw(ctx, name)
 	if err != nil {
 		return nil, fmt.Errorf("读取数据卷 %s 失败：%v", name, err)
 	}
 	v := &volumeInfo{name: name, anonymous: spec.IsAnonymousVolume(name), raw: raw, imageID: imageID, bytes: -1}
 	var meta struct {
-		Driver  string            `json:"Driver"`
-		Options map[string]string `json:"Options"`
-		Labels  map[string]string `json:"Labels"`
+		Driver     string            `json:"Driver"`
+		Mountpoint string            `json:"Mountpoint"`
+		Options    map[string]string `json:"Options"`
+		Labels     map[string]string `json:"Labels"`
 	}
 	_ = json.Unmarshal(raw, &meta)
 	v.driver, v.opts, v.labels = meta.Driver, meta.Options, meta.Labels
 	if size, ok := usage[name]; ok {
 		v.bytes = size
 	}
+	if dc.Local() {
+		v.bytes = estimateLocalVolumeSize(ctx, v, meta.Mountpoint, ownExcludes)
+	}
 	return v, nil
+}
+
+// estimateLocalVolumeSize 在 /system/df 漏算本地数据卷时按实际落盘目录补测体积；远端共享卷与插件卷不碰宿主机路径。
+func estimateLocalVolumeSize(ctx context.Context, v *volumeInfo, mountpoint string, excludes []string) int64 {
+	if dev := spec.LocalBindDevice(v.driver, v.opts); dev != "" {
+		if v.bytes > 0 {
+			return v.bytes
+		}
+		if spec.IsSystemPath(dev) || spec.IsSystemPath(host.RealPath(dev)) {
+			return -1
+		}
+		if n := volumeDirSize(ctx, dev, excludes); n >= 0 {
+			return n
+		}
+		return -1
+	}
+	if v.bytes >= 0 || (v.driver != "" && v.driver != "local") || spec.IsRemoteVolume(v.driver, v.opts) {
+		return v.bytes
+	}
+	// 普通 local 卷的 Mountpoint 位于 Docker 数据目录（如 /var/lib/docker/volumes/.../_data），
+	// 这里只避开根目录，不按宿主机挂载目录的 IsSystemPath 拦截。
+	if mountpoint == "" || filepath.Clean(mountpoint) == "/" {
+		return -1
+	}
+	return volumeDirSize(ctx, mountpoint, excludes)
+}
+
+// volumeDirSize 统计本机数据卷目录的去重/稀疏后实际大小；目录不存在或当前用户无权遍历时返回 -1
+// （打包阶段仍经 Docker 接口以守护进程权限读取，不在此处拦截非 root 用户）。
+func volumeDirSize(ctx context.Context, dir string, excludes []string) int64 {
+	if _, err := os.Stat(dir); err != nil {
+		return -1
+	}
+	s := &sizer{ctx: ctx, excludes: excludes, seen: map[host.FileID]bool{}}
+	_ = walkRoot(dir, s.add)
+	if s.permErr != nil || ctx.Err() != nil {
+		return -1
+	}
+	return s.total
+}
+
+func unknownVolumeNames(vols []*volumeInfo) []string {
+	var out []string
+	for _, v := range vols {
+		if v.bytes < 0 {
+			out = append(out, displayVolume(v))
+		}
+	}
+	return out
 }
 
 // readNetwork 读取网络 name 的配置：驱动、是不是 Compose 建的、子网。

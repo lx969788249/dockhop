@@ -510,3 +510,140 @@ func TestStopWavesAndRestoreWaitHealth(t *testing.T) {
 		t.Fatalf("启动顺序应为 db,worker，实际：%v", startOrder)
 	}
 }
+
+// 源机原本就处于 restarting（反复重启）的容器：停机记录必须保留 "restarting" 形态而非抹成 "running"；
+// 恢复运行后回到 restarting（或稳定 running）视为已恢复并清理停机记录；若彻底退出（exited）或查不到状态仍判失败。
+// 另外 resumeSources 失败时应更新 r.restored、清空 r.stopped（避免 cleanup 二次重复启动），并保留 out-stopped.json。
+func TestRestartingSourceContainerPreservesStateAndRestores(t *testing.T) {
+	// 1. stopSources 记录原始状态，resumeSources 恢复 restarting 容器成功并清理记录。
+	started := false
+	fake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/containers/flaky-id/stop":
+			w.WriteHeader(http.StatusNoContent)
+		case "/containers/flaky-id/start":
+			started = true
+			w.WriteHeader(http.StatusNoContent)
+		case "/containers/flaky-id/json":
+			if !started {
+				io.WriteString(w, `{"Id":"flaky-id","Name":"/flaky","State":{"Status":"exited","Running":false}}`)
+			} else {
+				io.WriteString(w, `{"Id":"flaky-id","Name":"/flaky","State":{"Status":"restarting","Running":true}}`)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+		return true
+	})
+	flaky := &docker.Container{ID: "flaky-id", Name: "/flaky"}
+	flaky.State.Status = "restarting"
+	flaky.State.Running = true
+	r := testRun(t, Deps{Docker: fake.Client()}, Options{})
+	if _, err := r.stopSources(context.Background(), &collected{sel: &selection{items: []*item{{c: flaky}}}}); err != nil {
+		t.Fatalf("stopSources 不应失败：%v", err)
+	}
+	if len(r.stopped) != 1 || r.stopped[0].State != "restarting" {
+		t.Fatalf("应记录原始状态 restarting，实际：%+v", r.stopped)
+	}
+	if err := r.resumeSources(context.Background(), time.Now()); err != nil {
+		t.Fatalf("原本就是 restarting 的容器恢复后回到 restarting 不应判失败：%v", err)
+	}
+	if r.restored != 1 || len(r.stopped) != 0 {
+		t.Fatalf("恢复后计数与状态不对：restored=%d stopped=%d", r.restored, len(r.stopped))
+	}
+	if _, err := os.Stat(statePath(r.Home)); !os.IsNotExist(err) {
+		t.Fatalf("恢复成功后应删除停机记录：%v", err)
+	}
+
+	// 2. 原本 restarting 的容器若启动后彻底退出或查询持续 503，仍必须判恢复失败。
+	for _, tc := range []struct {
+		name string
+		resp string
+	}{
+		{"启动后彻底退出", `{"Id":"flaky-id","Name":"/flaky","State":{"Status":"exited","Running":false,"ExitCode":1}}`},
+		{"查询持续 503", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := false
+			f := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+				switch r.URL.Path {
+				case "/containers/flaky-id/start":
+					up = true
+					w.WriteHeader(http.StatusNoContent)
+				case "/containers/flaky-id/json":
+					if !up {
+						io.WriteString(w, `{"Id":"flaky-id","Name":"/flaky","State":{"Status":"exited","Running":false}}`)
+						return true
+					}
+					if tc.resp == "" {
+						http.Error(w, `{"message":"unavailable"}`, http.StatusServiceUnavailable)
+						return true
+					}
+					io.WriteString(w, tc.resp)
+				default:
+					http.NotFound(w, r)
+				}
+				return true
+			})
+			var out bytes.Buffer
+			if failed := restoreStates(context.Background(), f.Client(), []StoppedContainer{{Name: "flaky", ID: "flaky-id", State: "restarting"}}, ui.New(&out, false, nil)); len(failed) != 1 {
+				t.Fatalf("%s 应判失败，实际：%v", tc.name, failed)
+			}
+		})
+	}
+
+	// 3. RecoverInterrupted 认出原为 restarting 且当前已是 restarting 的容器已恢复，清理停机记录。
+	home := t.TempDir()
+	if err := writeStopped(home, "", []StoppedContainer{{Name: "flaky", ID: "flaky-id", State: "restarting"}}); err != nil {
+		t.Fatal(err)
+	}
+	recFake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/containers/flaky-id/json" {
+			io.WriteString(w, `{"Id":"flaky-id","Name":"/flaky","State":{"Status":"restarting","Running":true}}`)
+			return true
+		}
+		http.NotFound(w, r)
+		return true
+	})
+	var recOut bytes.Buffer
+	if err := RecoverInterrupted(context.Background(), recFake.Client(), home, ui.New(&recOut, false, nil), ui.NewPrompter(nil, &recOut)); err != nil {
+		t.Fatalf("RecoverInterrupted 不应失败：%v", err)
+	}
+	if _, err := os.Stat(statePath(home)); !os.IsNotExist(err) {
+		t.Fatalf("原本 restarting 且当前已 restarting 应清理停机记录：%v", err)
+	}
+
+	// 4. resumeSources 失败时应记下已恢复数并清空 r.stopped（cleanup 不重复启动），且保留停机记录。
+	startCalls := 0
+	failFake := dockertest.New(t, func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/containers/web-id/start":
+			startCalls++
+			w.WriteHeader(http.StatusNoContent)
+		case "/containers/web-id/json":
+			io.WriteString(w, `{"Id":"web-id","Name":"/web","State":{"Status":"exited","Running":false,"ExitCode":1}}`)
+		default:
+			http.NotFound(w, r)
+		}
+		return true
+	})
+	rFail := testRun(t, Deps{Docker: failFake.Client()}, Options{})
+	list := []StoppedContainer{{Name: "web", ID: "web-id", State: "running"}}
+	if err := writeStopped(rFail.Home, "", list); err != nil {
+		t.Fatal(err)
+	}
+	rFail.stopped, rFail.toRestore = list, 1
+	if err := rFail.resumeSources(context.Background(), time.Now()); err == nil {
+		t.Fatal("恢复失败时 resumeSources 必须报错")
+	}
+	rFail.cleanup()
+	if startCalls != 1 {
+		t.Fatalf("cleanup 不应重复尝试启动已失败的源容器，实际 /start 调用 %d 次", startCalls)
+	}
+	if rFail.restored != 0 {
+		t.Fatalf("rFail.restored = %d，应为 0", rFail.restored)
+	}
+	if _, err := os.Stat(statePath(rFail.Home)); err != nil {
+		t.Fatalf("恢复失败时必须保留停机记录供下次补救：%v", err)
+	}
+}

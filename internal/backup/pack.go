@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/lx969788249/dockhop/internal/bundle"
@@ -147,11 +149,11 @@ func (r *run) stopSources(ctx context.Context, col *collected) ([]string, error)
 	for wi, wave := range stopWaves(&inventory{byName: indexByName(all), byID: indexByID(all)}, all, col.projects...) {
 		var w []StoppedContainer
 		for _, it := range wave {
-			if it.c.State.Running {
+			if it.c.State.Running || it.c.State.Status == "restarting" {
 				w = append(w, StoppedContainer{
 					Name:       it.name(),
 					ID:         it.c.ID,
-					State:      stateName("running", it.c.State.Paused),
+					State:      stoppedState(it.c),
 					Wave:       wi + 1, // 1 起始：恢复时按最大批次往批次 1 逆序并发拉起
 					WaitHealth: waitHealth[it.c.ID],
 				})
@@ -171,7 +173,7 @@ func (r *run) stopSources(ctx context.Context, col *collected) ([]string, error)
 	r.stopped, r.toRestore = stopList, len(stopList)
 	forced, err := stopContainers(ctx, r.Docker, waves, s)
 	if err != nil {
-		return nil, &ui.Failure{Err: err, Hint: "执行 docker ps 检查容器状态"}
+		return nil, &ui.Failure{Kind: errStopSource, Err: err, Hint: "执行 docker ps 检查容器状态"}
 	}
 	r.Test.PauseAt(ctx, r.Home, "after-stop")
 	return forced, nil
@@ -185,12 +187,12 @@ func (r *run) resumeSources(ctx context.Context, downStart time.Time) error {
 	var failed []string
 	r.Screen.Finish(ctx, func(ctx context.Context) { failed = restoreStates(ctx, r.Docker, r.stopped, r.Screen) })
 	r.downtime = time.Since(downStart)
+	r.restored = len(r.stopped) - len(failed)
+	r.stopped = nil
 	if len(failed) > 0 {
-		return &ui.Failure{Reason: fmt.Sprintf("有 %d 个源容器没能恢复原来的状态：%s", len(failed), strings.Join(failed, "、")),
+		return &ui.Failure{Kind: errRestoreStopped, Reason: fmt.Sprintf("有 %d 个源容器没能恢复原来的状态：%s", len(failed), strings.Join(failed, "、")),
 			Hint: "立即执行 docker ps -a 检查，并用 docker start 容器名 手动启动"}
 	}
-	r.restored = len(r.stopped)
-	r.stopped = nil
 	_ = removeStopped(r.Home)
 	return nil
 }
@@ -204,7 +206,7 @@ func (r *run) packContainers(ctx context.Context, w *bundle.Writer, m *bundle.Ma
 		s.Count("检查容器里的改动", i+1, len(col.sel.items), it.name())
 		moved, keep, dirs, deleted, err := layerState(ctx, dc, it)
 		if err != nil {
-			return 0, &ui.Failure{Reason: "检查容器 " + it.name() + " 的改动失败", Err: err}
+			return 0, &ui.Failure{Kind: errPackChanges, Reason: "检查容器 " + it.name() + " 的改动失败", Err: err}
 		}
 		mc := bundle.Container{Name: it.name(), ID: it.c.ID, Image: it.c.Config.Image, ImageID: it.c.Image,
 			Project: projectOf(col, it), Service: it.c.Config.Labels[labelService],
@@ -212,7 +214,7 @@ func (r *run) packContainers(ctx context.Context, w *bundle.Writer, m *bundle.Ma
 		if moved != "" {
 			tag := strings.ToLower(it.c.ID[:12])
 			if err := dc.TagImage(ctx, it.c.Image, "dockhop-image", tag); err != nil {
-				return 0, &ui.Failure{Reason: "容器 " + it.name() + " 的镜像没法导出", Err: err}
+				return 0, &ui.Failure{Kind: errPackChanges, Reason: "容器 " + it.name() + " 的镜像没法导出", Err: err}
 			}
 			r.tempTags = append(r.tempTags, "dockhop-image:"+tag)
 			mc.OldImage = "dockhop-image:" + tag
@@ -224,7 +226,7 @@ func (r *run) packContainers(ctx context.Context, w *bundle.Writer, m *bundle.Ma
 			parts, n, err := r.addStream(w, "changes/"+it.name(), "容器 "+it.name()+" 里的改动", rc, col.layerBytes[it])
 			rc.Close()
 			if err != nil {
-				return 0, &ui.Failure{Reason: "打包容器 " + it.name() + " 里的改动失败", Err: err}
+				return 0, &ui.Failure{Kind: errPackChanges, Reason: "打包容器 " + it.name() + " 里的改动失败", Err: err, Hint: diskHint(err)}
 			}
 			packed += n
 			mc.Changes = &bundle.Changes{Paths: keep, Dirs: dirs, Deleted: deleted, Bytes: n, Parts: parts}
@@ -242,12 +244,12 @@ func (r *run) packVolumes(ctx context.Context, w *bundle.Writer, m *bundle.Manif
 	for i, v := range col.volumes {
 		rc, err := openVolume(ctx, r.Docker, v, fmt.Sprintf("dockhop-helper-%s-%d", r.rid, i+1), lockPath(r.Home))
 		if err != nil {
-			return 0, &ui.Failure{Err: err}
+			return 0, &ui.Failure{Kind: errPackVolume, Err: err}
 		}
 		parts, n, stats, err := r.addVerifiedStream(w, "volumes/"+v.name, "卷 "+displayVolume(v), rc, max(v.bytes, 0), "dockhop-data")
 		rc.Close()
 		if err != nil {
-			return 0, &ui.Failure{Reason: "打包数据卷 " + displayVolume(v) + " 失败", Err: err}
+			return 0, &ui.Failure{Kind: errPackVolume, Reason: "打包数据卷 " + displayVolume(v) + " 失败", Err: err, Hint: diskHint(err)}
 		}
 		packed += n
 		st := stats
@@ -305,7 +307,7 @@ func (r *run) packHost(ctx context.Context, w *bundle.Writer, m *bundle.Manifest
 		}
 		rc.Close()
 		if err != nil {
-			return 0, &ui.Failure{Reason: root.fail, Err: err}
+			return 0, &ui.Failure{Kind: errPackHost, Reason: root.fail, Err: err, Hint: diskHint(err)}
 		}
 		parts[root.stream] = n
 		packed += size
@@ -645,6 +647,13 @@ func (r *run) addStream(w *bundle.Writer, prefix, label string, rc io.Reader, to
 	parts, n, err := w.AddStream(prefix, io.TeeReader(rc, p))
 	p.Done(err)
 	return parts, n, err
+}
+
+func diskHint(err error) string {
+	if errors.Is(err, syscall.ENOSPC) {
+		return "执行 df -h 检查磁盘空间，或在命令前面加上 DOCKHOP_HOME=空间更大的目录 再运行"
+	}
+	return ""
 }
 
 func displayVolume(v *volumeInfo) string {

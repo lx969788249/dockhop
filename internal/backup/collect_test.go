@@ -710,3 +710,98 @@ secrets:
 		t.Fatalf("目标路径变更必须报差异：%v", err)
 	}
 }
+
+// /system/df 漏算或返回 0/-1 时：
+//   - 本机 Docker 的 local 绑定卷（o=bind, device=/路径）应回退统计 device 目录大小；
+//   - 本机 Docker 的普通 local 卷在 /system/df 缺失或失败时，应回退统计 Mountpoint 大小；
+//   - 远端/插件卷与非本机 Docker（tcp://）绝不读本机目录，保持未知（-1）。
+func TestCollectLocalVolumeSizeFallback(t *testing.T) {
+	bindDev := t.TempDir()
+	mountDir := t.TempDir()
+	remoteDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bindDev, "db.bin"), make([]byte, 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mountDir, "data.bin"), make([]byte, 8192), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(remoteDir, "nfs.bin"), make([]byte, 16384), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := func(w http.ResponseWriter, r *http.Request) bool {
+		switch r.URL.Path {
+		case "/containers/json":
+			io.WriteString(w, `[{"Id":"web-id","Names":["/web"],"State":"running"}]`)
+		case "/containers/web-id/json":
+			io.WriteString(w, `{"Id":"web-id","Name":"/web","Image":"sha256:img","Config":{"Image":"alpine"},"State":{"Status":"running","Running":true},`+
+				`"Mounts":[{"Type":"volume","Name":"vbind","Destination":"/a","RW":true},`+
+				`{"Type":"volume","Name":"vlocal","Destination":"/b","RW":true},`+
+				`{"Type":"volume","Name":"vnfs","Destination":"/c","RW":true}]}`)
+		case "/system/df":
+			// vbind 报 0，vlocal 与 vnfs 缺失（模拟 /system/df 漏算或未返回）
+			io.WriteString(w, `{"Volumes":[{"Name":"vbind","UsageData":{"Size":0}}]}`)
+		case "/images/sha256:img/json":
+			io.WriteString(w, `{"Id":"sha256:img","Size":100}`)
+		case "/volumes":
+			io.WriteString(w, `{"Volumes":[]}`)
+		case "/volumes/vbind":
+			fmt.Fprintf(w, `{"Name":"vbind","Driver":"local","Options":{"type":"none","o":"bind","device":%q}}`, bindDev)
+		case "/volumes/vlocal":
+			fmt.Fprintf(w, `{"Name":"vlocal","Driver":"local","Mountpoint":%q}`, mountDir)
+		case "/volumes/vnfs":
+			fmt.Fprintf(w, `{"Name":"vnfs","Driver":"local","Mountpoint":%q,"Options":{"type":"nfs","o":"addr=10.0.0.1","device":":/export"}}`, remoteDir)
+		default:
+			return false
+		}
+		return true
+	}
+
+	// 1. 本机 Docker（unix socket）：vbind 和 vlocal 回退测出真实大小，vnfs 保持 -1。
+	localFake := dockertest.New(t, handler, dockertest.Socket())
+	var out bytes.Buffer
+	s := ui.New(&out, false, nil)
+	inv, err := buildInventory(context.Background(), localFake.Client(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	col, err := collect(context.Background(), localFake.Client(), nil, inv, &selection{units: inv.units, items: inv.units[0].items}, "", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int64{}
+	for _, v := range col.volumes {
+		got[v.name] = v.bytes
+	}
+	if got["vbind"] != 4096 {
+		t.Errorf("local 绑定卷 /system/df 返回 0 时应回退统计 device 目录：got=%d want=4096", got["vbind"])
+	}
+	if got["vlocal"] != 8192 {
+		t.Errorf("普通 local 卷 /system/df 缺失时应回退统计 Mountpoint：got=%d want=8192", got["vlocal"])
+	}
+	if got["vnfs"] != -1 {
+		t.Errorf("远端共享卷不应读本机目录，应保持 -1：got=%d", got["vnfs"])
+	}
+	if unk := unknownVolumeNames(col.volumes); strings.Join(unk, ",") != "vnfs" {
+		t.Errorf("无法估算大小的卷应只有 vnfs，实际：%v", unk)
+	}
+
+	// 2. 远端 Docker（tcp）：绝不读本机目录。
+	remoteFake := dockertest.New(t, handler)
+	inv2, err := buildInventory(context.Background(), remoteFake.Client(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	col2, err := collect(context.Background(), remoteFake.Client(), nil, inv2, &selection{units: inv2.units, items: inv2.units[0].items}, "", s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range col2.volumes {
+		if v.name == "vbind" && v.bytes != 0 {
+			t.Errorf("非本机 Docker 的 vbind 不应读本机目录：got=%d", v.bytes)
+		}
+		if v.name == "vlocal" && v.bytes != -1 {
+			t.Errorf("非本机 Docker 的 vlocal 不应读本机目录：got=%d", v.bytes)
+		}
+	}
+}

@@ -104,7 +104,7 @@ func Run(ctx context.Context, d Deps, o Options) error {
 	r.cleanup()
 	end := r.ending(ctx, err)
 	if end == endFailed && d.Failed != nil {
-		d.Failed(r.failPoint())
+		d.Failed(r.failPoint(err))
 	}
 	return r.report(end)
 }
@@ -224,6 +224,9 @@ func (r *run) steps(ctx context.Context) error {
 		for _, f := range p.skipped {
 			s.Warn("Compose 项目 %s 目录里未挂载进容器的大文件 %s 没有迁移（超过 100MB，容器挂载目录和数据卷不限大小）；需要的话请手动复制", p.u.project, f)
 		}
+	}
+	if unknown := unknownVolumeNames(col.volumes); len(unknown) > 0 {
+		s.Warn("数据卷 %s 大小无法估算，未计入磁盘空间检查；如打包时磁盘不足，可用 DOCKHOP_HOME=空间更大的目录 重试", ui.Names(unknown))
 	}
 	need := col.dataBytes() + col.imageBytes
 	dockerRoot := ""

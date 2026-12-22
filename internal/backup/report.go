@@ -2,10 +2,22 @@ package backup
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"syscall"
 	"time"
 
 	"github.com/lx969788249/dockhop/internal/ui"
+)
+
+// 停机打包与恢复阶段的错误类别（ui.Failure 的 Kind），用于 failPoint 精准区分不含隐私的固定错误点。
+var (
+	errStopSource     = errors.New("停止源容器失败")
+	errPackChanges    = errors.New("打包容器改动失败")
+	errPackVolume     = errors.New("打包数据卷失败")
+	errPackHost       = errors.New("打包宿主机数据失败")
+	errFileChanged    = errors.New("停机打包期间文件发生变化")
+	errRestoreStopped = errors.New("恢复源容器失败")
 )
 
 // 结果摘要：迁出成功、新服务器只迁入了一部分、失败或被中断时分别怎么说，停机多久，停下的
@@ -62,12 +74,25 @@ func StepPoint(step int) string {
 	}
 }
 
-func (r *run) failPoint() string {
+func (r *run) failPoint(err error) string {
+	switch {
+	case errors.Is(err, errRestoreStopped), r.toRestore > 0 && r.restored < r.toRestore:
+		return "out:restore_stopped"
+	case errors.Is(err, syscall.ENOSPC):
+		return "out:disk_full"
+	case errors.Is(err, errStopSource):
+		return "out:stop"
+	case errors.Is(err, errPackChanges):
+		return "out:pack_changes"
+	case errors.Is(err, errPackVolume):
+		return "out:pack_volume"
+	case errors.Is(err, errFileChanged):
+		return "out:pack_changed"
+	case errors.Is(err, errPackHost):
+		return "out:pack_host"
+	}
 	if p := StepPoint(r.Screen.Step()); p != "" {
 		return p
-	}
-	if r.toRestore > 0 && r.restored < r.toRestore {
-		return "out:restore_stopped"
 	}
 	if r.server != nil {
 		return "out:serve"

@@ -2,6 +2,15 @@
 
 现在是怎么设计的见 [design.md](design.md)，这里只记每个版本在设计上改了什么、为什么改。给用户看的更新说明在 GitHub 的发布页上（也写在 Git 的附注标签里）。
 
+## 下一个版本
+
+围绕源端停机打包（`out:pack`）线上失败排查中暴露的四处结构性缺陷做根因修复：
+
+- 修复（源机 `restarting` 容器停机恢复形态统一）：`backup/state.go` 与 `backup/pack.go` 新增 `stoppedState` 在停机记录里如实保留 `running`、`paused`、`restarting` 三种形态（不再把 `restarting` 抹成 `running`）；`restored` 与 `verifySourceStarted` 按原形态核对（原本就在重启循环的容器重新拉起后回到运行或重启循环即视为回到原状，彻底退出或查询失败仍判失败；原为 `running` 的容器进入 `restarting` 依然严格拦截）；`healthyDeps` 不再等待原为 `restarting` 的上游容器健康就绪；`resumeSources` 在恢复结束后立即更新 `r.restored` 并清空 `r.stopped`（失败时保留 `out-stopped.json`），消除 `cleanup` 重复拉起与重复报错。
+- 修复（迁出失败点精准分类与解除 `out:restore_stopped` 遮蔽）：`backup/report.go` 为停机打包阶段定义语义错误类别（`errStopSource`、`errPackChanges`、`errPackVolume`、`errFileChanged`、`errPackHost`、`errRestoreStopped`），`failPoint(err)` 改为先按源容器未全恢复（`out:restore_stopped`）、写盘满（`syscall.ENOSPC` → `out:disk_full`）与语义类别映射固定错误点（`out:stop`、`out:pack_changes`、`out:pack_volume`、`out:pack_changed`、`out:pack_host`），再退回步骤号；同步为写盘 `ENOSPC` 与打包期间宿主机文件变化补上排查建议。
+- 修复（源端本地数据卷体积估算回退）：`backup/collect.go` 的 `readVolume` 在本机 Docker 上遇到 `local` 绑定卷（`o=bind`/`rbind`）被 `/system/df` 报 `0/-1` 或普通 `local` 卷缺失用量时，通过 `estimateLocalVolumeSize` / `volumeDirSize` 复用 `sizer` 按实际宿主机目录补测（自动避开远端共享卷、插件卷、非本机 Docker 与不可读目录权限拦截）；对仍无法估算的卷在停机前显式发出警告，减少打包中途写满磁盘的风险。
+- 修复（`host.Xattrs` 跨文件系统读取容错）：`internal/host/meta.go` 抽出可单测的 `readXattrs` 与 `xattrReadUnsupported`，对 FUSE/CIFS/网盘及软链接/设备文件等不支持或不允许扩展属性读取时返回的 `EOPNOTSUPP`/`ENOSYS`/`EPERM`/`EINVAL` 视为无属性或跳过单项，同时严格保留 `EACCES`/`ENOENT`/`EIO` 等真实故障。
+
 ## v1.4.0
 
 集中修复代码审查发现的三项核心迁移缺陷（自选下载目录误删风险、单盘迁入空间低估、Compose 文件型 `secrets`/`configs` 误报挂载漂移）及两处命令说明歧义，并将构建工具链升级至 Go 1.27.5。发布前结构体检（`internal/codecheck`）：1066 个函数，认知复杂度中位 3 / 95% 20 / 99% 33 / 最大 64，最深嵌套 4 层，例外表仍仅保留原有 `spec Rebuild.Build`（零新增）。

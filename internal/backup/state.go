@@ -27,7 +27,7 @@ const stateFile = "out-stopped.json"
 type StoppedContainer struct {
 	Name       string   `json:"name"`
 	ID         string   `json:"id"`
-	State      string   `json:"state"`                 // 原来的状态：running 或 paused
+	State      string   `json:"state"`                 // 原来的状态：running、paused 或 restarting
 	Wave       int      `json:"wave,omitempty"`        // 依赖批次（1 起）：大号批次先启动，同批次互不依赖并发启动
 	WaitHealth []string `json:"wait_health,omitempty"` // 启动前需等待健康就绪的上游容器 ID（depends_on service_healthy）
 }
@@ -145,14 +145,32 @@ func RecoverInterrupted(ctx context.Context, dc *docker.Client, home string, scr
 	return removeStopped(home)
 }
 
-// restored 表示容器已经是记录里原来的稳定状态（反复重启中的容器虽然 Running=true，但不算已恢复）。
-// 原来暂停的要还在暂停：停机打包时先恢复运行再停止，恢复时先启动再暂停，在这两步之间被强制结束的话，
-// 容器在运行但没有暂停，还要再暂停。
-func restored(c StoppedContainer, ct *docker.Container) bool {
-	if !ct.State.Running || ct.State.Status == "restarting" {
-		return false
+// stoppedState 返回停机前容器的规范原始状态（running、paused 或 restarting），
+// 与恢复判定（restored、verifySourceStarted）保持同一种形态。
+func stoppedState(c *docker.Container) string {
+	switch {
+	case c.State.Paused:
+		return "paused"
+	case c.State.Status == "restarting":
+		return "restarting"
+	default:
+		return "running"
 	}
-	return c.State != "paused" || ct.State.Paused
+}
+
+// restored 表示容器已经是记录里原来的状态：
+//   - 原为 running：必须稳定运行（restarting 虽然 Running=true，但不算已恢复）；
+//   - 原为 paused：必须处于暂停；
+//   - 原为 restarting：已重新拉起（运行中或继续按重启策略重启）即视为回到原状。
+func restored(c StoppedContainer, ct *docker.Container) bool {
+	switch c.State {
+	case "restarting":
+		return ct.State.Running || ct.State.Status == "restarting"
+	case "paused":
+		return ct.State.Running && ct.State.Status != "restarting" && ct.State.Paused
+	default:
+		return ct.State.Running && ct.State.Status != "restarting"
+	}
 }
 
 // restoreCheckDelay 是恢复源容器启动后二次确认稳定状态的短暂间隔；
@@ -241,7 +259,7 @@ func restoreOneSource(ctx context.Context, dc *docker.Client, c StoppedContainer
 		screen.Detail("恢复源容器 %s 前读不到状态：%v", c.Name, err)
 		return false
 	}
-	if !ct.State.Running {
+	if !ct.State.Running && ct.State.Status != "restarting" {
 		if err := dc.StartContainer(ctx, c.ID); err != nil {
 			// 超时等不确定结果时按原 ID 复查：Docker 可能已在后台把容器启动起来。
 			screen.Detail("启动 %s 返回错误（%v），复查容器当前状态", c.Name, err)
@@ -288,14 +306,14 @@ func waitSourceHealthy(ctx context.Context, dc *docker.Client, depID, waiter str
 	}
 }
 
-// verifySourceStarted 确认源容器启动后确实处于稳定运行状态：
+// verifySourceStarted 确认源容器启动后确实回到期望状态：
 //   - 状态查询持续失败（如 Docker 503）绝不误判为已恢复；
-//   - 处于 restarting 或立刻退出的容器绝不误判为已恢复；
-//   - 对原为 running 的容器做两次确认，捕获“刚显示 running 随即退出”的闪退情况。
+//   - 原为 running/paused 的容器处于 restarting 或立刻退出绝不误判为已恢复，对 running 做两次确认捕获闪退；
+//   - 原为 restarting 的容器只需确认已重新拉起（running 或 restarting），彻底退出仍判失败。
 func verifySourceStarted(ctx context.Context, dc *docker.Client, c StoppedContainer, screen *ui.Screen) bool {
 	stable := 0
 	need := 2
-	if c.State == "paused" {
+	if c.State == "paused" || c.State == "restarting" {
 		need = 1
 	}
 	for attempt := 0; attempt < 3; attempt++ {
@@ -312,11 +330,11 @@ func verifySourceStarted(ctx context.Context, dc *docker.Client, c StoppedContai
 			stable = 0
 			continue
 		}
-		if !after.State.Running {
+		if !after.State.Running && after.State.Status != "restarting" {
 			screen.Detail("启动 %s 后容器退出了（状态 %s，退出码 %d）", c.Name, after.State.Status, after.State.ExitCode)
 			return false
 		}
-		if after.State.Status == "restarting" {
+		if c.State != "restarting" && after.State.Status == "restarting" {
 			screen.Detail("启动 %s 后容器正在反复重启", c.Name)
 			stable = 0
 			continue

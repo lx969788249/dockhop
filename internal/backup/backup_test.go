@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -184,28 +186,93 @@ func outSteps(t *testing.T, size int64, port int) error {
 	return testRun(t, Deps{Docker: fake.Client()}, Options{Include: []string{"web"}, Port: port}).steps(context.Background())
 }
 
-func TestFailPoint(t *testing.T) {
-	r := testRun(t, Deps{}, Options{})
-	r.Screen.Begin(4, totalSteps, "停机打包数据")
-	if got := r.failPoint(); got != "out:pack" {
-		t.Errorf("第 4 步 = %q，应为 out:pack", got)
+type enospcWriter struct{ left int }
+
+func (w *enospcWriter) Write(p []byte) (int, error) {
+	if w.left <= 0 {
+		return 0, &os.PathError{Op: "write", Path: "bundle", Err: syscall.ENOSPC}
 	}
-	r.Screen.Fail()
-	if got := r.failPoint(); got != "out:pack" {
-		t.Errorf("Fail() 后仍应为 out:pack，实际 %q", got)
+	if len(p) > w.left {
+		n := w.left
+		w.left = 0
+		return n, &os.PathError{Op: "write", Path: "bundle", Err: syscall.ENOSPC}
+	}
+	w.left -= len(p)
+	return len(p), nil
+}
+
+func TestFailPoint(t *testing.T) {
+	// 与 worker/src/index.js 的 POINT_RE 保持一致，确保所有错误点都会被线上接收。
+	pointRe := regexp.MustCompile(`^(in|out):[a-z_]{1,24}$`)
+	check := func(name string, r *run, err error, want string) {
+		t.Helper()
+		got := r.failPoint(err)
+		if got != want {
+			t.Errorf("%s = %q，应为 %q", name, got, want)
+		}
+		if !pointRe.MatchString(got) {
+			t.Errorf("%s 返回的 %q 不符合 Worker 白名单正则", name, got)
+		}
 	}
 
-	r2 := testRun(t, Deps{}, Options{})
-	r2.toRestore, r2.restored = 2, 1
-	if got := r2.failPoint(); got != "out:restore_stopped" {
-		t.Errorf("源容器未全恢复 = %q，应为 out:restore_stopped", got)
+	step4 := func() *run {
+		r := testRun(t, Deps{}, Options{})
+		r.Screen.Begin(4, totalSteps, "停机打包数据")
+		return r
 	}
+	r := step4()
+	check("第 4 步通用错误", r, errors.New("boom"), "out:pack")
+	r.Screen.Fail()
+	check("Fail() 后仍保持第 4 步", r, errors.New("boom"), "out:pack")
+
+	// 第 4 步内源容器未全恢复（无论来自 resumeSources 还是 cleanup），不能被 out:pack 遮蔽。
+	r2 := step4()
+	r2.toRestore, r2.restored = 2, 1
+	check("第 4 步内源容器未全恢复", r2, errors.New("boom"), "out:restore_stopped")
+	check("resumeSources 返回 errRestoreStopped", step4(), &ui.Failure{Kind: errRestoreStopped, Reason: "恢复失败"}, "out:restore_stopped")
+
+	// 第 4 步内按真实根因细分错误点。
+	check("停止源容器失败", step4(), &ui.Failure{Kind: errStopSource, Reason: "停不下"}, "out:stop")
+	check("打包容器改动失败", step4(), &ui.Failure{Kind: errPackChanges, Reason: "改动失败"}, "out:pack_changes")
+	check("打包数据卷失败", step4(), &ui.Failure{Kind: errPackVolume, Reason: "卷失败"}, "out:pack_volume")
+	check("打包宿主机数据失败", step4(), &ui.Failure{Kind: errPackHost, Reason: "目录失败"}, "out:pack_host")
+	changedErr := copyOpen(context.Background(), io.Discard, strings.NewReader("abc"), "/data/a.db", 8, false, t.Logf)
+	check("打包期间文件变化", step4(), &ui.Failure{Kind: errPackHost, Reason: "打包目录失败", Err: changedErr}, "out:pack_changed")
+	if ui.HintOf(&ui.Failure{Kind: errPackHost, Reason: "打包目录失败", Err: changedErr}) == "" {
+		t.Error("文件变化错误应保留排查建议")
+	}
+
+	// 磁盘写满（经过真实 bundle.Writer 的 tar→zstd→age 流水线）必须透传 ENOSPC 并识别为 out:disk_full。
+	link, _ := crypto.NewLink("1.2.3.4", 8080)
+	bw, err := bundle.NewWriter(&enospcWriter{left: 512}, link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, 256<<10)
+	for i := range payload {
+		payload[i] = byte(i*31 + i/257) // 不可压缩数据，确保密文写出超过 512 字节触发 ENOSPC
+	}
+	_, _, werr := bw.AddStream("volumes/big", bytes.NewReader(payload))
+	if werr == nil {
+		werr = bw.Close()
+	}
+	if !errors.Is(werr, syscall.ENOSPC) {
+		t.Fatalf("bundle.Writer 写入磁盘满时必须保留 syscall.ENOSPC 以便分类，实际：%v", werr)
+	}
+	volDiskErr := &ui.Failure{Kind: errPackVolume, Reason: "打包数据卷失败", Err: werr, Hint: diskHint(werr)}
+	check("打包数据卷写满磁盘", step4(), volDiskErr, "out:disk_full")
+	if volDiskErr.Hint == "" {
+		t.Error("磁盘写满时应给出空间检查建议")
+	}
+
+	r5 := testRun(t, Deps{}, Options{})
+	r5.Screen.Begin(5, totalSteps, "打包镜像")
+	check("第 5 步通用错误", r5, errors.New("boom"), "out:images")
+	check("第 5 步写满磁盘", r5, &ui.Failure{Reason: "导出镜像失败", Err: werr}, "out:disk_full")
 
 	r3 := testRun(t, Deps{}, Options{})
 	r3.server = &transfer.Server{}
-	if got := r3.failPoint(); got != "out:serve" {
-		t.Errorf("传输阶段 = %q，应为 out:serve", got)
-	}
+	check("传输阶段", r3, nil, "out:serve")
 
 	if StepPoint(0) != "" || StepPoint(5) != "out:images" {
 		t.Errorf("StepPoint 异常：0=%q 5=%q", StepPoint(0), StepPoint(5))
