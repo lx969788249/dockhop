@@ -479,3 +479,58 @@ func TestDownloadResetsRetriesOnProgressAndAbortsStall(t *testing.T) {
 		t.Fatalf("下载内容不一致：%d 字节 %v", len(got), err)
 	}
 }
+
+// 多路分片下载时，服务端必须按实际覆盖的字节区间统计进度：
+// 后半段分片先传完时，进度不能瞬间跳到 100%，也不能在前半段还没传完前提前触发 DownloadComplete；
+// 重复重传已覆盖区间时不能重复计字节，全部区间覆盖完后才触发一次 DownloadComplete。
+func TestServerParallelRangeProgress(t *testing.T) {
+	s := startTestServer(t)
+	size := int64(len(s.data)) // 3MB
+	half := size / 2
+
+	// 先下载后半段 [half, size-1]
+	resp, tail := get(t, s.link, s.link.BundleURL(), fmt.Sprintf("bytes=%d-%d", half, size-1))
+	if resp.StatusCode != http.StatusPartialContent || int64(len(tail)) != size-half {
+		t.Fatalf("后半段分片下载不对：%d %d", resp.StatusCode, len(tail))
+	}
+	if s.rec.has(DownloadComplete) {
+		t.Fatal("前半段还没下载，后半段传完时绝不能提前触发 DownloadComplete")
+	}
+	s.rec.mu.Lock()
+	var afterTail int64
+	for _, e := range s.rec.events {
+		if e.Kind == DownloadProgress {
+			afterTail = e.Position
+		}
+	}
+	s.rec.mu.Unlock()
+	if afterTail != size-half {
+		t.Fatalf("只下了后半段时进度应为 %d，实际 %d", size-half, afterTail)
+	}
+
+	// 重传后半段的一小块（模拟断线重传）：覆盖字节数不能增加，也不能误报完成。
+	resp, _ = get(t, s.link, s.link.BundleURL(), fmt.Sprintf("bytes=%d-%d", half, half+4095))
+	if resp.StatusCode != http.StatusPartialContent || s.rec.has(DownloadComplete) {
+		t.Fatalf("重传已覆盖区间不应触发完成：%d", resp.StatusCode)
+	}
+
+	// 再下载前半段 [0, half-1]：全部覆满后应触发 DownloadComplete 且进度到 size。
+	resp, head := get(t, s.link, s.link.BundleURL(), fmt.Sprintf("bytes=0-%d", half-1))
+	if resp.StatusCode != http.StatusPartialContent || !bytes.Equal(append(head, tail...), s.data) {
+		t.Fatalf("拼接内容不一致：%d", resp.StatusCode)
+	}
+	if !s.rec.has(DownloadComplete) {
+		t.Fatal("全部区间下载完成后应触发 DownloadComplete")
+	}
+	s.rec.mu.Lock()
+	var finalPos int64
+	for _, e := range s.rec.events {
+		if e.Kind == DownloadProgress {
+			finalPos = e.Position
+		}
+	}
+	s.rec.mu.Unlock()
+	if finalPos != size {
+		t.Fatalf("全部下完后进度应为 %d，实际 %d", size, finalPos)
+	}
+}

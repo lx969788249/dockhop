@@ -64,10 +64,12 @@ type Server struct {
 	srv        *http.Server
 	ln         net.Listener
 
-	mu       sync.Mutex
-	position int64
-	complete bool
-	contact  time.Time // 新服务器最后一次连过来的时间，见 LastContact
+	mu            sync.Mutex
+	files         map[string]*byteSet // 每个文件已覆盖的字节区间（多路分片与重传下准确统计进度）
+	reportedTotal int64               // 上次通知调用方的本轮总大小
+	reportedPos   int64               // 同一轮下载里通知调用方的单调进度上限，防多路并发乱序回退
+	complete      bool
+	contact       time.Time // 新服务器最后一次连过来的时间，见 LastContact
 }
 
 // 新服务器下载时带上这两个请求头：这一轮里排在这个文件前面的文件合计多少字节、这一轮
@@ -117,7 +119,7 @@ func NewServer(ln net.Listener, link crypto.Link, bundlePath, planPath string, n
 	ln = tls.NewListener(limitListener(ln, maxServerConns), cfg)
 	prefix := "/" + link.Token + "/"
 	s := &Server{link: link, prefix: prefix, bundlePath: bundlePath, planPath: planPath, size: st.Size(), notify: notify, logf: logf, ln: ln,
-		contact: time.Now()}
+		files: map[string]*byteSet{}, contact: time.Now()}
 	mux := http.NewServeMux()
 	mux.HandleFunc(prefix+"bundle", s.contacted(s.serveBundle))
 	mux.HandleFunc(prefix+"image/", s.contacted(s.serveImage))
@@ -288,59 +290,77 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, path string, 
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/octet-stream")
-	// 记录下载到的位置：从请求的起点开始，加上已经发出的字节。
-	start := rangeStart(r.Header.Get("Range"))
+	// 记录实际发出的字节区间：单线程开放式续传（bytes=start-）说明新机已有 [0, start)；
+	// 多路闭区间分片（bytes=start-end）只计实际覆盖的区间，防止后段先传完时误报已完成。
+	start, openEnded := parseRangeHeader(r.Header.Get("Range"))
 	before, _ := strconv.ParseInt(r.Header.Get(BeforeHeader), 10, 64)
 	total, _ := strconv.ParseInt(r.Header.Get(TotalHeader), 10, 64)
-	cw := &countingWriter{ResponseWriter: w, onWrite: func(n int64) {
-		s.advance(bundle, start+n, st.Size(), before, total, r.RemoteAddr)
+	fileSize := st.Size()
+	cw := &countingWriter{ResponseWriter: w, onWrite: func(prev, cur int64) {
+		s.advance(path, bundle, start+prev, start+cur, openEnded && prev == 0 && start > 0, fileSize, before, total, r.RemoteAddr)
 	}}
 	http.ServeContent(cw, r, "bundle", time.Time{}, f)
 }
 
-// advance 记录下载到了文件的 pos 处，通知调用方总的下载进度；迁移包下载完时通知下载完成。每发出一块都算
-// 新服务器连着：下载一个大文件的一次请求可能很久。
-func (s *Server) advance(bundle bool, pos, size, before, total int64, remote string) {
+// advance 把 [from, to) 并入文件 path 的已覆盖区间，通知调用方单调递增的总下载进度；
+// 迁移包全部区间覆盖完毕时触发一次 DownloadComplete。每发出一块都算新服务器连着。
+func (s *Server) advance(path string, bundle bool, from, to int64, prefixCovered bool, size, before, total int64, remote string) {
 	s.touch()
+	if from < 0 {
+		from = 0
+	}
+	if to > size {
+		to = size
+	}
 	done := false
-	if bundle {
-		s.mu.Lock()
-		if pos > s.position {
-			s.position = pos
-		}
-		pos = s.position
-		if pos >= s.size && !s.complete {
-			s.complete, done = true, true
-		}
-		s.mu.Unlock()
+	s.mu.Lock()
+	bs := s.files[path]
+	if bs == nil {
+		bs = &byteSet{}
+		s.files[path] = bs
 	}
+	if prefixCovered {
+		bs.add(0, min(from, size))
+	}
+	pos := bs.add(from, to)
+	if bundle && pos >= s.size && !s.complete {
+		s.complete, done = true, true
+	}
+	reportPos, reportSize := pos, size
 	if total > 0 {
-		pos, size = before+pos, total
+		reportPos, reportSize = min(before+pos, total), total
 	}
-	s.notify(Event{Kind: DownloadProgress, Position: pos, Size: size, Remote: remote})
+	if reportSize == s.reportedTotal && reportPos < s.reportedPos {
+		reportPos = s.reportedPos
+	} else {
+		s.reportedTotal, s.reportedPos = reportSize, reportPos
+	}
+	s.mu.Unlock()
+	s.notify(Event{Kind: DownloadProgress, Position: reportPos, Size: reportSize, Remote: remote})
 	if done {
-		s.notify(Event{Kind: DownloadComplete, Position: pos, Size: size, Remote: remote})
+		s.notify(Event{Kind: DownloadComplete, Position: reportPos, Size: reportSize, Remote: remote})
 	}
-}
-
-func rangeStart(h string) int64 {
-	var start int64
-	if _, err := fmt.Sscanf(h, "bytes=%d-", &start); err != nil {
-		return 0
-	}
-	return start
 }
 
 type countingWriter struct {
 	http.ResponseWriter
+	status  int
 	written int64
-	onWrite func(total int64)
+	onWrite func(prev, cur int64)
+}
+
+func (c *countingWriter) WriteHeader(code int) {
+	c.status = code
+	c.ResponseWriter.WriteHeader(code)
 }
 
 func (c *countingWriter) Write(p []byte) (int, error) {
 	n, err := c.ResponseWriter.Write(p)
-	c.written += int64(n)
-	c.onWrite(c.written)
+	if n > 0 && (c.status == 0 || c.status == http.StatusOK || c.status == http.StatusPartialContent) {
+		prev := c.written
+		c.written += int64(n)
+		c.onWrite(prev, c.written)
+	}
 	return n, err
 }
 

@@ -28,7 +28,11 @@ type Client struct {
 	Retries int
 	// ReadTimeout 是下载期间一直收不到任何字节时的卡死超时（为 0 时默认 60 秒）。
 	ReadTimeout time.Duration
-	logf        func(string, ...any)
+	// Connections 是大文件并发下载的连接数（为 0 时默认 4；设为 1 时仅用单连接）。
+	Connections int
+	// MinParallelSize 是启用多路并发下载的最小文件体积（为 0 时默认 32MB）。
+	MinParallelSize int64
+	logf            func(string, ...any)
 }
 
 // NewClient 创建下载客户端。connectTimeout 是连接旧服务器的超时时间：连不上时要很快说明
@@ -49,6 +53,8 @@ func httpClient(link crypto.Link, connectTimeout time.Duration) *http.Client {
 		TLSClientConfig:       link.ClientTLS(),
 		TLSHandshakeTimeout:   connectTimeout,
 		ResponseHeaderTimeout: 2 * time.Minute,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   8,
 		IdleConnTimeout:       30 * time.Second,
 	}}
 }
@@ -228,9 +234,41 @@ func (c *Client) Download(ctx context.Context, part Part, path string, progress 
 	return err
 }
 
-// DownloadWithHash 与 Download 相同，并在本次下载完整覆盖 0..total 时一并返回文件的十六进制 SHA-256；
-// 若复用了本次调用前本地已有的字节，则返回空字符串，由调用方按需读盘校验。
+// DownloadWithHash 与 Download 相同，并在单路完整覆盖 0..total 时一并返回文件的十六进制 SHA-256；
+// 大文件（>= MinParallelSize 且已知大小）默认启用多路并发分片下载，完成后返回空摘要由上层读盘校验。
 func (c *Client) DownloadWithHash(ctx context.Context, part Part, path string, progress func(done, total int64)) (string, error) {
+	if st, err := os.Stat(path); err == nil {
+		if st.IsDir() {
+			return "", &localFileError{&os.PathError{Op: "open", Path: path, Err: syscall.EISDIR}}
+		}
+		if part.Size > 0 && st.Size() == part.Size {
+			removePartFiles(path)
+			if progress != nil {
+				progress(part.Size, part.Size)
+			}
+			return "", nil
+		}
+		if st.Size() > 0 {
+			// 本地已有单连接留下的未完文件：直接沿单连接续传完，避免浪费已有字节。
+			return c.downloadSingle(ctx, part, path, progress)
+		}
+	}
+	conns := cmp.Or(c.Connections, defaultConnections)
+	minSize := cmp.Or(c.MinParallelSize, defaultMinParallelSize)
+	if conns > 1 && part.Size >= minSize && part.Size >= int64(conns) {
+		err := c.downloadParallel(ctx, part, path, conns, progress)
+		if err == nil {
+			return "", nil
+		}
+		if !errors.Is(err, errNoRange) {
+			return "", err
+		}
+		c.logf("旧服务器不支持分片下载，自动改用单连接下载")
+	}
+	return c.downloadSingle(ctx, part, path, progress)
+}
+
+func (c *Client) downloadSingle(ctx context.Context, part Part, path string, progress func(done, total int64)) (string, error) {
 	failures := 0
 	var prevDone int64
 	if st, err := os.Stat(path); err == nil {
