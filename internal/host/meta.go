@@ -142,11 +142,25 @@ func migratedXattr(name string) bool {
 }
 
 // Xattrs 读出 path 本身（是软链接时不跟过去）要迁移的扩展属性（见 migratedXattr）：名字 → 值（ACL、文件能力
-// 是二进制的）。没有时是空的（不是 nil），文件系统不支持扩展属性时当作没有。
+// 是二进制的）。没有时是空的（不是 nil），文件系统或节点类型不支持扩展属性时当作没有。
 func Xattrs(path string) (map[string][]byte, error) {
+	return readXattrs(
+		path,
+		func(b []byte) (int, error) { return unix.Llistxattr(path, b) },
+		func(name string, b []byte) (int, error) { return unix.Lgetxattr(path, name, b) },
+	)
+}
+
+// xattrReadUnsupported 表示文件系统或节点类型（如软链接、设备文件、FUSE/CIFS/网盘挂载、非特权容器）
+// 不支持或不允许读取扩展属性；目录访问拒绝（EACCES）、文件消失（ENOENT）和磁盘 I/O 错误不在此列。
+func xattrReadUnsupported(err error) bool {
+	return errors.Is(err, errors.ErrUnsupported) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.EINVAL)
+}
+
+func readXattrs(path string, listFn func([]byte) (int, error), getFn func(string, []byte) (int, error)) (map[string][]byte, error) {
 	attrs := map[string][]byte{}
-	list, err := readXattr(func(b []byte) (int, error) { return unix.Llistxattr(path, b) })
-	if errors.Is(err, errors.ErrUnsupported) {
+	list, err := readXattr(listFn)
+	if xattrReadUnsupported(err) {
 		return attrs, nil
 	}
 	if err != nil {
@@ -156,9 +170,9 @@ func Xattrs(path string) (map[string][]byte, error) {
 		if !migratedXattr(name) {
 			continue
 		}
-		v, err := readXattr(func(b []byte) (int, error) { return unix.Lgetxattr(path, name, b) })
-		if errors.Is(err, unix.ENODATA) {
-			continue // 列出来之后刚被删掉
+		v, err := readXattr(func(b []byte) (int, error) { return getFn(name, b) })
+		if errors.Is(err, unix.ENODATA) || xattrReadUnsupported(err) {
+			continue // 列出来之后刚被删掉，或文件系统/节点类型不允许读取该项
 		}
 		if err != nil {
 			return nil, fmt.Errorf("读取 %s 的扩展属性 %s 失败：%w", path, name, err)

@@ -398,6 +398,49 @@ func TestXattrsRoundTrip(t *testing.T) {
 	}
 }
 
+// 特殊文件系统（FUSE、CIFS、网盘）或软链接/设备文件上读扩展属性可能返回 EOPNOTSUPP/ENOSYS/EPERM/EINVAL：
+// 应视为没有可迁移属性而不中断打包；真正的访问拒绝（EACCES）、文件消失（ENOENT）和 I/O 错误照常返回。
+func TestReadXattrsErrorHandling(t *testing.T) {
+	noGet := func(string, []byte) (int, error) { return 0, nil }
+	for _, err := range []error{unix.EOPNOTSUPP, unix.ENOSYS, unix.EPERM, unix.EINVAL} {
+		got, gotErr := readXattrs("/mnt/fuse/file", func([]byte) (int, error) { return 0, err }, noGet)
+		if gotErr != nil || len(got) != 0 {
+			t.Errorf("Llistxattr 返回 %v 时应视为空属性：got=%v err=%v", err, got, gotErr)
+		}
+	}
+	for _, err := range []error{unix.EACCES, unix.ENOENT, unix.EIO} {
+		if _, gotErr := readXattrs("/mnt/fuse/file", func([]byte) (int, error) { return 0, err }, noGet); !errors.Is(gotErr, err) {
+			t.Errorf("Llistxattr 返回 %v 时应保留错误，实际：%v", err, gotErr)
+		}
+	}
+
+	// Lgetxattr 单项遇到 ENODATA / EOPNOTSUPP / EPERM / EINVAL 时跳过该项，保留其他可读属性；EIO 仍报错。
+	names := []byte("user.skip\x00user.keep\x00")
+	listOK := func(b []byte) (int, error) {
+		if b == nil {
+			return len(names), nil
+		}
+		return copy(b, names), nil
+	}
+	for _, skipErr := range []error{unix.ENODATA, unix.EOPNOTSUPP, unix.EPERM, unix.EINVAL} {
+		got, err := readXattrs("/mnt/fuse/file", listOK, func(name string, b []byte) (int, error) {
+			if name == "user.skip" {
+				return 0, skipErr
+			}
+			if b == nil {
+				return 2, nil
+			}
+			return copy(b, "ok"), nil
+		})
+		if err != nil || string(got["user.keep"]) != "ok" || len(got) != 1 {
+			t.Errorf("Lgetxattr 返回 %v 时应仅跳过该项：got=%v err=%v", skipErr, got, err)
+		}
+	}
+	if _, err := readXattrs("/mnt/fuse/file", listOK, func(string, []byte) (int, error) { return 0, unix.EIO }); !errors.Is(err, unix.EIO) {
+		t.Errorf("Lgetxattr 返回 EIO 必须报错，实际：%v", err)
+	}
+}
+
 // 设不上的扩展属性按名字数文件个数，给人看；别的错误照常返回。
 func TestLostXattrs(t *testing.T) {
 	lost := LostXattrs{}
