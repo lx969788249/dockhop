@@ -1,5 +1,5 @@
-// Package codecheck 检查能用程序检查的结构规矩，go test ./... 会跑。规矩是什么、为什么这样定，见仓库根目录的
-// CLAUDE.md。违反了先看规矩背后的原因；确实需要例外的，改这里的表，并写明为什么。
+// Package codecheck 检查能用程序检查的结构规矩，go test ./... 会跑。规矩是什么、为什么这样定，见 docs/design.md
+// 的“附录 D：开发与发布守则”。违反了先看规矩背后的原因；确实需要例外的，改这里的表，并写明为什么。
 package codecheck
 
 import (

@@ -191,7 +191,7 @@ bash <(curl -fsSL https://dockhop.run) out --port 9000
 
 ## 参与开发
 
-DockHop 用 Go 编写，编译成一个不依赖系统库的单二进制程序。设计说明见 [docs/design.md](docs/design.md)，每个版本在设计上改了什么、为什么改见 [docs/changelog.md](docs/changelog.md)，写代码的规矩见 [CLAUDE.md](CLAUDE.md)。
+DockHop 用 Go 编写，编译成一个不依赖系统库的单二进制程序。设计说明与开发守则见 [docs/design.md](docs/design.md)，每个版本在设计上改了什么、为什么改见 [docs/changelog.md](docs/changelog.md)。
 
 ```bash
 go test ./...                                # 单元测试

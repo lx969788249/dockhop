@@ -178,7 +178,7 @@ While the source server is serving, anyone with the full link (including the `#k
 
 ## Development
 
-DockHop is written in Go and builds into a single static Linux binary. Architecture notes live in [docs/design.md](docs/design.md), version-by-version design changes in [docs/changelog.md](docs/changelog.md), and coding rules in [CLAUDE.md](CLAUDE.md).
+DockHop is written in Go and builds into a single static Linux binary. Architecture notes and coding rules live in [docs/design.md](docs/design.md), and version-by-version design changes in [docs/changelog.md](docs/changelog.md).
 
 ```bash
 go test ./...                                # Unit tests
