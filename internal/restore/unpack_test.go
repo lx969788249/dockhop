@@ -116,6 +116,123 @@ func TestBadBundleDropsDownload(t *testing.T) {
 	}
 }
 
+// 迁移包单遍解包并校验 SHA-256：
+// 1. 无流式缓存摘要（如多路并发下载或复用本地包）时，解包同步算完含尾块的整文件摘要并通过；
+// 2. 文件被调包（同密钥另一合法包）、传输损坏（密文篡改）或文件尾附加脏字节，均返回 errMismatch 并同时清理 dataDir 和 bundle；
+// 3. 命中已有缓存摘要且不符时直接返回 errMismatch，不创建 dataDir。
+func TestUnpackSinglePassHashVerification(t *testing.T) {
+	makeValidBundle := func(t *testing.T, dir, name string, link crypto.Link, content string) (string, string) {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := bundle.NewWriter(f, link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var tb bytes.Buffer
+		tw := tar.NewWriter(&tb)
+		tw.WriteHeader(&tar.Header{Name: "dockhop-data/", Typeflag: tar.TypeDir, Mode: 0o755})
+		tw.WriteHeader(&tar.Header{Name: "dockhop-data/f.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(content))})
+		tw.Write([]byte(content))
+		tw.Close()
+		parts, n, err := w.AddStream("volumes/v", &tb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.AddJSON("manifest.json", bundle.Manifest{
+			Format: bundle.Format, Version: bundle.Version,
+			Volumes: []bundle.Volume{{Name: "v", Driver: "local", Bytes: n, Parts: parts}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+		sum, err := fileSHA256(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p, sum
+	}
+
+	// 1. 无缓存摘要，正常合法包（验证 tar EOF 后尾块补读不误报）
+	dir1 := t.TempDir()
+	link, _ := crypto.NewLink("127.0.0.1", 1)
+	p1, sum1 := makeValidBundle(t, dir1, "bundle", link, "hello-parallel")
+	var out bytes.Buffer
+	r1 := testRun(t, Deps{Screen: ui.New(&out, false, nil), Home: dir1}, Options{Link: link})
+	pkg1 := &bundleFiles{downloaded: true, bundlePath: p1, dataDir: filepath.Join(dir1, "data")}
+	if _, err := r1.unpack(context.Background(), &checked{plan: &bundle.Plan{BundleSHA256: sum1}}, pkg1); err != nil {
+		t.Fatalf("合法迁移包单遍解包校验应通过：%v", err)
+	}
+
+	// 2. 同密钥另一份合法包调包
+	dir2 := t.TempDir()
+	p2, _ := makeValidBundle(t, dir2, "bundle", link, "swapped-payload")
+	r2 := testRun(t, Deps{Screen: ui.New(&out, false, nil), Home: dir2}, Options{Link: link})
+	pkg2 := &bundleFiles{downloaded: true, bundlePath: p2, dataDir: filepath.Join(dir2, "data")}
+	if _, err := r2.unpack(context.Background(), &checked{plan: &bundle.Plan{BundleSHA256: sum1}}, pkg2); !errors.Is(err, errMismatch) {
+		t.Fatalf("调包应返回 errMismatch，实际：%v", err)
+	}
+	for _, gone := range []string{pkg2.bundlePath, pkg2.dataDir} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Errorf("调包后应删除 %s", gone)
+		}
+	}
+
+	// 3. 传输中密文损坏（Extract 报 ErrCorrupted 且整文件 SHA-256 与计划不符 -> 应归为 errMismatch 而非旧机坏包）
+	dir3 := t.TempDir()
+	p3, _ := makeValidBundle(t, dir3, "bundle", link, "hello-parallel")
+	raw3, _ := os.ReadFile(p3)
+	raw3[len(raw3)-20] ^= 0xff
+	os.WriteFile(p3, raw3, 0o600)
+	r3 := testRun(t, Deps{Screen: ui.New(&out, false, nil), Home: dir3}, Options{Link: link})
+	pkg3 := &bundleFiles{downloaded: true, bundlePath: p3, dataDir: filepath.Join(dir3, "data")}
+	if _, err := r3.unpack(context.Background(), &checked{plan: &bundle.Plan{BundleSHA256: sum1}}, pkg3); !errors.Is(err, errMismatch) {
+		t.Fatalf("传输损坏（摘要不符）应返回 errMismatch，实际：%v", err)
+	}
+	for _, gone := range []string{pkg3.bundlePath, pkg3.dataDir} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Errorf("传输损坏后应删除 %s", gone)
+		}
+	}
+
+	// 4. 文件尾附加额外字节（Extract 能解完，但补读尾部后 SHA-256 必须检出）
+	dir4 := t.TempDir()
+	p4, _ := makeValidBundle(t, dir4, "bundle", link, "hello-parallel")
+	raw4, _ := os.ReadFile(p4)
+	os.WriteFile(p4, append(raw4, []byte("trailing-junk")...), 0o600)
+	r4 := testRun(t, Deps{Screen: ui.New(&out, false, nil), Home: dir4}, Options{Link: link})
+	pkg4 := &bundleFiles{downloaded: true, bundlePath: p4, dataDir: filepath.Join(dir4, "data")}
+	if _, err := r4.unpack(context.Background(), &checked{plan: &bundle.Plan{BundleSHA256: sum1}}, pkg4); !errors.Is(err, errMismatch) {
+		t.Fatalf("文件尾附加脏字节应返回 errMismatch，实际：%v", err)
+	}
+	for _, gone := range []string{pkg4.bundlePath, pkg4.dataDir} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Errorf("尾部篡改后应删除 %s", gone)
+		}
+	}
+
+	// 5. 命中单连接缓存摘要且不符：直接拦下，不创建 dataDir
+	dir5 := t.TempDir()
+	p5, _ := makeValidBundle(t, dir5, "bundle", link, "hello-parallel")
+	r5 := testRun(t, Deps{Screen: ui.New(&out, false, nil), Home: dir5}, Options{Link: link})
+	r5.recordSum(p5, strings.Repeat("0", 64))
+	pkg5 := &bundleFiles{downloaded: true, bundlePath: p5, dataDir: filepath.Join(dir5, "data")}
+	if _, err := r5.unpack(context.Background(), &checked{plan: &bundle.Plan{BundleSHA256: sum1}}, pkg5); !errors.Is(err, errMismatch) {
+		t.Fatalf("缓存摘要不符应直接返回 errMismatch，实际：%v", err)
+	}
+	for _, gone := range []string{pkg5.bundlePath, pkg5.dataDir} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Errorf("缓存摘要不符不应保留 %s", gone)
+		}
+	}
+}
+
 // 解开后按迁移包里实际要写的目录再查一遍：目录或者它的软链接盖住 DockHop 自己的目录时不迁，
 // 提示换 DOCKHOP_HOME（和迁入前检查同一条规则）。
 func TestHomeClash(t *testing.T) {

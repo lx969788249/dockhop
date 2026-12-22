@@ -2,8 +2,11 @@ package restore
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -23,33 +26,20 @@ import (
 // 下载也用不上，直接删掉。
 
 // unpack 解密、解开迁移包，并在改动任何东西之前检查里面的每一份数据。返回这一步的摘要。
+// 复用本地文件或多路分片下载没有流式摘要时，在 bundle.Extract 的同一遍顺序读盘中同步计算
+// SHA-256，避免大迁移包先整盘读一遍核对、再整盘读一遍解包。
 func (r *run) unpack(ctx context.Context, chk *checked, pkg *bundleFiles) (string, error) {
-	s := r.Screen
-	if err := r.verifyDownload(pkg.bundlePath, chk.plan.BundleSHA256, "迁移包"); err != nil {
-		return "", err
+	want := chk.plan.BundleSHA256
+	if want != "" && r.sums[pkg.bundlePath] != "" {
+		if err := r.verifyDownload(pkg.bundlePath, want, "迁移包"); err != nil {
+			return "", err
+		}
+		want = "" // 已命中本次单连接流式摘要，解包时无需再算一遍
 	}
-	f, err := os.Open(pkg.bundlePath)
-	if err != nil {
-		return "", &ui.Failure{Reason: "打不开迁移包 " + pkg.bundlePath, Err: err}
-	}
-	st, _ := f.Stat()
-	p := s.StartProgress("校验并解开", st.Size(), "")
-	err = bundle.Extract(f, r.opts.Link, pkg.dataDir, p)
-	f.Close()
-	p.Done(err)
+	size, err := r.extractBundle(ctx, pkg, want)
 	if err != nil {
 		_ = os.RemoveAll(pkg.dataDir)
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		switch {
-		case errors.Is(err, crypto.ErrWrongKey):
-			return "", err
-		case errors.Is(err, crypto.ErrCorrupted), errors.Is(err, bundle.ErrUnsafe):
-			return "", r.badBundle(chk, pkg, err)
-		default:
-			return "", &ui.Failure{Reason: "解开迁移包失败", Err: err, Hint: "执行 df -h 检查磁盘空间"}
-		}
+		return "", r.unpackError(ctx, chk, pkg, err)
 	}
 	m, err := bundle.ReadManifest(pkg.dataDir)
 	if err != nil {
@@ -63,7 +53,67 @@ func (r *run) unpack(ctx context.Context, chk *checked, pkg *bundleFiles) (strin
 		pkg.dropDownload()
 		return "", &ui.Failure{Reason: is.Title, Hint: is.Hint}
 	}
-	return fmt.Sprintf("%s · 校验通过", ui.HumanBytes(st.Size())), nil
+	return fmt.Sprintf("%s · 校验通过", ui.HumanBytes(size)), nil
+}
+
+func (r *run) extractBundle(ctx context.Context, pkg *bundleFiles, want string) (int64, error) {
+	f, err := os.Open(pkg.bundlePath)
+	if err != nil {
+		return 0, &ui.Failure{Reason: "打不开迁移包 " + pkg.bundlePath, Err: err}
+	}
+	st, _ := f.Stat()
+	var src io.Reader = f
+	var sum hash.Hash
+	if want != "" {
+		sum = sha256.New()
+		src = io.TeeReader(f, sum)
+	}
+	p := r.Screen.StartProgress("校验并解开", st.Size(), "")
+	err = bundle.Extract(src, r.opts.Link, pkg.dataDir, p)
+	p.Done(err)
+	var gotSum string
+	var sumErr error
+	if sum != nil && ctx.Err() == nil && (err == nil || isBundleContentErr(err)) {
+		// tar 在结束块处返回 EOF 时，文件尾可能还剩少量未读字节（压缩/加密尾块或被篡改附加内容），补读完再算整文件摘要。
+		_, sumErr = io.Copy(sum, f)
+		gotSum = hex.EncodeToString(sum.Sum(nil))
+	}
+	f.Close()
+	if sum != nil && ctx.Err() == nil {
+		if err == nil {
+			if sumErr != nil {
+				return 0, &ui.Failure{Reason: "读不了下载的迁移包 " + pkg.bundlePath, Err: sumErr}
+			}
+			err = r.checkSum(pkg.bundlePath, gotSum, want, "迁移包")
+		} else if sumErr == nil && gotSum != "" {
+			if merr := r.checkSum(pkg.bundlePath, gotSum, want, "迁移包"); merr != nil {
+				err = merr
+			}
+		}
+	}
+	return st.Size(), err
+}
+
+func isBundleContentErr(err error) bool {
+	return errors.Is(err, crypto.ErrWrongKey) || errors.Is(err, crypto.ErrCorrupted) || errors.Is(err, bundle.ErrUnsafe)
+}
+
+func (r *run) unpackError(ctx context.Context, chk *checked, pkg *bundleFiles, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var fl *ui.Failure
+	if errors.Is(err, errMismatch) || errors.As(err, &fl) {
+		return err
+	}
+	switch {
+	case errors.Is(err, crypto.ErrWrongKey):
+		return err
+	case errors.Is(err, crypto.ErrCorrupted), errors.Is(err, bundle.ErrUnsafe):
+		return r.badBundle(chk, pkg, err)
+	default:
+		return &ui.Failure{Reason: "解开迁移包失败", Err: err, Hint: "执行 df -h 检查磁盘空间"}
+	}
 }
 
 // badBundle 报告迁移包里的内容有问题（解不开，或者有不合规的内容）。下载的文件重新运行也用不上，删掉。

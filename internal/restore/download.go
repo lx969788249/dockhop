@@ -158,13 +158,17 @@ func (r *run) verifyDownload(path, want, what string) error {
 			return &ui.Failure{Reason: "读不了下载的" + what + " " + path, Err: err}
 		}
 	}
-	if got != want {
-		delete(r.sums, path)
-		_ = os.Remove(path)
-		return &ui.Failure{Kind: errMismatch, Reason: "下载的" + what + "和旧服务器上的对不上（可能在网络上被改动过），已删除",
-			Hint: "重新运行迁入，会重新下载；如果再次出现，检查两台服务器之间的网络"}
+	return r.checkSum(path, got, want, what)
+}
+
+func (r *run) checkSum(path, got, want, what string) error {
+	if got == want {
+		return nil
 	}
-	return nil
+	delete(r.sums, path)
+	_ = os.Remove(path)
+	return &ui.Failure{Kind: errMismatch, Reason: "下载的" + what + "和旧服务器上的对不上（可能在网络上被改动过），已删除",
+		Hint: "重新运行迁入，会重新下载；如果再次出现，检查两台服务器之间的网络"}
 }
 
 func fileSHA256(path string) (string, error) {
