@@ -168,7 +168,10 @@ func (r *run) counterparts(chk *checked, existing []docker.ContainerSummary) pre
 // checkChangedSincePreflight 拦截在迁入前检查结束到下载完成这段窗口内新出现或被重建的同名容器：
 // 检查时用户从未确认过替换它们（或它们的新端口/卷/配置从未经过检查），绝不静默纳入替换范围。
 func (r *run) checkChangedSincePreflight(chk *checked, existing []docker.ContainerSummary, match preflight.Counterparts) error {
-	if chk == nil || chk.checkedContainers == nil || r.opts.Existing == "fail" {
+	if chk == nil || r.opts.Existing == "fail" {
+		return nil
+	}
+	if chk.checkedContainers == nil && len(chk.d.ReplaceContainerID) == 0 && len(chk.d.ReplaceProjectIDs) == 0 {
 		return nil
 	}
 	var changed []string
@@ -177,8 +180,22 @@ func (r *run) checkChangedSincePreflight(chk *checked, existing []docker.Contain
 		if !match.Replaced(name) {
 			continue
 		}
-		if prevID, ok := chk.checkedContainers[name]; !ok || (prevID != "" && prevID != c.ID) {
+		if wantID := chk.d.ReplaceContainerID[name]; wantID != "" && wantID != c.ID {
 			changed = append(changed, name)
+			continue
+		}
+		if proj := c.Labels["com.docker.compose.project"]; proj != "" {
+			if members := chk.d.ReplaceProjectIDs[proj]; len(members) > 0 {
+				if wantID, ok := members[name]; !ok || (wantID != "" && wantID != c.ID) {
+					changed = append(changed, name)
+					continue
+				}
+			}
+		}
+		if chk.checkedContainers != nil {
+			if prevID, ok := chk.checkedContainers[name]; !ok || (prevID != "" && prevID != c.ID) {
+				changed = append(changed, name)
+			}
 		}
 	}
 	if len(changed) == 0 {

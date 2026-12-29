@@ -62,7 +62,9 @@ func (r *run) fetchPlan(ctx context.Context) (*bundle.Plan, error) {
 // check 是迁入前检查，返回这一步的摘要。
 func (r *run) check(ctx context.Context, chk *checked, tool *compose.Tool) (string, error) {
 	s := r.Screen
-	r.skipDone(ctx, chk)
+	if err := r.skipDone(ctx, chk); err != nil {
+		return "", err
+	}
 	runner := &preflight.Runner{Screen: s, Prompt: r.Prompt, Auto: r.opts.Yes,
 		AutoWorkdir: func(plan *bundle.Plan, t *preflight.Target, _ *preflight.Result) string {
 			return r.pickWorkdir(plan, t, &chk.d)

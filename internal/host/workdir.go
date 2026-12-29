@@ -28,17 +28,51 @@ func WorkspaceRoot(dir string) string {
 
 // IsOwnedWorkdir 确认 ws 本身不是软链接、是一个真实目录，且内含 DockHop 写入的归属标记文件。
 func IsOwnedWorkdir(ws string) bool {
-	st, err := os.Lstat(ws)
+	return IsOwnedDir(ws)
+}
+
+// IsOwnedDir 确认 dir 本身不是软链接、是一个真实目录，且内含 DockHop 写入的归属标记文件。
+func IsOwnedDir(dir string) bool {
+	st, err := os.Lstat(dir)
 	if err != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
 		return false
 	}
-	marker := filepath.Join(ws, workdirMarker)
+	marker := filepath.Join(dir, workdirMarker)
 	mst, err := os.Lstat(marker)
 	if err != nil || !mst.Mode().IsRegular() {
 		return false
 	}
 	data, err := os.ReadFile(marker)
 	return err == nil && bytes.Equal(data, []byte(workdirMagic))
+}
+
+// MarkOwnedDir 创建（或复用）DockHop 专用子目录并写入归属标记文件，供后续清理确认归属，绝不误删用户自有目录。
+func MarkOwnedDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if IsOwnedDir(dir) {
+		return nil
+	}
+	marker := filepath.Join(dir, workdirMarker)
+	f, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if IsOwnedDir(dir) {
+			return nil
+		}
+		return err
+	}
+	_, werr := f.WriteString(workdirMagic)
+	cerr := f.Close()
+	if werr != nil {
+		_ = os.Remove(marker)
+		return werr
+	}
+	if cerr != nil {
+		_ = os.Remove(marker)
+		return cerr
+	}
+	return nil
 }
 
 // CheckOwnedWorkdir 检查 ws 是否可以安全作为 DockHop 专用工作区：

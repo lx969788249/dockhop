@@ -1075,9 +1075,102 @@ func TestNetworkIsolationMismatch(t *testing.T) {
 	ask := &Runner{Screen: ui.New(io.Discard, false, nil), Prompt: ui.NewPrompter(strings.NewReader("2\n"), io.Discard),
 		Collect: func() (*Target, error) { return tg, nil }}
 	d = &Decisions{}
-	if _, err := ask.Run(p, d, Options{}); err != nil || !d.ReuseExisting("appnet") {
-		t.Fatalf("用户明确选择沿用后才允许继续：err=%v reuse=%v", err, d.ReuseExisting("appnet"))
+	if _, err := ask.Run(p, d, Options{}); err != nil || !d.ReuseExisting("appnet") || !d.AllowIsolationFor("appnet") {
+		t.Fatalf("用户明确选择沿用后才允许继续：err=%v reuse=%v allowIso=%v", err, d.ReuseExisting("appnet"), d.AllowIsolationFor("appnet"))
 	}
+}
+
+// R-02 / R-03 / DH-06：
+// 1) 目标机已有同名 local 绑定卷时同样检查软链接和嵌套挂载点；
+// 2) Compose 所属网络在目标机已存在同名且隔离或驱动不同时必须拦截；
+// 3) 多轮重采期间容器换 ID 或网络隔离属性改变时，绝不沿用上一轮旧批准。
+func TestPreflightHardeningExistingBindComposeNetAndRevalidation(t *testing.T) {
+	t.Run("已有同名 local 绑定卷同样检查软链接和嵌套挂载", func(t *testing.T) {
+		p := testPlan()
+		p.Containers = append(p.Containers, bundle.PlanContainer{Name: "db", State: "running", Volumes: []string{"bindvol"}})
+		p.Volumes = append(p.Volumes, bundle.PlanVolume{
+			Name: "bindvol", Driver: "local", Bytes: 1 << 20,
+			Opts: map[string]string{"type": "none", "o": "bind", "device": "/srv/dbdata"},
+		})
+		tg := testTarget()
+		tg.Volumes["bindvol"] = &docker.Volume{Name: "bindvol", Driver: "local", Options: map[string]string{"type": "none", "o": "bind", "device": "/srv/dbdata"}}
+		tg.Link = func(path string) string {
+			if path == "/srv/dbdata" {
+				return "/mnt/other"
+			}
+			return ""
+		}
+		if i := find(Evaluate(p, tg, &Decisions{}, Options{}), "bind_link"); i == nil || i.Level != Stop {
+			t.Fatalf("已有同名 local 绑定卷的软链接必须 Stop：%+v", i)
+		}
+		tg.Link = func(string) string { return "" }
+		tg.MountsUnder = func(path string) ([]string, error) {
+			if path == "/srv/dbdata" {
+				return []string{"/srv/dbdata/subdisk"}, nil
+			}
+			return nil, nil
+		}
+		if i := find(Evaluate(p, tg, &Decisions{}, Options{}), "nested_mount"); i == nil || i.Level != Stop {
+			t.Fatalf("已有同名 local 绑定卷的嵌套挂载必须 Stop：%+v", i)
+		}
+	})
+
+	t.Run("Compose 网络在目标机已存在且隔离或驱动不同时必须拦截", func(t *testing.T) {
+		p := testPlan()
+		p.Containers = []bundle.PlanContainer{{Name: "site-web-1", Project: "site", State: "running", Image: "nginx:1", Networks: []bundle.PlanNetAddr{{Name: "site_internal"}}}}
+		p.Projects = []bundle.PlanProject{{Name: "site", WorkingDir: "/srv/site", Services: []string{"web"}}}
+		p.Networks = []bundle.PlanNetwork{{Name: "site_internal", Driver: "bridge", Internal: true, Compose: true, Project: "site", Subnets: []string{"172.20.0.0/16"}}}
+
+		tg := testTarget()
+		tg.Networks["site_internal"] = TargetNetwork{Driver: "bridge", Internal: false, Subnets: []string{"172.22.0.0/16"}}
+		if i := find(Evaluate(p, tg, &Decisions{}, Options{}), "network_isolation"); i == nil || i.Level != Ask || i.Project != "site" {
+			t.Fatalf("Compose 同名网络隔离不一致必须报 network_isolation：%+v", i)
+		}
+		auto := &Runner{Screen: ui.New(io.Discard, false, nil), Prompt: ui.NewPrompter(nil, io.Discard), Auto: true,
+			Collect: func() (*Target, error) { return tg, nil }}
+		if _, err := auto.Run(p, &Decisions{}, Options{}); err == nil {
+			t.Fatal("--yes 绝不能静默放行 Compose 网络隔离降级")
+		}
+		// 隔离与驱动都一致时，仅自动网段不同不应误报拦截
+		tg.Networks["site_internal"] = TargetNetwork{Driver: "bridge", Internal: true, Subnets: []string{"172.22.0.0/16"}}
+		if i := find(Evaluate(p, tg, &Decisions{}, Options{}), "network_mismatch"); i != nil {
+			t.Fatalf("同驱动同隔离的已有 Compose 网络不应误报网段冲突：%+v", i)
+		}
+	})
+
+	t.Run("多轮预检期间容器换 ID 或网络隔离改变时吊销旧批准", func(t *testing.T) {
+		p := testPlan()
+		p.Containers = []bundle.PlanContainer{{Name: "web", State: "running", Image: "nginx:1", Networks: []bundle.PlanNetAddr{{Name: "appnet"}}}}
+		p.Networks = []bundle.PlanNetwork{{Name: "appnet", Driver: "bridge", Internal: true, Subnets: []string{"172.20.0.0/16"}}}
+
+		rounds := 0
+		r1 := &Runner{Screen: ui.New(io.Discard, false, nil), Prompt: ui.NewPrompter(strings.NewReader("1\n"), io.Discard),
+			Collect: func() (*Target, error) {
+				rounds++
+				tg := testTarget()
+				id := "id-A"
+				if rounds > 1 {
+					id = "id-B"
+				}
+				tg.Containers["web"] = TargetContainer{ID: id, State: "running"}
+				return tg, nil
+			}}
+		if _, err := r1.Run(p, &Decisions{}, Options{}); err == nil {
+			t.Fatal("首轮确认替换 id-A 后次轮变成 id-B 时必须重新确认而非直接通过")
+		}
+
+		netRounds := 0
+		r2 := &Runner{Screen: ui.New(io.Discard, false, nil), Prompt: ui.NewPrompter(nil, io.Discard), Auto: true,
+			Collect: func() (*Target, error) {
+				netRounds++
+				tg := testTarget()
+				tg.Networks["appnet"] = TargetNetwork{Driver: "bridge", Internal: netRounds == 1, Subnets: []string{"172.22.0.0/16"}}
+				return tg, nil
+			}}
+		if _, err := r2.Run(p, &Decisions{}, Options{}); err == nil {
+			t.Fatal("首轮自动同意普通网段复用后次轮隔离变 false 时，--yes 必须拦截")
+		}
+	})
 }
 
 // 远端/外部共享卷（如 NFS）：--yes 绝不能静默放行，只有用户人工明确选择“仅挂载原存储、不写回旧快照”后才进入 AttachVolumes。

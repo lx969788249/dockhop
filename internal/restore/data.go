@@ -149,12 +149,18 @@ func (r *migrate) restoreVolume(ctx context.Context, v bundle.Volume) error {
 			Hint: "请改用非系统数据目录，或在排除该服务后手动迁移"}
 	}
 	devExisted := false
-	if !existed && dev != "" {
-		if dest, lerr := os.Readlink(dev); lerr == nil {
-			return &ui.Failure{Kind: errLinked, Reason: preflight.LinkedBind(dev, dest)}
+	if dev != "" {
+		st, ok, lerr := lstatExists(dev)
+		if lerr != nil {
+			return &ui.Failure{Reason: fmt.Sprintf("检查数据卷 %s 绑定的目录 %s 失败", v.Name, dev), Err: lerr}
 		}
-		_, lstatErr := os.Lstat(dev)
-		devExisted = lstatErr == nil
+		if ok {
+			if st.Mode()&os.ModeSymlink != 0 {
+				dest, _ := os.Readlink(dev)
+				return &ui.Failure{Kind: errLinked, Reason: preflight.LinkedBind(dev, dest)}
+			}
+			devExisted = true
+		}
 	}
 	if err := r.prepareVolume(ctx, v.Name, cur, meta.Driver, meta.Options, meta.Labels, existed, dev, devExisted); err != nil {
 		return err
@@ -314,8 +320,11 @@ func (r *migrate) saveVolume(ctx context.Context, name, path string) error {
 
 func (r *migrate) restoreBind(ctx context.Context, b bundle.Bind) error {
 	// 迁入前检查已经在路径本身是软链接时停下（见 preflight.LinkedBind），这里是动手之前最后再看一次：
-	// 检查之后才被换成软链接的，同样不迁入。
-	if dest, err := os.Readlink(b.Path); err == nil {
+	// 检查之后才被换成软链接的，同样不迁入；路径暂时读不到时也必须停下，不能当作不存在。
+	if st, ok, err := lstatExists(b.Path); err != nil {
+		return fmt.Errorf("检查目录 %s 失败：%w", b.Path, err)
+	} else if ok && st.Mode()&os.ModeSymlink != 0 {
+		dest, _ := os.Readlink(b.Path)
 		return &ui.Failure{Kind: errLinked, Reason: preflight.LinkedBind(b.Path, dest)}
 	}
 	// 整个替换，还是原地换内容（单独挂载的目录不能改名），见 dirs.go。
@@ -383,7 +392,11 @@ func (r *migrate) restoreLink(link, target string) error {
 	if spec.IsSystemPrefix(link) {
 		return fmt.Errorf("软链接路径 %s 属于系统敏感目录，为了安全拒绝创建", link)
 	}
-	if st, err := os.Lstat(link); err == nil {
+	st, existed, err := lstatExists(link)
+	if err != nil {
+		return fmt.Errorf("检查软链接路径 %s 失败：%w", link, err)
+	}
+	if existed {
 		if st.Mode()&os.ModeSymlink != 0 {
 			if host.RealPath(link) == host.RealPath(target) {
 				return nil
@@ -415,7 +428,10 @@ func (r *migrate) installProject(p bundle.Project) error {
 		paths = append(paths, p.Outside...)
 	}
 	for _, path := range paths {
-		if dest, err := os.Readlink(path); err == nil {
+		if st, ok, err := lstatExists(path); err != nil {
+			return fmt.Errorf("检查项目路径 %s 失败：%w", path, err)
+		} else if ok && st.Mode()&os.ModeSymlink != 0 {
+			dest, _ := os.Readlink(path)
 			return &ui.Failure{Kind: errLinked, Reason: preflight.LinkedProject(p.Name, path, dest)}
 		}
 	}

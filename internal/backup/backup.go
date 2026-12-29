@@ -123,7 +123,9 @@ func dropStale(home string) {
 func dropStaleIn(base string) {
 	old, _ := filepath.Glob(filepath.Join(base, "out-*"))
 	for _, dir := range old {
-		_ = os.RemoveAll(dir)
+		if host.IsOwnedDir(dir) {
+			_ = os.RemoveAll(dir)
+		}
 	}
 }
 
@@ -237,7 +239,7 @@ func (r *run) steps(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(r.workdir, 0o700); err != nil {
+	if err := host.MarkOwnedDir(r.workdir); err != nil {
 		return &ui.Failure{Reason: "无法创建工作目录 " + r.workdir, Err: err}
 	}
 	ln, port, err := transfer.Listen(r.opts.Port)

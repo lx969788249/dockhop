@@ -84,19 +84,23 @@ type Skip struct {
 
 // Decisions 是用户（或 --yes）针对检查结果做的选择。
 type Decisions struct {
-	SkipProjects      []string     `json:"skip_projects,omitempty"`
-	SkipContainers    []string     `json:"skip_containers,omitempty"`
-	ReplaceProjects   []string     `json:"replace_projects,omitempty"`
-	ReplaceContainers []string     `json:"replace_containers,omitempty"`
-	KeepVolumes       []string     `json:"keep_volumes,omitempty"`
-	AttachVolumes     []string     `json:"attach_volumes,omitempty"` // 远端/外部共享卷：仅在新服务器挂载原存储，不回灌旧快照
-	AutoSubnet        []string     `json:"auto_subnet,omitempty"`
-	ReuseNetwork      []string     `json:"reuse_network,omitempty"`
-	AutoIP            []NetRef     `json:"auto_ip,omitempty"`
-	Ports             []PortChange `json:"ports,omitempty"`
-	BundleImages      []string     `json:"bundle_images,omitempty"` // 改用迁移包里的镜像（去掉 @sha256）
-	Workdir           string       `json:"workdir,omitempty"`
-	Skipped           []Skip       `json:"skipped,omitempty"`
+	SkipProjects       []string                     `json:"skip_projects,omitempty"`
+	SkipContainers     []string                     `json:"skip_containers,omitempty"`
+	ReplaceProjects    []string                     `json:"replace_projects,omitempty"`
+	ReplaceContainers  []string                     `json:"replace_containers,omitempty"`
+	ReplaceContainerID map[string]string            `json:"replace_container_id,omitempty"` // 批准替换独立容器时锁定的不可变 ID
+	ReplaceProjectIDs  map[string]map[string]string `json:"replace_project_ids,omitempty"`  // 批准替换 Compose 项目时锁定的成员容器名 → ID
+	KeepVolumes        []string                     `json:"keep_volumes,omitempty"`
+	AttachVolumes      []string                     `json:"attach_volumes,omitempty"` // 远端/外部共享卷：仅在新服务器挂载原存储，不回灌旧快照
+	AutoSubnet         []string                     `json:"auto_subnet,omitempty"`
+	ReuseNetwork       []string                     `json:"reuse_network,omitempty"`
+	AllowIsolation     []string                     `json:"allow_isolation,omitempty"`  // 人工明确同意沿用外部访问隔离设置（internal）不同的已有同名网络
+	ReuseNetworkID     map[string]string            `json:"reuse_network_id,omitempty"` // 批准沿用网络时锁定的网络 ID
+	AutoIP             []NetRef                     `json:"auto_ip,omitempty"`
+	Ports              []PortChange                 `json:"ports,omitempty"`
+	BundleImages       []string                     `json:"bundle_images,omitempty"` // 改用迁移包里的镜像（去掉 @sha256）
+	Workdir            string                       `json:"workdir,omitempty"`
+	Skipped            []Skip                       `json:"skipped,omitempty"`
 }
 
 func add(list []string, v string) []string {
@@ -149,9 +153,14 @@ func (d *Decisions) KeepVolume(name string) bool { return slices.Contains(d.Keep
 // AttachVolume 表示是否仅在新服务器挂载远端/外部共享卷、不回灌迁移包里的旧快照。
 func (d *Decisions) AttachVolume(name string) bool { return slices.Contains(d.AttachVolumes, name) }
 
-// ReuseExisting 表示是否沿用新服务器上已有的同名网络。
+// ReuseExisting 表示是否沿用新服务器上已有的同名网络（仅限普通网段/驱动复用，不含隔离降级）。
 func (d *Decisions) ReuseExisting(network string) bool {
 	return slices.Contains(d.ReuseNetwork, network)
+}
+
+// AllowIsolationFor 表示用户是否已人工明确同意沿用外部访问隔离设置（internal）不同的已有同名网络。
+func (d *Decisions) AllowIsolationFor(network string) bool {
+	return slices.Contains(d.AllowIsolation, network)
 }
 
 // AutoSubnetFor 表示网络是否改为让 Docker 自动选择网段。
@@ -612,16 +621,19 @@ func existingVolumeIssues(plan *bundle.Plan, t *Target, d *Decisions, usedVolume
 			} else if !d.AttachVolume(v.Name) && !spec.IsRemoteVolume(v.Driver, v.Opts) {
 				addIssue(Issue{Level: Info, Kind: "volume_replace", Volume: v.Name,
 					Title: "数据卷 " + v.Name + " 已存在，迁移过来的数据会替换它（失败时放回原来的）"})
+				if dev != "" {
+					checkLocalBindDir(v.Name, dev, t, addIssue, false)
+				}
 			}
 			continue
 		}
 		if dev != "" {
-			checkLocalBindDir(v.Name, dev, t, addIssue)
+			checkLocalBindDir(v.Name, dev, t, addIssue, true)
 		}
 	}
 }
 
-func checkLocalBindDir(volName, dev string, t *Target, addIssue func(Issue)) {
+func checkLocalBindDir(volName, dev string, t *Target, addIssue func(Issue), reportContent bool) {
 	if t.Link != nil {
 		if dest := t.Link(dev); dest != "" {
 			addIssue(Issue{Level: Stop, Kind: "bind_link", Volume: volName, Title: LinkedBind(dev, dest),
@@ -629,7 +641,7 @@ func checkLocalBindDir(volName, dev string, t *Target, addIssue func(Issue)) {
 			return
 		}
 	}
-	if t.HasContent != nil && t.HasContent(dev) {
+	if reportContent && t.HasContent != nil && t.HasContent(dev) {
 		addIssue(Issue{Level: Info, Kind: "volume_replace", Volume: volName,
 			Title: fmt.Sprintf("数据卷 %s 绑定的目录 %s 已有文件，迁移过来的数据会替换它（失败时放回原来的）", volName, dev)})
 	}
@@ -888,23 +900,82 @@ func networkIssues(plan *bundle.Plan, t *Target, d *Decisions, containers []bund
 		}
 	}
 	for _, n := range plan.Networks {
-		// 所属的 Compose 项目也在迁入时，网络交给 Compose 自己建；项目没一起迁入时由 DockHop 建，照常检查。
-		byCompose := n.Compose && (n.Project == "" || projects[n.Project])
-		if !used[n.Name] || byCompose || n.Name == "bridge" || n.Name == "host" || n.Name == "none" {
+		if !used[n.Name] || n.Name == "bridge" || n.Name == "host" || n.Name == "none" {
 			continue
 		}
-		if n.Driver == "macvlan" || n.Driver == "ipvlan" {
-			addIssue(Issue{Level: Info, Kind: "macvlan", Network: n.Name,
-				Title: fmt.Sprintf("网络 %s 使用 %s，需要新服务器的网卡名称和旧服务器一致", n.Name, n.Driver)})
+		checkNetwork(n, t, d, containers, projects, addIssue)
+	}
+	ipIssues(t, d, containers, match, addIssue)
+}
+
+func checkNetwork(n bundle.PlanNetwork, t *Target, d *Decisions, containers []bundle.PlanContainer, projects map[string]bool, addIssue func(Issue)) {
+	// 所属的 Compose 项目也在迁入时，新建网络交给 Compose 自己建；但若目标机已存在同名网络，
+	// 仍必须检查外部访问隔离（Internal）和驱动冲突，绝不在 preflight 放行隔离降级。
+	if n.Compose && (n.Project == "" || projects[n.Project]) {
+		checkComposeNetwork(n, t, d, containers, addIssue)
+		return
+	}
+	if n.Driver == "macvlan" || n.Driver == "ipvlan" {
+		addIssue(Issue{Level: Info, Kind: "macvlan", Network: n.Name,
+			Title: fmt.Sprintf("网络 %s 使用 %s，需要新服务器的网卡名称和旧服务器一致", n.Name, n.Driver)})
+	}
+	kind, problem := networkClash(n, t)
+	switch kind {
+	case "network_isolation":
+		if !d.AllowIsolationFor(n.Name) {
+			addIssue(networkProblem(n, containers, kind, problem))
 		}
-		if d.ReuseExisting(n.Name) || d.AutoSubnetFor(n.Name) {
-			continue
-		}
-		if kind, problem := networkClash(n, t); kind != "" {
+	case "network_mismatch", "subnet_conflict":
+		if !d.ReuseExisting(n.Name) && !d.AutoSubnetFor(n.Name) {
 			addIssue(networkProblem(n, containers, kind, problem))
 		}
 	}
-	ipIssues(t, d, containers, match, addIssue)
+}
+
+func checkComposeNetwork(n bundle.PlanNetwork, t *Target, d *Decisions, containers []bundle.PlanContainer, addIssue func(Issue)) {
+	have, ok := t.Networks[n.Name]
+	if !ok {
+		return
+	}
+	kind, problem := composeNetworkClash(n, have)
+	if kind == "" || (kind == "network_isolation" && d.AllowIsolationFor(n.Name)) {
+		return
+	}
+	addIssue(composeNetworkProblem(n, containers, kind, problem))
+}
+
+func composeNetworkClash(n bundle.PlanNetwork, have TargetNetwork) (kind, problem string) {
+	if have.Internal != n.Internal {
+		return "network_isolation", fmt.Sprintf("新服务器已有同名网络 %s，但外部访问隔离设置不同（旧服务器 %s，新服务器 %s）",
+			n.Name, isolationText(n.Internal), isolationText(have.Internal))
+	}
+	if driverOf(have.Driver) != driverOf(n.Driver) {
+		return "network_mismatch", fmt.Sprintf("新服务器已有同名网络 %s，但网络驱动不同（旧服务器 %s，新服务器 %s）",
+			n.Name, driverOf(n.Driver), driverOf(have.Driver))
+	}
+	return "", ""
+}
+
+func composeNetworkProblem(n bundle.PlanNetwork, containers []bundle.PlanContainer, kind, problem string) Issue {
+	proj := n.Project
+	if proj == "" {
+		for _, c := range containers {
+			if c.Project == "" {
+				continue
+			}
+			for _, cn := range c.Networks {
+				if cn.Name == n.Name {
+					proj = c.Project
+					break
+				}
+			}
+			if proj != "" {
+				break
+			}
+		}
+	}
+	return Issue{Level: Ask, Kind: kind, Network: n.Name, Project: proj, Title: problem,
+		Hint: "在新服务器上处理好这个网络（删除或调整它的隔离/驱动设置），或跳过相关 Compose 项目后重新运行"}
 }
 
 // networkClash 说明要迁入的网络 n 和新服务器上已有的网络冲突在哪里：同名、但隔离设置不同

@@ -607,7 +607,7 @@ func TestRollbackKeepsDataWhenWriterWontStop(t *testing.T) {
 // 又中断了。再次回滚时，要先按名字找到它、停下，再放回数据；停不下来时不能动数据。
 func TestRollbackStopsRebuiltOldCompose(t *testing.T) {
 	for _, stopOK := range []bool{true, false} {
-		running, clearedWhileRunning, cleared := true, false, false
+		running, rebuiltStarted, clearedWhileRunning, cleared := true, false, false, false
 		fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
 			p := req.URL.Path
 			switch {
@@ -616,7 +616,7 @@ func TestRollbackStopsRebuiltOldCompose(t *testing.T) {
 			case p == "/containers/old-app/json":
 				http.Error(w, `{"message":"No such container"}`, 404)
 			case p == "/containers/stack-app-1/json":
-				io.WriteString(w, `{"Id":"rebuilt-app","Name":"/stack-app-1","State":{"Running":`+strconv.FormatBool(running)+`}}`)
+				io.WriteString(w, `{"Id":"rebuilt-app","Name":"/stack-app-1","Image":"sha256:original","Config":{"Labels":{"com.docker.compose.project":"stack"}},"State":{"Running":`+strconv.FormatBool(running)+`}}`)
 			case p == "/containers/rebuilt-app/stop":
 				if !stopOK {
 					return false
@@ -640,8 +640,11 @@ func TestRollbackStopsRebuiltOldCompose(t *testing.T) {
 			case p == "/containers/helper/archive":
 				io.Copy(io.Discard, req.Body)
 			case p == "/containers/rebuilt-again/json":
-				io.WriteString(w, `{"Id":"rebuilt-again","State":{"Running":false}}`)
-			case req.Method == "DELETE", p == "/containers/rebuilt-again/start":
+				io.WriteString(w, `{"Id":"rebuilt-again","State":{"Status":"running","Running":`+strconv.FormatBool(rebuiltStarted)+`}}`)
+			case p == "/containers/rebuilt-again/start":
+				rebuiltStarted = true
+				w.WriteHeader(204)
+			case req.Method == "DELETE":
 				w.WriteHeader(204)
 			default:
 				return false
@@ -771,6 +774,7 @@ func TestRollbackAgainKeepsRebuiltOldCompose(t *testing.T) {
 // 重建的原来的 Compose 容器没能记进事务日志（比如磁盘满了），不算回滚失败：原来的服务已经回来了。
 // 算失败的话回滚资料会留下，下次运行又回滚一遍，反而会把它删掉重建。
 func TestRollbackRebuiltNotRecorded(t *testing.T) {
+	started := false
 	fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
 		p := req.URL.Path
 		switch {
@@ -781,8 +785,9 @@ func TestRollbackRebuiltNotRecorded(t *testing.T) {
 		case p == "/containers/create":
 			io.WriteString(w, `{"Id":"rebuilt"}`)
 		case p == "/containers/rebuilt/json":
-			io.WriteString(w, `{"Id":"rebuilt","State":{"Running":false}}`)
+			io.WriteString(w, `{"Id":"rebuilt","State":{"Status":"running","Running":`+strconv.FormatBool(started)+`}}`)
 		case p == "/containers/rebuilt/start":
+			started = true
 			w.WriteHeader(204)
 		default:
 			return false
@@ -1263,7 +1268,7 @@ func TestEveryOpHandled(t *testing.T) {
 		opContents: {Path: filepath.Join(dir, "disk"), Backup: filepath.Join(dir, "disk", ".dockhop-old-x"), Meta: &FileMeta{}},
 		opLink:     {Path: filepath.Join(dir, "link")},
 		opFile:     {Path: filepath.Join(dir, "file")}, opMkdir: {Path: filepath.Join(dir, "mkdir")},
-		opNetwork: {Name: "n"}, opContainer: {Name: "c"}, opCreated: {Name: "c", ID: "id-c"}, opNotCreated: {Name: "c"}, opHelper: {Name: "dockhop-helper-x"},
+		opNetwork: {Name: "n"}, opNetCreated: {Name: "n", ID: "id-n"}, opNetNotCreated: {Name: "n"}, opContainer: {Name: "c"}, opCreated: {Name: "c", ID: "id-c"}, opNotCreated: {Name: "c"}, opHelper: {Name: "dockhop-helper-x"},
 		opImages: {}, opTag: {Name: "app:1"}, opComposeUp: {Name: "p"}, opRebuilt: {Name: "p-app-1", ID: "id-r"},
 		opCommit: {}, opPartialCommit: {Names: []string{"1"}},
 	}

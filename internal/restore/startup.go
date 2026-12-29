@@ -10,8 +10,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lx969788249/dockhop/internal/docker"
 	"github.com/lx969788249/dockhop/internal/ui"
 )
+
+// errPauseFailed 表示容器已启动但恢复暂停态失败：属于目标状态恢复失败，弱依赖等待不得将其吞掉并推迟。
+var errPauseFailed = errors.New("没能把容器恢复成暂停状态")
 
 // 启动服务（屏幕上的第 6 步）：先建好独立网络，再一组一组地启动。每一组先按“要先存在”和
 // “要先就绪”的顺序把全部容器创建好，再按“要先就绪”和“最好先就绪”的顺序启动（顺序怎么来的
@@ -40,6 +44,12 @@ func (r *migrate) startServices(ctx context.Context) error {
 			continue
 		}
 		if byCompose[n] != "" {
+			if err := r.checkComposeNetwork(ctx, n, raw); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				r.networkFailed(users, &ui.Failure{Err: err, Hint: "在新服务器上处理好这个网络后重试"})
+			}
 			continue // 交给 Compose 按项目文件创建
 		}
 		if err := r.ensureNetwork(ctx, n, raw); err != nil {
@@ -132,7 +142,7 @@ func (r *migrate) waitBefore(ctx context.Context, u *unit) error {
 		err := r.waitUnit(ctx, d.on)
 		switch {
 		case err == nil:
-		case d.ready || ctx.Err() != nil:
+		case d.ready || ctx.Err() != nil || errors.Is(err, errPauseFailed):
 			return err
 		default:
 			r.Log.Printf("%s没有就绪（%s）；这个依赖是从配置里认出来的，可能认错了，先接着启动%s，最后再等它一次",
@@ -229,7 +239,7 @@ func (r *migrate) waitUnit(ctx context.Context, u *unit) error {
 	return nil
 }
 
-// readyItem 等一个原来在运行的容器就绪；原来暂停着的，就绪后再暂停。
+// readyItem 等一个原来在运行的容器就绪；原来暂停着的，就绪并成功暂停后才记为 ready。
 func (r *migrate) readyItem(ctx context.Context, it *citem) error {
 	if !it.starts() || it.ready {
 		return nil
@@ -237,12 +247,15 @@ func (r *migrate) readyItem(ctx context.Context, it *citem) error {
 	if err := r.waitReady(ctx, it); err != nil {
 		return err
 	}
-	it.ready = true
 	if it.want() == wantPaused {
-		if err := r.Docker.PauseContainer(ctx, it.newID); err != nil {
-			return fmt.Errorf("没能把容器 %s 恢复成暂停状态：%v", it.m.Name, err)
+		c, _, ierr := r.Docker.InspectContainer(docker.Quiet(ctx), it.newID)
+		if ierr != nil || !c.State.Paused {
+			if err := r.Docker.PauseContainer(ctx, it.newID); err != nil {
+				return fmt.Errorf("%w（%s）：%v", errPauseFailed, it.m.Name, err)
+			}
 		}
 	}
+	it.ready = true
 	return nil
 }
 
@@ -292,7 +305,7 @@ func (r *migrate) waitServiceDeps(ctx context.Context, u *unit, svc string, star
 			continue
 		}
 		if err := r.readyService(ctx, u, dep); err != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || errors.Is(err, errPauseFailed) {
 				return err
 			}
 			r.Log.Printf("服务 %s 没有就绪（%s）；这个依赖是从配置里认出来的，可能认错了，先接着启动 %s，最后再等它一次", dep, ui.SafeError(err), svc)

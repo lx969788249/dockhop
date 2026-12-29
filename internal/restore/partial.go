@@ -36,6 +36,12 @@ func partialCommitEntry(entries []Entry) (Entry, bool) {
 	return Entry{}, false
 }
 
+// hasPartialCommit 表示日志中仍包含部分提交标记（尚未精简为纯提交日志）。
+func hasPartialCommit(entries []Entry) bool {
+	_, ok := partialCommitEntry(entries)
+	return ok
+}
+
 // decidePartial 有的服务没能启动、其他的已经正常运行时，决定怎么处理：返回 true 表示
 // 只删除没启动的、保留已经运行的。大多数人第一反应是“保留成功的”，但那样新服务器上
 // 只有一半的服务，所以把代价讲清楚，默认（也是推荐）全部删除。
@@ -148,8 +154,19 @@ func (r *run) finishPartial(ctx context.Context, entries []Entry, pc Entry) (iss
 		}
 	}
 	if len(left) > 0 {
-		if err := rewriteJournal(r.rbDir, append(keep, Entry{Op: opCommit, Time: time.Now()})); err != nil {
-			left = append(left, "事务日志没能改写："+err.Error())
+		// 改写为纯提交日志时必须保留原始 opStart（连同 EngineID），防止切错引擎误删遗留备份；
+		// 改写失败时绝不能把仍含 opPartialCommit 与失败组记录的混合日志移入 leftover-*，必须作为阻塞问题留住原日志。
+		var rewritten []Entry
+		for _, e := range entries {
+			if e.Op == opStart {
+				rewritten = append(rewritten, e)
+				break
+			}
+		}
+		rewritten = append(rewritten, keep...)
+		rewritten = append(rewritten, Entry{Op: opCommit, Time: time.Now()})
+		if err := rewriteJournal(r.rbDir, rewritten); err != nil {
+			issues = append(issues, "事务日志没能改写："+err.Error())
 		}
 		return issues, left
 	}

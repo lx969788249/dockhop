@@ -26,29 +26,31 @@ import (
 type Op string
 
 const (
-	opStart         Op = "start"          // 事务开始：记下进程号和时间
-	opStop          Op = "stop"           // 临时停止了新服务器上已有的容器（Name、ID、State：停之前的状态）
-	opRename        Op = "rename"         // 已有的同名容器改名备份（Name、ID、Backup：备份用的名字、Networks：原来连着的网络）
-	opComposeOld    Op = "compose_old"    // 已有的同名 Compose 项目，即将停止并删除（Name、Old）
-	opOldImages     Op = "old_images"     // 上一条里的容器已经存成回滚镜像，接下来删除容器（Name、Images）
-	opVolume        Op = "volume"         // 写入数据卷（Name、Existed、Backup）
-	opStage         Op = "stage"          // 新建解压用的临时目录（Path），回滚、提交后都整个删掉
-	opBind          Op = "bind"           // 整个替换目录（Path、Existed；Backup：同一目录下的备份名，原来的目录改名成它）
-	opContents      Op = "contents"       // 原地换单独挂载的目录里的内容（Path；Backup：里面的备份目录；Names：原来的东西；Meta：目录本身原来的属性，见 recordContents）
-	opLink          Op = "link"           // 新建软链接（Path）
-	opFile          Op = "file"           // 写入 Compose 项目里的文件（Path、Existed、Backup）
-	opMkdir         Op = "mkdir"          // 新建目录（Path）
-	opNetwork       Op = "network"        // 新建网络（Name）
-	opContainer     Op = "container"      // 要新建容器（Name、可选 Image）：建之前先记下，建好了再记 opCreated
-	opCreated       Op = "created"        // 新建的容器建好了（Name；ID：它的 ID；Compose 容器的 Names[0] 为项目名），回滚时按 ID 删
-	opNotCreated    Op = "not_created"    // Docker 明确拒绝创建（如 409 同名冲突），本次事务未建出该容器，回滚不得按名误删
-	opHelper        Op = "helper"         // 新建临时容器（Name），用完就删
-	opImages        Op = "images"         // 加载镜像之前这台服务器上已有的镜像（Names：镜像 ID），回滚时这些一个不删
-	opTag           Op = "tag"            // 镜像名要改为指向迁入的镜像（Name；ID：原来指向的镜像，为空表示原来没有这个名字）
-	opComposeUp     Op = "compose_up"     // 启动 Compose 项目（Name、Names：启动前已有的项目网络）
-	opRebuilt       Op = "rebuilt"        // 回滚时重建了原有的 Compose 容器（Name；ID：重建后的 ID），再回滚时它就是原来的服务
-	opCommit        Op = "commit"         // 全部提交：新服务都验证通过，不再撤销
-	opPartialCommit Op = "partial_commit" // 只提交了一部分（Names：保留下来的组），没保留的组接着撤销（见 partial.go）
+	opStart         Op = "start"           // 事务开始：记下进程号和时间
+	opStop          Op = "stop"            // 临时停止了新服务器上已有的容器（Name、ID、State：停之前的状态）
+	opRename        Op = "rename"          // 已有的同名容器改名备份（Name、ID、Backup：备份用的名字、Networks：原来连着的网络）
+	opComposeOld    Op = "compose_old"     // 已有的同名 Compose 项目，即将停止并删除（Name、Old）
+	opOldImages     Op = "old_images"      // 上一条里的容器已经存成回滚镜像，接下来删除容器（Name、Images）
+	opVolume        Op = "volume"          // 写入数据卷（Name、Existed、Backup）
+	opStage         Op = "stage"           // 新建解压用的临时目录（Path），回滚、提交后都整个删掉
+	opBind          Op = "bind"            // 整个替换目录（Path、Existed；Backup：同一目录下的备份名，原来的目录改名成它）
+	opContents      Op = "contents"        // 原地换单独挂载的目录里的内容（Path；Backup：里面的备份目录；Names：原来的东西；Meta：目录本身原来的属性，见 recordContents）
+	opLink          Op = "link"            // 新建软链接（Path）
+	opFile          Op = "file"            // 写入 Compose 项目里的文件（Path、Existed、Backup）
+	opMkdir         Op = "mkdir"           // 新建目录（Path）
+	opNetwork       Op = "network"         // 要新建网络（Name）：建之前先记下，建好了再记 opNetCreated
+	opNetCreated    Op = "net_created"     // 新建的网络建好了（Name；ID：它的 ID），回滚时按 ID 删
+	opNetNotCreated Op = "net_not_created" // Docker 明确拒绝创建网络（如 409 同名冲突），本次事务未建出，回滚不得按名误删
+	opContainer     Op = "container"       // 要新建容器（Name、可选 Image）：建之前先记下，建好了再记 opCreated
+	opCreated       Op = "created"         // 新建的容器建好了（Name；ID：它的 ID；Compose 容器的 Names[0] 为项目名），回滚时按 ID 删
+	opNotCreated    Op = "not_created"     // Docker 明确拒绝创建（如 409 同名冲突），本次事务未建出该容器，回滚不得按名误删
+	opHelper        Op = "helper"          // 新建临时容器（Name），用完就删
+	opImages        Op = "images"          // 加载镜像之前这台服务器上已有的镜像（Names：镜像 ID），回滚时这些一个不删
+	opTag           Op = "tag"             // 镜像名要改为指向迁入的镜像（Name；ID：原来指向的镜像，为空表示原来没有这个名字）
+	opComposeUp     Op = "compose_up"      // 启动 Compose 项目（Name、Names：启动前已有的项目网络）
+	opRebuilt       Op = "rebuilt"         // 回滚时重建了原有的 Compose 容器（Name；ID：重建后的 ID），再回滚时它就是原来的服务
+	opCommit        Op = "commit"          // 全部提交：新服务都验证通过，不再撤销
+	opPartialCommit Op = "partial_commit"  // 只提交了一部分（Names：保留下来的组），没保留的组接着撤销（见 partial.go）
 )
 
 // partialSide 是只提交了一部分（保留了几组服务）时，一条记录归哪边（见 splitPartial）。
@@ -82,6 +84,8 @@ var opRules = map[Op]opRule{
 	opFile:          {func(e Entry) bool { return hasPath(e) && backedUp(e) }, byGroup},
 	opMkdir:         {hasPath, byGroup},
 	opNetwork:       {hasName, byGroup},
+	opNetCreated:    {hasNameID, byGroup},
+	opNetNotCreated: {hasName, byGroup},
 	opContainer:     {hasName, byGroup},
 	opCreated:       {hasNameID, byGroup},
 	opNotCreated:    {hasName, byGroup},
@@ -206,8 +210,14 @@ func journalEngineID(entries []Entry) string {
 }
 
 // appendJournal 在 dir 里已有的事务日志后面追加一条记录：回滚时记下它自己做的改动（见 opRebuilt）。
+// 追加前会先修复文件尾部无换行符的边界：若是断电写到一半的残行，截断回上一个换行符；
+// 若尾部本身已是合法 JSON 记录只是少了换行符，补一个换行符，避免把新记录拼到旧行上损坏日志。
 func appendJournal(dir string, e Entry) error {
-	f, err := os.OpenFile(journalPath(dir), os.O_WRONLY|os.O_APPEND, 0)
+	p := journalPath(dir)
+	if err := repairJournalTail(p, dir); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {
 		return err
 	}
@@ -216,7 +226,41 @@ func appendJournal(dir string, e Entry) error {
 	return j.add(e)
 }
 
-// add 追加一条记录并写到磁盘。写不进去时不能继续改动。
+func repairJournalTail(path, dir string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
+	if err != nil || len(data) == 0 || data[len(data)-1] == '\n' {
+		return err
+	}
+	lastNL := bytes.LastIndexByte(data, '\n')
+	tail := data[lastNL+1:]
+	var e Entry
+	if uerr := json.Unmarshal(tail, &e); uerr == nil && e.Op != "" {
+		if _, ok := opRules[e.Op]; ok {
+			origOp := e.Op
+			up := upgrade(e)
+			if validReadEntry(up, origOp) && safeJournalPaths(up, dir) {
+				if _, err := f.Seek(0, io.SeekEnd); err != nil {
+					return err
+				}
+				if _, err := f.Write([]byte{'\n'}); err != nil {
+					return err
+				}
+				return f.Sync()
+			}
+		}
+	}
+	if err := f.Truncate(int64(lastNL + 1)); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+// add 追加一条记录并写到磁盘。写不进去或不满足安全路径约束时绝不写出。
 func (j *Journal) add(e Entry) error {
 	rule, ok := opRules[e.Op]
 	if !ok {
@@ -224,6 +268,9 @@ func (j *Journal) add(e Entry) error {
 	}
 	if !rule.check(e) {
 		return fmt.Errorf("写入事务日志失败：记录 %s 少了必须有的内容（%+v）", e.Op, e)
+	}
+	if !safeJournalPaths(e, j.dir) {
+		return fmt.Errorf("写入事务日志失败：记录 %s 包含不安全的路径（%+v）", e.Op, e)
 	}
 	e.Time = time.Now()
 	if e.Group == "" {

@@ -53,33 +53,51 @@ func (r *run) unpack(ctx context.Context, chk *checked, pkg *bundleFiles) (strin
 		pkg.dropDownload()
 		return "", &ui.Failure{Reason: is.Title, Hint: is.Hint}
 	}
+	if err := ctx.Err(); err != nil {
+		_ = os.RemoveAll(pkg.dataDir)
+		return "", err
+	}
 	return fmt.Sprintf("%s · 校验通过", ui.HumanBytes(size)), nil
 }
 
-func (r *run) extractBundle(ctx context.Context, pkg *bundleFiles, want string) (int64, error) {
+func (r *run) extractBundle(ctx context.Context, pkg *bundleFiles, want string) (size int64, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	f, err := os.Open(pkg.bundlePath)
 	if err != nil {
 		return 0, &ui.Failure{Reason: "打不开迁移包 " + pkg.bundlePath, Err: err}
 	}
-	st, _ := f.Stat()
-	var src io.Reader = f
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return 0, &ui.Failure{Reason: "读不到迁移包信息 " + pkg.bundlePath, Err: err}
+	}
+	size = st.Size()
+	cr := &ctxReader{ctx: ctx, r: f}
+	var src io.Reader = cr
 	var sum hash.Hash
 	if want != "" {
 		sum = sha256.New()
-		src = io.TeeReader(f, sum)
+		src = io.TeeReader(cr, sum)
 	}
-	p := r.Screen.StartProgress("校验并解开", st.Size(), "")
+	p := r.Screen.StartProgress("校验并解开", size, "")
+	defer func() { p.Done(err) }()
 	err = bundle.Extract(src, r.opts.Link, pkg.dataDir, p)
-	p.Done(err)
+	if cerr := ctx.Err(); cerr != nil {
+		return 0, cerr
+	}
 	var gotSum string
 	var sumErr error
-	if sum != nil && ctx.Err() == nil && (err == nil || isBundleContentErr(err)) {
+	if sum != nil && (err == nil || isBundleContentErr(err)) {
 		// tar 在结束块处返回 EOF 时，文件尾可能还剩少量未读字节（压缩/加密尾块或被篡改附加内容），补读完再算整文件摘要。
-		_, sumErr = io.Copy(sum, f)
+		_, sumErr = io.Copy(sum, cr)
 		gotSum = hex.EncodeToString(sum.Sum(nil))
 	}
-	f.Close()
-	if sum != nil && ctx.Err() == nil {
+	if cerr := ctx.Err(); cerr != nil {
+		return 0, cerr
+	}
+	if sum != nil {
 		if err == nil {
 			if sumErr != nil {
 				return 0, &ui.Failure{Reason: "读不了下载的迁移包 " + pkg.bundlePath, Err: sumErr}
@@ -91,7 +109,19 @@ func (r *run) extractBundle(ctx context.Context, pkg *bundleFiles, want string) 
 			}
 		}
 	}
-	return st.Size(), err
+	return size, err
+}
+
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c *ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }
 
 func isBundleContentErr(err error) bool {

@@ -69,3 +69,27 @@ func TestTidyHomeKeepsContent(t *testing.T) {
 		}
 	}
 }
+
+// DH-10：自定义 DOCKHOP_HOME 里存在与 DockHop 子目录同名的普通文件或软链接时，tidyHome 绝不能误删。
+func TestTidyHomeNeverDeletesRegularFilesOrSymlinks(t *testing.T) {
+	home := t.TempDir()
+	for _, name := range []string{"bin", "logs", "state", "work", "rollback"} {
+		if err := os.WriteFile(filepath.Join(home, name), []byte("user-file"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target := filepath.Join(t.TempDir(), "real-dir")
+	os.MkdirAll(target, 0o700)
+	if err := os.Symlink(target, filepath.Join(home, "locks")); err != nil {
+		t.Fatal(err)
+	}
+	tidyHome(home, false)
+	for _, name := range []string{"bin", "logs", "state", "work", "rollback"} {
+		if b, err := os.ReadFile(filepath.Join(home, name)); err != nil || string(b) != "user-file" {
+			t.Errorf("普通文件 %s 不应被 tidyHome 删除：got=%q err=%v", name, b, err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(home, "locks")); err != nil {
+		t.Errorf("软链接 locks 不应被 tidyHome 删除：%v", err)
+	}
+}

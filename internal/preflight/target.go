@@ -58,6 +58,7 @@ type TargetContainer struct {
 
 // TargetNetwork 是新服务器上已有的一个网络。
 type TargetNetwork struct {
+	ID       string
 	Driver   string
 	Internal bool
 	Subnets  []string
@@ -201,7 +202,7 @@ func (t *Target) readNetworks(ctx context.Context, dc *docker.Client) {
 		if err != nil {
 			continue
 		}
-		tn := TargetNetwork{Driver: full.Driver, Internal: full.Internal, IPs: map[string]string{}}
+		tn := TargetNetwork{ID: full.ID, Driver: full.Driver, Internal: full.Internal, IPs: map[string]string{}}
 		for _, c := range full.IPAM.Config {
 			if c.Subnet != "" {
 				tn.Subnets = append(tn.Subnets, c.Subnet)

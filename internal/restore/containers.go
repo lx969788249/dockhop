@@ -32,9 +32,11 @@ type citem struct {
 	newID string
 	img   string // 创建容器用的镜像（算过之后缓存）
 
-	startedAt time.Time     // 在新服务器上启动它的时候
-	ready     bool          // 已经确认就绪
-	extra     time.Duration // 等它就绪时额外多给的时间（见 unit.again）
+	startedAt      time.Time     // 在新服务器上启动它的时候
+	ready          bool          // 已经确认就绪
+	extra          time.Duration // 等它就绪时额外多给的时间（见 unit.again）
+	readyRestarts  int           // 首次就绪时记录的 RestartCount，供提交前复查检测中途重启
+	readyStartedAt string        // 首次就绪时记录的 StartedAt
 }
 
 func (it *citem) name() string { return it.m.Name }
@@ -403,10 +405,20 @@ func (r *migrate) createProject(ctx context.Context, u *unit) error {
 		}
 		cp.Files = append(cp.Files, path)
 	}
-	nets, _ := r.Docker.Networks(ctx)
+	nets, err := r.Docker.Networks(ctx)
+	if err != nil {
+		return fmt.Errorf("创建 Compose 项目 %s 前读取网络列表失败：%v", p.Name, err)
+	}
 	var before []string
 	for _, n := range nets {
-		if full, err := r.Docker.InspectNetwork(ctx, n.ID); err == nil && full.Labels["com.docker.compose.project"] == p.Name {
+		full, err := r.Docker.InspectNetwork(ctx, n.ID)
+		if docker.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("创建 Compose 项目 %s 前读取网络 %s 失败：%v", p.Name, n.Name, err)
+		}
+		if full.Labels["com.docker.compose.project"] == p.Name {
 			before = append(before, full.Name)
 		}
 	}
@@ -569,12 +581,16 @@ func (r *migrate) ensureNetwork(ctx context.Context, name string, raw json.RawMe
 		return fmt.Errorf("网络 %s 的配置读不懂：%v", name, err)
 	}
 	if cur, err := r.Docker.InspectNetwork(ctx, name); err == nil {
+		if cur.Internal != n.Internal {
+			if !r.chk.d.AllowIsolationFor(name) {
+				return fmt.Errorf("新服务器上已有同名网络 %s，但外部访问隔离设置与旧服务器不同；为了安全没有改动或复用它", name)
+			}
+			r.Screen.Detail("按检查时的选择沿用新服务器上隔离设置不同的已有网络 %s", name)
+			return nil
+		}
 		if r.chk.d.ReuseExisting(name) {
 			r.Screen.Detail("按检查时的选择沿用新服务器上已有的网络 %s", name)
 			return nil
-		}
-		if cur.Internal != n.Internal {
-			return fmt.Errorf("新服务器上已有同名网络 %s，但外部访问隔离设置与旧服务器不同；为了安全没有改动或复用它", name)
 		}
 		if driverName(cur.Driver) != driverName(n.Driver) || !sameSubnets(cur.IPAM.Config, n.IPAM.Config) && !r.chk.d.AutoSubnetFor(name) {
 			return fmt.Errorf("新服务器上已有同名网络 %s，但设置和旧服务器不同；为了不影响用它的其他容器，没有改动它", name)
@@ -600,8 +616,42 @@ func (r *migrate) ensureNetwork(ctx context.Context, name string, raw json.RawMe
 	if err := r.j.add(Entry{Op: opNetwork, Name: name}); err != nil {
 		return err
 	}
-	if _, err := r.Docker.CreateNetwork(ctx, body); err != nil {
+	id, err := r.Docker.CreateNetwork(ctx, body)
+	if err != nil {
+		if docker.IsClientError(err) {
+			_ = r.j.add(Entry{Op: opNetNotCreated, Name: name})
+		}
 		return fmt.Errorf("网络 %s 创建失败：%v", name, err)
+	}
+	if err := r.j.add(Entry{Op: opNetCreated, Name: name, ID: id}); err != nil {
+		_ = r.Docker.RemoveNetwork(context.WithoutCancel(ctx), id)
+		return err
+	}
+	return nil
+}
+
+// checkComposeNetwork 在交给 Compose 建网之前复核目标机已有的同名网络：
+// 若目标机已存在外部访问隔离设置或驱动不一致的同名网络，提前拦截而不是放任 Compose 静默降级或破坏后才报错。
+func (r *migrate) checkComposeNetwork(ctx context.Context, name string, raw json.RawMessage) error {
+	var want struct {
+		Driver   string `json:"Driver"`
+		Internal bool   `json:"Internal"`
+	}
+	if err := json.Unmarshal(raw, &want); err != nil {
+		return fmt.Errorf("网络 %s 的配置读不懂：%v", name, err)
+	}
+	cur, err := r.Docker.InspectNetwork(ctx, name)
+	if docker.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if cur.Internal != want.Internal && !r.chk.d.AllowIsolationFor(name) {
+		return fmt.Errorf("新服务器上已有同名网络 %s，但外部访问隔离设置与旧服务器不同；为了安全没有改动或复用它", name)
+	}
+	if driverName(cur.Driver) != driverName(want.Driver) {
+		return fmt.Errorf("新服务器上已有同名网络 %s，但网络驱动与旧服务器不同；为了不影响其他容器没有改动它", name)
 	}
 	return nil
 }

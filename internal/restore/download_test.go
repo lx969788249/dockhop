@@ -10,6 +10,7 @@ import (
 
 	"github.com/lx969788249/dockhop/internal/bundle"
 	"github.com/lx969788249/dockhop/internal/crypto"
+	"github.com/lx969788249/dockhop/internal/host"
 	"github.com/lx969788249/dockhop/internal/ui"
 )
 
@@ -93,21 +94,25 @@ func TestCheckSums(t *testing.T) {
 	}
 }
 
-// 换了新链接时，以前的链接留下的下载和记录用不上了，删掉；这个链接自己的（重试用）和迁出的不动。
+// 换了新链接时，以前的链接留下的、确认属于 DockHop 的下载和记录删掉；这个链接自己的、迁出的以及无归属文件不动。
 func TestDropStale(t *testing.T) {
 	home := t.TempDir()
 	link, _ := crypto.NewLink("127.0.0.1", 1)
 	cur := "in-" + link.Token
-	for _, p := range []string{"work/in-old/bundle", "work/" + cur + "/bundle", "work/out-abc/bundle",
-		"state/in-old.json", "state/" + cur + ".json", "state/out-stopped.json"} {
+	_ = host.MarkOwnedDir(filepath.Join(home, "work", "in-old"))
+	_ = host.MarkOwnedDir(filepath.Join(home, "work", cur))
+	for _, p := range []string{"work/in-old/bundle", "work/in-user/note", "work/" + cur + "/bundle", "work/out-abc/bundle",
+		"state/in-user.json", "state/" + cur + ".json", "state/out-stopped.json"} {
 		full := filepath.Join(home, p)
 		os.MkdirAll(filepath.Dir(full), 0o700)
 		os.WriteFile(full, []byte("x"), 0o600)
 	}
+	os.WriteFile(filepath.Join(home, "state", "in-old.json"), []byte(`{"engine_id":"ENG-1","containers":[{"name":"app","id":"id-1"}]}`), 0o600)
 	r := testRun(t, Deps{Home: home}, Options{Link: link})
 	r.dropStale()
-	for p, keep := range map[string]bool{"work/in-old": false, "state/in-old.json": false, "work/" + cur: true,
-		"state/" + cur + ".json": true, "work/out-abc": true, "state/out-stopped.json": true} {
+	for p, keep := range map[string]bool{"work/in-old": false, "state/in-old.json": false,
+		"work/in-user/note": true, "state/in-user.json": true,
+		"work/" + cur: true, "state/" + cur + ".json": true, "work/out-abc": true, "state/out-stopped.json": true} {
 		if _, err := os.Stat(filepath.Join(home, p)); (err == nil) != keep {
 			t.Errorf("%s：留着=%v，应为 %v", p, err == nil, keep)
 		}

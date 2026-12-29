@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -35,7 +36,10 @@ func dropStaleWorkDirs(dir, keep string) {
 	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {
 		if e.IsDir() && strings.HasPrefix(e.Name(), "in-") && e.Name() != keep {
-			_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+			p := filepath.Join(dir, e.Name())
+			if host.IsOwnedDir(p) {
+				_ = os.RemoveAll(p)
+			}
 		}
 	}
 }
@@ -45,10 +49,33 @@ func dropStaleStateFiles(dir, keep string) {
 	for _, e := range entries {
 		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
 			if name := strings.TrimSuffix(e.Name(), ".json"); strings.HasPrefix(name, "in-") && name != keep {
-				_ = os.Remove(filepath.Join(dir, e.Name()))
+				p := filepath.Join(dir, e.Name())
+				if isOwnedDoneStateFile(p) {
+					_ = os.Remove(p)
+				}
 			}
 		}
 	}
+}
+
+func isOwnedDoneStateFile(path string) bool {
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return false
+	}
+	if _, hasContainers := raw["containers"]; !hasContainers {
+		return false
+	}
+	var ds doneState
+	return json.Unmarshal(b, &ds) == nil && len(ds.Containers) > 0
 }
 
 func (r *run) defaultWorkBase() string {
@@ -79,7 +106,7 @@ func (r *run) prepareWorkdir(chk *checked, pkg *bundleFiles) error {
 	}
 	pkg.workdir = filepath.Join(base, keep)
 	pkg.dataDir = filepath.Join(pkg.workdir, "data")
-	if err := os.MkdirAll(pkg.workdir, 0o700); err != nil {
+	if err := host.MarkOwnedDir(pkg.workdir); err != nil {
 		return &ui.Failure{Reason: "无法创建工作目录 " + pkg.workdir, Err: err}
 	}
 	// 上次失败留下的解密数据先删掉，重新解开（加密的下载文件保留，不用重新下载）。

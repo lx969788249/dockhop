@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/lx969788249/dockhop/internal/host"
+	"github.com/lx969788249/dockhop/internal/spec"
 )
 
 // 宿主机文件操作：目录整体替换、Compose 项目文件逐个安装，以及它们的回滚。
@@ -81,23 +82,48 @@ func newRunID() string {
 	return fmt.Sprintf("%d", os.Getpid())
 }
 
-// mkdirAll 逐级创建目录，新建的每一级都记进日志（回滚时删掉空的）。
+// lstatExists 检查路径是否存在：仅明确命中 fs.ErrNotExist 才返回 exists=false；
+// 权限不足、I/O 错误等非不存在错误原样返回，避免误按“原本不存在”记账或回滚删掉原件。
+func lstatExists(path string) (os.FileInfo, bool, error) {
+	st, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return st, true, nil
+}
+
+// mkdirAll 逐级创建目录，新建的每一级非系统目录都记进日志（回滚时删掉空的）。
+// 若目标机本身缺少受保护的顶层目录（如裸机缺少 /srv、/opt），允许创建它但不记 opMkdir
+// （回滚绝不删系统顶层目录，也避免写出被 safeJournalPaths 拒读的记录）；系统敏感前缀一律拒绝。
 func (r *migrate) mkdirAll(dir string, mode os.FileMode) error {
-	if st, err := os.Lstat(dir); err == nil {
+	clean := filepath.Clean(dir)
+	st, existed, err := lstatExists(clean)
+	if err != nil {
+		return fmt.Errorf("检查目录 %s 失败：%w", clean, err)
+	}
+	if existed {
 		if st.IsDir() {
 			return nil
 		}
-		return fmt.Errorf("%s 已存在，但不是目录", dir)
+		return fmt.Errorf("%s 已存在，但不是目录", clean)
 	}
-	if parent := filepath.Dir(dir); parent != dir {
+	if spec.IsSystemPrefix(clean) {
+		return fmt.Errorf("目录 %s 属于系统敏感路径，为了安全拒绝创建", clean)
+	}
+	if parent := filepath.Dir(clean); parent != clean {
 		if err := r.mkdirAll(parent, 0o755); err != nil {
 			return err
 		}
 	}
-	if err := r.j.add(Entry{Op: opMkdir, Path: dir}); err != nil {
-		return err
+	if !spec.IsSystemPath(clean) {
+		if err := r.j.add(Entry{Op: opMkdir, Path: clean}); err != nil {
+			return err
+		}
 	}
-	if err := os.Mkdir(dir, mode); err != nil && !errors.Is(err, fs.ErrExist) {
+	if err := os.Mkdir(clean, mode); err != nil && !errors.Is(err, fs.ErrExist) {
 		return err
 	}
 	return nil
@@ -137,12 +163,15 @@ func (r *migrate) installTree(staging, dest string, skip func(string) bool) (hos
 		if err != nil {
 			return err
 		}
-		cur, cerr := os.Lstat(target)
+		cur, existed, cerr := lstatExists(target)
+		if cerr != nil {
+			return fmt.Errorf("检查目标路径 %s 失败：%w", target, cerr)
+		}
 		if d.IsDir() {
-			if cerr == nil && cur.IsDir() {
+			if existed && cur.IsDir() {
 				return nil // 已有的目录保持原样
 			}
-			if cerr == nil {
+			if existed {
 				if err := r.preserve(target); err != nil {
 					return err
 				}
@@ -157,7 +186,7 @@ func (r *migrate) installTree(staging, dest string, skip func(string) bool) (hos
 			dirs = append(dirs, dirMeta{path: target, meta: m})
 			return nil
 		}
-		if cerr == nil {
+		if existed {
 			if cur.IsDir() {
 				return fmt.Errorf("%s 在新服务器上是目录，迁移过来的是文件，没法覆盖", target)
 			}
@@ -195,7 +224,12 @@ func (r *migrate) preserve(target string) error {
 // undoFile 删除这次写入的文件（见 installTree），原来有的（见 preserve）放回去。
 func undoFile(e Entry, note func(string, ...any)) {
 	if e.Existed {
-		if _, err := os.Lstat(e.Backup); err != nil {
+		_, existed, err := lstatExists(e.Backup)
+		if err != nil {
+			note("读不到文件 %s 的备份 %s：%v", e.Path, e.Backup, err)
+			return
+		}
+		if !existed {
 			return // 备份已经放回去了（之前撤销过），或者还没来得及挪走原来的文件
 		}
 	}
@@ -223,16 +257,16 @@ func moveOrCopy(src, dst string) error {
 // 改名成 dst：回滚只看 dst 在不在，复制到一半失败或被强制结束时，不能留下一个看起来像完整备份、
 // 实际只有一半的 dst，否则回滚会拿它覆盖完整的原件。
 func copyAcross(src, dst string) error {
-	tmp := dst + ".dockhop-partial"
-	if err := os.RemoveAll(tmp); err != nil {
+	tmpDir, err := os.MkdirTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".dockhop-partial-*")
+	if err != nil {
 		return err
 	}
+	defer os.RemoveAll(tmpDir)
+	tmp := filepath.Join(tmpDir, "item")
 	if err := copyTree(src, tmp); err != nil {
-		_ = os.RemoveAll(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.RemoveAll(tmp)
 		return err
 	}
 	// 复制出来的这一份要先确实写到磁盘，才能删掉原来的。

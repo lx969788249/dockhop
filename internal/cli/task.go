@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/lx969788249/dockhop/internal/docker"
 	"github.com/lx969788249/dockhop/internal/host"
 	"github.com/lx969788249/dockhop/internal/logging"
@@ -82,13 +84,14 @@ func (t *task) finish(err error) {
 }
 
 // tidyHome 删掉 home 里空了的子目录（DockHop 自己建的这几个）；home 是 DockHop 自己的目录（own）
-// 时，空了也删掉。用 DOCKHOP_HOME 指定的目录是用户的，空了也留着。只删空目录，有内容的不动。
+// 时，空了也删掉。用 DOCKHOP_HOME 指定的目录是用户的，空了也留着。
+// 使用内核 rmdir 语义：只删空目录，绝不误删同名普通文件或软链接。
 func tidyHome(home string, own bool) {
 	for _, sub := range []string{"logs", "work", "state", "rollback", "bin", "locks"} {
-		_ = os.Remove(filepath.Join(home, sub))
+		_ = unix.Rmdir(filepath.Join(home, sub))
 	}
 	if own {
-		_ = os.Remove(home)
+		_ = unix.Rmdir(home)
 	}
 }
 

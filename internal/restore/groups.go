@@ -3,6 +3,7 @@ package restore
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"github.com/lx969788249/dockhop/internal/docker"
 	"github.com/lx969788249/dockhop/internal/host"
 	"github.com/lx969788249/dockhop/internal/spec"
+	"github.com/lx969788249/dockhop/internal/ui"
 )
 
 // 一次迁入多个服务时，按“能不能分开”把它们分成组：同一个 Compose 项目、共用数据卷
@@ -388,17 +390,25 @@ func (r *run) donePathFor(token string) string {
 	return filepath.Join(r.Home, "state", "in-"+token+".json")
 }
 
-func (r *run) readDone() doneState { return r.readDoneFor(r.opts.Link.Token) }
+func (r *run) readDone() (doneState, error) { return r.readDoneFor(r.opts.Link.Token) }
 
-func (r *run) readDoneFor(token string) doneState {
+func (r *run) readDoneFor(token string) (doneState, error) {
+	p := r.donePathFor(token)
+	b, err := os.ReadFile(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return doneState{}, nil
+	}
+	if err != nil {
+		return doneState{}, fmt.Errorf("读取重试跳过清单 %s 失败：%w", p, err)
+	}
 	var st doneState
-	if b, err := os.ReadFile(r.donePathFor(token)); err == nil {
-		_ = json.Unmarshal(b, &st)
+	if err := json.Unmarshal(b, &st); err != nil {
+		return doneState{}, fmt.Errorf("重试跳过清单 %s 已损坏：%w", p, err)
 	}
 	if st.EngineID != "" && (r.engineID == "" || st.EngineID != r.engineID) {
-		return doneState{}
+		return doneState{}, nil
 	}
-	return st
+	return st, nil
 }
 
 func doneContainersOf(items []*citem, sc *scope) []doneContainer {
@@ -418,9 +428,17 @@ func (r *run) mergeDone(token, engineID string, added []doneContainer) error {
 	if token == "" || len(added) == 0 {
 		return nil
 	}
+	p := r.donePathFor(token)
 	var st doneState
-	if b, err := os.ReadFile(r.donePathFor(token)); err == nil {
-		_ = json.Unmarshal(b, &st)
+	b, err := os.ReadFile(p)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return fmt.Errorf("读取已有重试跳过清单 %s 失败：%w", p, err)
+	default:
+		if err := json.Unmarshal(b, &st); err != nil {
+			return fmt.Errorf("已有重试跳过清单 %s 已损坏：%w", p, err)
+		}
 	}
 	if st.EngineID != "" && engineID != "" && st.EngineID != engineID {
 		st = doneState{}
@@ -440,31 +458,51 @@ func (r *run) mergeDone(token, engineID string, added []doneContainer) error {
 	if engineID == "" {
 		engineID = st.EngineID
 	}
-	b, err := json.MarshalIndent(doneState{EngineID: engineID, Containers: list}, "", "  ")
+	out, err := json.MarshalIndent(doneState{EngineID: engineID, Containers: list}, "", "  ")
 	if err != nil {
 		return err
 	}
-	p := r.donePathFor(token)
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
-	return host.WriteFileDurable(p, b, 0o600)
+	return host.WriteFileDurable(p, out, 0o600)
 }
 
 func (r *run) clearDone() { _ = os.Remove(r.donePath()) }
 
-// skipDone 读出上次已经迁入的服务，这次跳过它们。容器被删掉或换成了别的容器时，
-// 照常重新迁入；Compose 项目的容器少了任何一个，整个项目重新迁入。
-func (r *run) skipDone(ctx context.Context, chk *checked) {
-	st := r.readDone()
+// skipDone 读出上次已经迁入的服务，这次跳过它们。容器明确不存在（404）或换成了别的容器时，
+// 照常重新迁入；Compose 项目的容器少了任何一个，整个项目重新迁入。清单损坏或查询失败一律
+// 停下，避免 --yes 重试覆盖已保留服务的新数据。
+func (r *run) skipDone(ctx context.Context, chk *checked) error {
+	st, err := r.readDone()
+	if err != nil {
+		return &ui.Failure{
+			Reason: "读不到上次部分迁入的重试跳过清单，为了避免覆盖已保留服务的新数据已中止（还没有改动任何东西）",
+			Err:    err,
+			Hint:   "确认已运行的服务状态无误后，手动检查或清理 " + r.donePath() + " 再重试",
+		}
+	}
 	if len(st.Containers) == 0 {
-		return
+		return nil
 	}
 	alive := map[string]bool{}
 	for _, c := range st.Containers {
 		// 按 ID 找：Compose 副本在新服务器上的编号（名字）可能和旧服务器上不一样。
-		_, _, err := r.Docker.InspectContainer(ctx, c.ID)
-		alive[c.Name] = err == nil
+		_, err := r.inspectRetry(ctx, c.ID)
+		switch {
+		case err == nil:
+			alive[c.Name] = true
+		case docker.IsNotFound(err):
+			alive[c.Name] = false
+		case ctx.Err() != nil:
+			return ctx.Err()
+		default:
+			return &ui.Failure{
+				Reason: fmt.Sprintf("查询上次已迁入的容器 %s（%s）失败，为了避免覆盖已保留服务的新数据已中止（还没有改动任何东西）", c.Name, shortContainerID(c.ID)),
+				Err:    err,
+				Hint:   "确认 Docker 运行正常后用同一个链接重新迁入",
+			}
+		}
 	}
 	projectOK := map[string]bool{}
 	for _, c := range st.Containers {
@@ -493,6 +531,7 @@ func (r *run) skipDone(ctx context.Context, chk *checked) {
 	if len(chk.done) > 0 {
 		r.Screen.Info("上次已经迁入、这次跳过：%s", strings.Join(chk.done, "、"))
 	}
+	return nil
 }
 
 func (sc *scope) projectRestored(name string) bool {

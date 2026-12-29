@@ -3,6 +3,7 @@ package preflight
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -63,6 +64,7 @@ func (r *Runner) Run(plan *bundle.Plan, d *Decisions, o Options) (*Result, error
 		if err != nil {
 			return nil, &ui.Failure{Reason: "读取新服务器的情况失败", Err: err}
 		}
+		revalidateApprovals(plan, t, d)
 		res := Evaluate(plan, t, d, o)
 		if !triedAutoDir && d.Workdir == "" && r.AutoWorkdir != nil && slices.ContainsFunc(res.Issues, func(i Issue) bool { return i.Kind == "disk_base" }) {
 			triedAutoDir = true
@@ -360,8 +362,20 @@ func (q *question) existing() error {
 	switch {
 	case c == 1 && !project:
 		q.d.ReplaceContainers = add(q.d.ReplaceContainers, q.i.Container)
+		if tc, ok := q.t.Containers[q.i.Container]; ok && tc.ID != "" {
+			if q.d.ReplaceContainerID == nil {
+				q.d.ReplaceContainerID = map[string]string{}
+			}
+			q.d.ReplaceContainerID[q.i.Container] = tc.ID
+		}
 	case c == 1:
 		q.d.ReplaceProjects = add(q.d.ReplaceProjects, q.i.Project)
+		if ids := projectTargetIDs(q.plan, q.t, q.i.Project); len(ids) > 0 {
+			if q.d.ReplaceProjectIDs == nil {
+				q.d.ReplaceProjectIDs = map[string]map[string]string{}
+			}
+			q.d.ReplaceProjectIDs[q.i.Project] = ids
+		}
 	case c == 2 && !project:
 		q.skipContainer("保留新服务器上已有的容器")
 	case c == 2:
@@ -370,6 +384,61 @@ func (q *question) existing() error {
 		return errCancel
 	}
 	return nil
+}
+
+func projectTargetIDs(plan *bundle.Plan, t *Target, project string) map[string]string {
+	planNames := map[string]bool{}
+	for _, c := range plan.Containers {
+		if c.Project == project {
+			planNames[c.Name] = true
+		}
+	}
+	ids := map[string]string{}
+	for name, tc := range t.Containers {
+		if tc.Project == project || planNames[name] {
+			ids[name] = tc.ID
+		}
+	}
+	return ids
+}
+
+// revalidateApprovals 在每轮重采目标机状态后核对已批准对象的身份：
+// 若被批准替换的容器/项目成员或被批准沿用的网络在轮次之间换了 ID，则吊销旧批准并重新触发检查，
+// 防止用户看到 A 做出的决定被静默套用到新出现的 B 上。
+func revalidateApprovals(plan *bundle.Plan, t *Target, d *Decisions) {
+	if t == nil || d == nil {
+		return
+	}
+	for name, wantID := range d.ReplaceContainerID {
+		if wantID == "" {
+			continue
+		}
+		if tc, ok := t.Containers[name]; !ok || tc.ID != wantID {
+			d.ReplaceContainers = removeString(d.ReplaceContainers, name)
+			delete(d.ReplaceContainerID, name)
+		}
+	}
+	for proj, wantMembers := range d.ReplaceProjectIDs {
+		cur := projectTargetIDs(plan, t, proj)
+		if !maps.Equal(cur, wantMembers) {
+			d.ReplaceProjects = removeString(d.ReplaceProjects, proj)
+			delete(d.ReplaceProjectIDs, proj)
+		}
+	}
+	for netName, wantID := range d.ReuseNetworkID {
+		if wantID == "" {
+			continue
+		}
+		if tn, ok := t.Networks[netName]; !ok || (tn.ID != "" && tn.ID != wantID) {
+			d.ReuseNetwork = removeString(d.ReuseNetwork, netName)
+			d.AllowIsolation = removeString(d.AllowIsolation, netName)
+			delete(d.ReuseNetworkID, netName)
+		}
+	}
+}
+
+func removeString(list []string, target string) []string {
+	return slices.DeleteFunc(list, func(s string) bool { return s == target })
 }
 
 // sharedData 处理要迁入的容器和保留下来的已有服务共用数据（skip_with_data）：只能把它也跳过。
@@ -423,6 +492,12 @@ func (q *question) network() error {
 		q.d.AutoSubnet = add(q.d.AutoSubnet, i.Network)
 	default:
 		q.d.ReuseNetwork = add(q.d.ReuseNetwork, i.Network)
+		if tn, ok := q.t.Networks[i.Network]; ok && tn.ID != "" {
+			if q.d.ReuseNetworkID == nil {
+				q.d.ReuseNetworkID = map[string]string{}
+			}
+			q.d.ReuseNetworkID[i.Network] = tn.ID
+		}
 	}
 	return nil
 }
@@ -441,6 +516,13 @@ func (q *question) networkIsolation() error {
 		return errCancel
 	}
 	q.d.ReuseNetwork = add(q.d.ReuseNetwork, q.i.Network)
+	q.d.AllowIsolation = add(q.d.AllowIsolation, q.i.Network)
+	if tn, ok := q.t.Networks[q.i.Network]; ok && tn.ID != "" {
+		if q.d.ReuseNetworkID == nil {
+			q.d.ReuseNetworkID = map[string]string{}
+		}
+		q.d.ReuseNetworkID[q.i.Network] = tn.ID
+	}
 	return nil
 }
 

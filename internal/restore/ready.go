@@ -42,7 +42,7 @@ func (r *run) waitReady(ctx context.Context, it *citem) error {
 	}
 	hc := c.Config.Healthcheck
 	ignoreHealth := sourceUnhealthy(it)
-	hasCheck := hc != nil && len(hc.Test) > 0 && hc.Test[0] != "NONE" && !ignoreHealth
+	hasCheck := hasHealthCheck(c, ignoreHealth)
 	wait := cmp.Or(r.Test.HealthWait, minHealthWait)
 	limit, grace, what := wait, cmp.Or(r.Test.StartupGrace, startupGrace), "确认运行"
 	if hasCheck {
@@ -69,9 +69,13 @@ func (r *run) waitReady(ctx context.Context, it *citem) error {
 			}
 			return r.notReady(ctx, it, fmt.Sprintf("容器 %s %s（%s）", name, how, exitInfo(c)), exitedHint(c))
 		case hasCheck && w.status == "healthy":
+			it.readyRestarts = c.RestartCount
+			it.readyStartedAt = c.State.StartedAt
 			r.Log.Printf("容器 %s 就绪：健康检查通过（启动后 %s）", name, ui.Elapsed(elapsed))
 			return nil
 		case !hasCheck && c.State.Status == "running" && w.upFor(c) >= grace:
+			it.readyRestarts = c.RestartCount
+			it.readyStartedAt = c.State.StartedAt
 			r.Log.Printf("容器 %s 就绪：已经稳定运行 %s", name, ui.Elapsed(w.upFor(c)))
 			return nil
 		case elapsed >= limit && hasCheck:
@@ -271,18 +275,69 @@ func (r *migrate) confirmItem(ctx context.Context, it *citem) (fail, abort error
 	if err != nil {
 		return r.notReady(ctx, it, fmt.Sprintf("容器 %s 就绪之后读不到了：%v", it.m.Name, err), ""), nil
 	}
-	switch phaseFor(c, sourceUnhealthy(it)) {
+	ignoreHealth := sourceUnhealthy(it)
+	switch phaseFor(c, ignoreHealth) {
 	case phaseStopped:
 		return r.notReady(ctx, it, "容器 "+it.m.Name+" 就绪之后又停了（"+exitInfo(c)+"）", exitedHint(c)), nil
 	case phaseWaiting:
-		// 在重启、不健康：和等它就绪时一样接着等，从现在重新算时间。可能只是重启了一下。
-		it.startedAt = time.Time{}
-		if fail = r.waitReady(ctx, it); fail != nil && ctx.Err() != nil {
+		return r.reconfirmReady(ctx, it)
+	}
+	if it.want() == wantPaused {
+		if !c.State.Paused {
+			return r.notReady(ctx, it, "容器 "+it.m.Name+" 应处于暂停状态，但当前状态是 "+statusText(c.State.Status), ""), nil
+		}
+		return nil, nil
+	}
+	if hasHealthCheck(c, ignoreHealth) {
+		if c.State.Health == nil || c.State.Health.Status != "healthy" {
+			// 健康检查回到 starting（例如容器重启过）时绝不误判为健康，必须重新等到 healthy。
+			return r.reconfirmReady(ctx, it)
+		}
+		return nil, nil
+	}
+	grace := cmp.Or(r.Test.StartupGrace, startupGrace)
+	restarted := c.RestartCount > it.readyRestarts || (it.readyStartedAt != "" && c.State.StartedAt != "" && c.State.StartedAt != it.readyStartedAt)
+	if restarted || recentlyStarted(c, grace) {
+		return r.reconfirmReady(ctx, it)
+	}
+	return nil, nil
+}
+
+func (r *migrate) reconfirmReady(ctx context.Context, it *citem) (fail, abort error) {
+	// 在重启、不健康或健康检查回到 starting：和等它就绪时一样接着等，从现在重新算时间。
+	it.startedAt = time.Time{}
+	if fail = r.waitReady(ctx, it); fail != nil {
+		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		return fail, nil
 	}
+	if it.want() == wantPaused {
+		if err := r.Docker.PauseContainer(ctx, it.newID); err != nil {
+			return fmt.Errorf("%w（%s）：%v", errPauseFailed, it.m.Name, err), nil
+		}
+	}
 	return nil, nil
+}
+
+func hasHealthCheck(c *docker.Container, ignoreHealth bool) bool {
+	if ignoreHealth || c == nil || c.Config.Healthcheck == nil {
+		return false
+	}
+	t := c.Config.Healthcheck.Test
+	return len(t) > 0 && t[0] != "NONE"
+}
+
+func recentlyStarted(c *docker.Container, grace time.Duration) bool {
+	if c == nil || c.State.StartedAt == "" {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339Nano, c.State.StartedAt)
+	if err != nil || t.Year() <= 1 {
+		return false
+	}
+	d := time.Since(t)
+	return d >= 0 && d < grace
 }
 
 // inspectRetry 读容器的状态，Docker 偶尔回不了话时隔一秒重试，最多三次。

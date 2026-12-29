@@ -55,8 +55,10 @@ func (r *migrate) swapIn(d *dirSwap, staged string) error {
 // 最后把 staged 改名成 dst。三个路径在同一个目录下，改名是原子的。
 func (r *migrate) replaceDir(staged, dst string) error {
 	old := siblingName(dst, "old")
-	_, err := os.Lstat(dst)
-	existed := err == nil
+	_, existed, err := lstatExists(dst)
+	if err != nil {
+		return fmt.Errorf("检查目录 %s 失败：%w", dst, err)
+	}
 	if err := r.j.add(Entry{Op: opBind, Path: dst, Existed: existed, Backup: old}); err != nil {
 		return err
 	}
@@ -85,23 +87,32 @@ func (u *undo) undoBind(e Entry, note func(string, ...any)) {
 		note("%s 是单独挂载的目录（或者判断不了：%v），不能整个删除再放回，没有动它，请按回滚资料人工处理", e.Path, err)
 		return
 	}
-	_, curErr := os.Lstat(e.Path)
+	_, curExisted, curErr := lstatExists(e.Path)
+	if curErr != nil {
+		note("读不到目录 %s：%v", e.Path, curErr)
+		return
+	}
 	if !e.Existed {
-		if curErr == nil {
+		if curExisted {
 			if err := os.RemoveAll(e.Path); err != nil {
 				note("本次新建的目录 %s 没能删除：%v", e.Path, err)
 			}
 		}
 		return
 	}
-	if _, err := os.Lstat(e.Backup); err != nil {
-		if curErr == nil {
+	_, bakExisted, bakErr := lstatExists(e.Backup)
+	if bakErr != nil {
+		note("读不到目录 %s 的备份 %s：%v", e.Path, e.Backup, bakErr)
+		return
+	}
+	if !bakExisted {
+		if curExisted {
 			return // 记下了但还没挪开原来的目录：现在的就是原来的
 		}
 		note("目录 %s 和它的备份都找不到了", e.Path)
 		return
 	}
-	if curErr == nil {
+	if curExisted {
 		if err := os.RemoveAll(e.Path); err != nil {
 			note("没能删除迁入的目录 %s：%v", e.Path, err)
 			return

@@ -184,6 +184,14 @@ func (r *run) recoverInterrupted(ctx context.Context) error {
 // 迁入照常进行：开始时（begin）只清空 current，不动它；以后每次迁入都接着删（见 cleanLeftovers），删干净了才删
 // 这份记录。挪不开时停下：不然开始这次迁入时会连日志一起删掉，剩下的备份就再也没人管了。
 func (r *run) parkLeftovers(left []string) error {
+	entries, err := readJournal(r.rbDir)
+	if err != nil || !committed(entries) || hasPartialCommit(entries) {
+		return &ui.Failure{
+			Reason: "上次迁入的事务日志尚未转为纯提交记录，为了避免后续清理误删已恢复的服务，没有自动移走回滚目录",
+			Err:    err,
+			Hint:   "请先核对服务状态，确认无误后再手动处理 " + r.rbDir,
+		}
+	}
 	dst := filepath.Join(filepath.Dir(r.rbDir), "leftover-"+time.Now().Format("20060102-150405.000000000"))
 	if err := os.Rename(r.rbDir, dst); err != nil {
 		return &ui.Failure{Reason: "上次迁入留下的回滚资料没能删干净，也没能挪开", Err: err,
@@ -230,6 +238,10 @@ func (r *run) cleanLeftovers(ctx context.Context) {
 		entries, err := readJournal(dir)
 		if err == nil && r.checkJournalEngine(ctx, entries, dir) != nil {
 			r.Log.Printf("跳过属于另一台 Docker 引擎的回滚资料目录：%s", dir)
+			continue
+		}
+		if err == nil && (!committed(entries) || hasPartialCommit(entries)) {
+			r.Screen.Warn("回滚资料目录 %s 不是纯提交记录（可能含未精简的部分提交日志），为避免误删已恢复服务未自动清理，请人工核对后处理", dir)
 			continue
 		}
 		left := []string{"日志读不了：" + fmt.Sprint(err)}

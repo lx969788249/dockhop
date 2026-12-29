@@ -186,13 +186,13 @@ func TestUnpackSinglePassHashVerification(t *testing.T) {
 
 	// 3. 传输中密文损坏（Extract 报 ErrCorrupted 且整文件 SHA-256 与计划不符 -> 应归为 errMismatch 而非旧机坏包）
 	dir3 := t.TempDir()
-	p3, _ := makeValidBundle(t, dir3, "bundle", link, "hello-parallel")
+	p3, sum3 := makeValidBundle(t, dir3, "bundle", link, "hello-parallel")
 	raw3, _ := os.ReadFile(p3)
 	raw3[len(raw3)-20] ^= 0xff
 	os.WriteFile(p3, raw3, 0o600)
 	r3 := testRun(t, Deps{Screen: ui.New(&out, false, nil), Home: dir3}, Options{Link: link})
 	pkg3 := &bundleFiles{downloaded: true, bundlePath: p3, dataDir: filepath.Join(dir3, "data")}
-	if _, err := r3.unpack(context.Background(), &checked{plan: &bundle.Plan{BundleSHA256: sum1}}, pkg3); !errors.Is(err, errMismatch) {
+	if _, err := r3.unpack(context.Background(), &checked{plan: &bundle.Plan{BundleSHA256: sum3}}, pkg3); !errors.Is(err, errMismatch) {
 		t.Fatalf("传输损坏（摘要不符）应返回 errMismatch，实际：%v", err)
 	}
 	for _, gone := range []string{pkg3.bundlePath, pkg3.dataDir} {
@@ -203,12 +203,12 @@ func TestUnpackSinglePassHashVerification(t *testing.T) {
 
 	// 4. 文件尾附加额外字节（Extract 能解完，但补读尾部后 SHA-256 必须检出）
 	dir4 := t.TempDir()
-	p4, _ := makeValidBundle(t, dir4, "bundle", link, "hello-parallel")
+	p4, sum4 := makeValidBundle(t, dir4, "bundle", link, "hello-parallel")
 	raw4, _ := os.ReadFile(p4)
 	os.WriteFile(p4, append(raw4, []byte("trailing-junk")...), 0o600)
 	r4 := testRun(t, Deps{Screen: ui.New(&out, false, nil), Home: dir4}, Options{Link: link})
 	pkg4 := &bundleFiles{downloaded: true, bundlePath: p4, dataDir: filepath.Join(dir4, "data")}
-	if _, err := r4.unpack(context.Background(), &checked{plan: &bundle.Plan{BundleSHA256: sum1}}, pkg4); !errors.Is(err, errMismatch) {
+	if _, err := r4.unpack(context.Background(), &checked{plan: &bundle.Plan{BundleSHA256: sum4}}, pkg4); !errors.Is(err, errMismatch) {
 		t.Fatalf("文件尾附加脏字节应返回 errMismatch，实际：%v", err)
 	}
 	for _, gone := range []string{pkg4.bundlePath, pkg4.dataDir} {
@@ -219,17 +219,34 @@ func TestUnpackSinglePassHashVerification(t *testing.T) {
 
 	// 5. 命中单连接缓存摘要且不符：直接拦下，不创建 dataDir
 	dir5 := t.TempDir()
-	p5, _ := makeValidBundle(t, dir5, "bundle", link, "hello-parallel")
+	p5, sum5 := makeValidBundle(t, dir5, "bundle", link, "hello-parallel")
 	r5 := testRun(t, Deps{Screen: ui.New(&out, false, nil), Home: dir5}, Options{Link: link})
 	r5.recordSum(p5, strings.Repeat("0", 64))
 	pkg5 := &bundleFiles{downloaded: true, bundlePath: p5, dataDir: filepath.Join(dir5, "data")}
-	if _, err := r5.unpack(context.Background(), &checked{plan: &bundle.Plan{BundleSHA256: sum1}}, pkg5); !errors.Is(err, errMismatch) {
+	if _, err := r5.unpack(context.Background(), &checked{plan: &bundle.Plan{BundleSHA256: sum5}}, pkg5); !errors.Is(err, errMismatch) {
 		t.Fatalf("缓存摘要不符应直接返回 errMismatch，实际：%v", err)
 	}
 	for _, gone := range []string{pkg5.bundlePath, pkg5.dataDir} {
 		if _, err := os.Stat(gone); !os.IsNotExist(err) {
 			t.Errorf("缓存摘要不符不应保留 %s", gone)
 		}
+	}
+
+	// 6. 已取消上下文绝不能跳过 SHA-256 校验并返回“校验通过”（R-15 / DH-19）
+	dir6 := t.TempDir()
+	p6, _ := makeValidBundle(t, dir6, "bundle", link, "hello-cancel")
+	r6 := testRun(t, Deps{Screen: ui.New(&out, false, nil), Home: dir6}, Options{Link: link})
+	pkg6 := &bundleFiles{downloaded: true, bundlePath: p6, dataDir: filepath.Join(dir6, "data")}
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if msg, err := r6.unpack(cctx, &checked{plan: &bundle.Plan{BundleSHA256: strings.Repeat("0", 64)}}, pkg6); !errors.Is(err, context.Canceled) || msg != "" {
+		t.Fatalf("已取消上下文必须返回 context.Canceled，绝不能返回校验通过：msg=%q err=%v", msg, err)
+	}
+	if _, err := os.Stat(p6); err != nil {
+		t.Errorf("用户取消不应误删已下载的加密包：%v", err)
+	}
+	if _, err := os.Stat(pkg6.dataDir); !os.IsNotExist(err) {
+		t.Errorf("取消后应清理临时明文目录 %s", pkg6.dataDir)
 	}
 }
 

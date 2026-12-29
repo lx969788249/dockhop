@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/lx969788249/dockhop/internal/bundle"
 	"github.com/lx969788249/dockhop/internal/docker"
@@ -79,6 +80,7 @@ type ownership struct {
 	createdByName  map[string]bool
 	composeCreated map[string]bool
 	rebuiltByName  map[string]string
+	oldImages      map[string]string
 }
 
 func journalOwnership(entries []Entry) ownership {
@@ -88,6 +90,7 @@ func journalOwnership(entries []Entry) ownership {
 		createdByName:  map[string]bool{},
 		composeCreated: map[string]bool{},
 		rebuiltByName:  map[string]string{},
+		oldImages:      map[string]string{},
 	}
 	for _, e := range entries {
 		switch e.Op {
@@ -96,6 +99,10 @@ func journalOwnership(entries []Entry) ownership {
 		case opRebuilt:
 			own.oldIDs[e.ID] = true
 			own.rebuiltByName[e.Name] = e.ID
+		case opOldImages:
+			for k, v := range e.Images {
+				own.oldImages[k] = v
+			}
 		case opCreated:
 			own.createdIDs[e.ID] = true
 			own.createdByName[e.Name] = true
@@ -136,7 +143,7 @@ func (u *undo) stopWriters(ctx context.Context, entries []Entry, note func(strin
 			u.restopOldCompose(ctx, e, own, note)
 		case opComposeUp:
 			u.removeComposeUp(ctx, e, own, note)
-		case opStart, opRename, opOldImages, opVolume, opStage, opBind, opContents, opLink, opFile, opMkdir, opNetwork,
+		case opStart, opRename, opOldImages, opVolume, opStage, opBind, opContents, opLink, opFile, opMkdir, opNetwork, opNetCreated, opNetNotCreated,
 			opImages, opTag, opRebuilt, opCommit, opPartialCommit:
 			// 这一遍不用管：数据在第 2 遍，原来的服务在第 3 遍，opRebuilt 在最前面已经看过
 		default:
@@ -152,12 +159,23 @@ func (u *undo) undoData(ctx context.Context, entries []Entry, note func(string, 
 	var tags []Entry             // 改动过的镜像名，最后一起改回去（见 undoTags）
 	var had []string             // 加载镜像之前已有的镜像
 	volKeep := map[string]bool{} // 备份尚未成功放回的数据卷：绝不能按更早的 opVolume 删掉卷
+	netDone := map[string]bool{} // 倒序遍历中已明确有 opNetCreated 或 opNetNotCreated 落点的网络名
 	for i := len(entries) - 1; i >= 0; i-- {
 		e := entries[i]
 		switch e.Op {
 		case opComposeUp:
 			u.removeComposeNetworks(ctx, e, note)
+		case opNetCreated:
+			netDone[e.Name] = true
+			if err := u.dc.RemoveNetwork(ctx, e.ID); err != nil && !docker.IsNotFound(err) {
+				note("本次新建的网络 %s 没能删除：%v", e.Name, err)
+			}
+		case opNetNotCreated:
+			netDone[e.Name] = true
 		case opNetwork:
+			if netDone[e.Name] {
+				continue
+			}
 			if err := u.dc.RemoveNetwork(ctx, e.Name); err != nil && !docker.IsNotFound(err) {
 				note("本次新建的网络 %s 没能删除：%v", e.Name, err)
 			}
@@ -388,9 +406,9 @@ func (u *undo) stopRunning(ctx context.Context, c *docker.Container, name string
 }
 
 // restopOldCompose 把原来的 Compose 容器重新停下：
-//   - 优先按原 ID 或 opRebuilt 记下的重建 ID 精确停机；
-//   - 仅当尚未记录 opCreated 且同名容器不是外来/应急占位容器（上次回滚重建但未记下 opRebuilt）时，
-//     才按名字停下它；绝不停掉管理员手工启动的应急容器。
+//   - 优先按原 ID 或 opRebuilt 记下的重建 ID 精确停机；查询出错（非 404）必须报问题并阻断后续动数据；
+//   - 仅当尚未记录 opCreated 且同名容器属于同一 Compose 项目且镜像匹配（上次回滚重建但未记下 opRebuilt）时，
+//     才按名字停下它；绝不停掉管理员手工启动的独立应急容器。
 func (u *undo) restopOldCompose(ctx context.Context, e Entry, own ownership, note func(string, ...any)) {
 	hasCreated := own.composeCreated[e.Name]
 	for _, o := range e.Old {
@@ -402,13 +420,16 @@ func (u *undo) restopOldCompose(ctx context.Context, e Entry, own ownership, not
 		}
 		c, _, err := u.dc.InspectContainer(ctx, o.Name)
 		if err != nil {
+			if !docker.IsNotFound(err) {
+				note("没法确认原来的容器 %s 已经停下：%v", o.Name, err)
+			}
 			continue
 		}
 		var src struct {
 			Image string `json:"Image"`
 		}
 		_ = json.Unmarshal(o.Raw, &src)
-		if !own.createdIDs[c.ID] && isForeignOccupant(c, false, e.Name, src.Image) {
+		if !own.createdIDs[c.ID] && isForeignOccupant(c, false, e.Name, src.Image, own.oldImages[o.ID]) {
 			continue
 		}
 		u.stopRunning(ctx, c, o.Name, note)
@@ -420,8 +441,15 @@ func (u *undo) restopByKnownID(ctx context.Context, name, oldID, rebuiltID strin
 		if ref == "" {
 			continue
 		}
-		if c, _, err := u.dc.InspectContainer(ctx, ref); err == nil {
+		c, _, err := u.dc.InspectContainer(ctx, ref)
+		switch {
+		case err == nil:
 			u.stopRunning(ctx, c, name, note)
+			return true
+		case docker.IsNotFound(err):
+			continue
+		default:
+			note("没法确认原来的容器 %s（%s）已经停下：%v", name, shortContainerID(ref), err)
 			return true
 		}
 	}
@@ -524,6 +552,7 @@ func (u *undo) removeComposeUp(ctx context.Context, e Entry, own ownership, note
 func (u *undo) removeComposeNetworks(ctx context.Context, e Entry, note func(string, ...any)) {
 	nets, err := u.dc.Networks(ctx)
 	if err != nil {
+		note("读不到 Compose 项目 %s 的网络列表，没法确认新建网络已删除：%v", e.Name, err)
 		return
 	}
 	before := map[string]bool{}
@@ -532,7 +561,14 @@ func (u *undo) removeComposeNetworks(ctx context.Context, e Entry, note func(str
 	}
 	for _, n := range nets {
 		full, err := u.dc.InspectNetwork(ctx, n.ID)
-		if err != nil || full.Labels["com.docker.compose.project"] != e.Name || before[full.Name] {
+		if docker.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			note("读不到网络 %s，没法确认它是不是 Compose 项目 %s 新建的：%v", n.Name, e.Name, err)
+			continue
+		}
+		if full.Labels["com.docker.compose.project"] != e.Name || before[full.Name] {
 			continue
 		}
 		if err := u.dc.RemoveNetwork(ctx, full.ID); err != nil && !docker.IsNotFound(err) {
@@ -554,6 +590,11 @@ func hasPendingVolumeBackup(entries []Entry, name string) bool {
 
 func (u *undo) undoVolume(ctx context.Context, e Entry, entries []Entry, volKeep map[string]bool, note func(string, ...any)) {
 	_, err := u.dc.InspectVolume(ctx, e.Name)
+	if err != nil && !docker.IsNotFound(err) {
+		volKeep[e.Name] = true
+		note("读不到数据卷 %s 的状态，为了安全没有删改它：%v", e.Name, err)
+		return
+	}
 	exists := err == nil
 	if e.Backup != "" {
 		if !exists {
@@ -600,10 +641,11 @@ func (u *undo) restoreVolumeBackup(ctx context.Context, e Entry, note func(strin
 		note("数据卷 %s 没能放回原来的数据：%v", e.Name, err)
 		return false
 	}
-	// 放回之后删掉备份，和放回去的目录、文件一样：这次回滚做完、还没来得及删除回滚资料就被结束时，
-	// 下次再回滚不会把这之后（原来的服务已经重新启动）写进卷里的数据又改回去。
-	if err := os.Remove(e.Backup); err != nil {
-		u.logf("回滚：数据卷 %s 的备份没能删除：%v", e.Name, err)
+	// 放回之后必须删掉备份，和放回去的目录、文件一样：如果删不掉，绝不能放行旧服务启动并接收新写入，
+	// 否则下次重放事务日志时会拿这份残留备份再次清空并覆盖新数据。
+	if err := os.Remove(e.Backup); err != nil && !errors.Is(err, os.ErrNotExist) {
+		note("数据卷 %s 已放回，但备份文件 %s 没能删除（为避免重放覆盖新数据已暂停启动旧服务）：%v", e.Name, e.Backup, err)
+		return false
 	}
 	return true
 }
@@ -645,14 +687,17 @@ func shortContainerID(id string) string {
 	return id
 }
 
-func isForeignOccupant(c *docker.Container, hasCreated bool, proj, wantImage string) bool {
+func isForeignOccupant(c *docker.Container, hasCreated bool, proj, wantImage, rollbackImage string) bool {
 	if hasCreated {
 		return true
 	}
-	if p := c.Config.Labels["com.docker.compose.project"]; p != "" && proj != "" && p != proj {
+	if proj != "" && c.Config.Labels["com.docker.compose.project"] != proj {
 		return true
 	}
-	if c.Image != "" && wantImage != "" && c.Image != wantImage {
+	if rollbackImage != "" && (c.Config.Image == rollbackImage || c.Image == rollbackImage) {
+		return false
+	}
+	if wantImage != "" && c.Image != wantImage {
 		return true
 	}
 	return false
@@ -733,8 +778,15 @@ func (u *undo) undoOldCompose(ctx context.Context, o OldContainer, rebuilt, imag
 		if ref == "" {
 			continue
 		}
-		if c, _, err := u.dc.InspectContainer(ctx, ref); err == nil {
+		c, _, err := u.dc.InspectContainer(ctx, ref)
+		switch {
+		case err == nil:
 			return c.ID
+		case docker.IsNotFound(err):
+			continue
+		default:
+			note("读不到原来的容器 %s（%s）的状态：%v", o.Name, shortContainerID(ref), err)
+			return ""
 		}
 	}
 	var src struct {
@@ -745,14 +797,19 @@ func (u *undo) undoOldCompose(ctx context.Context, o OldContainer, rebuilt, imag
 	}
 	_ = json.Unmarshal(o.Raw, &src)
 	// 第 1 遍已经按 ID 删掉了本次迁入新建的容器；若原名仍被不属于本次事务的容器占用，
-	// 仅在“尚未记录 opCreated 且该容器不与原服务身份冲突（上次回滚重建但未落盘）”时才替换，
-	// 其余情况（例如崩溃后管理员手工创建的应急容器）绝不误删。
-	if c, _, err := u.dc.InspectContainer(ctx, o.Name); err == nil {
-		if !createdIDs[c.ID] && isForeignOccupant(c, hasCreated, proj, src.Image) {
+	// 仅在“尚未记录 opCreated 且该容器属于同一 Compose 项目并匹配原镜像/回滚镜像（上次回滚重建但未落盘）”时才替换，
+	// 其余情况（例如崩溃后管理员手工创建的无项目标签应急容器）绝不误删。
+	c, _, ierr := u.dc.InspectContainer(ctx, o.Name)
+	switch {
+	case ierr == nil:
+		if !createdIDs[c.ID] && isForeignOccupant(c, hasCreated, proj, src.Image, image) {
 			note("原来的容器 %s 的名字已被其他容器（%s）占用，为避免误删没有移除它，请确认后手动处理", o.Name, shortContainerID(c.ID))
 			return ""
 		}
 		_ = u.dc.RemoveContainerAndVolumes(ctx, c.ID)
+	case !docker.IsNotFound(ierr):
+		note("读不到容器 %s 的状态，为避免误删没有重建：%v", o.Name, ierr)
+		return ""
 	}
 	if image == "" {
 		// 没有改动、没存回滚镜像：用原来的镜像。标签还指向同一个镜像时用名字（看起来和原来
@@ -805,7 +862,11 @@ func (u *undo) sourceDefaults(ctx context.Context) spec.SourceDefaults {
 	return *u.defaults
 }
 
+const restoreStateCheckDelay = 50 * time.Millisecond
+
 // restoreState 把容器恢复成原来的状态：运行或暂停；原来停着的不动。
+// 启动后会按原状态做短时复查，确保原来稳定运行的容器没有立刻退出或陷入 restarting 循环，
+// 原来暂停的容器确实处于暂停状态。
 func restoreState(ctx context.Context, dc *docker.Client, id, state string) error {
 	switch state {
 	case "running", "restarting", "paused":
@@ -816,15 +877,74 @@ func restoreState(ctx context.Context, dc *docker.Client, id, state string) erro
 	if err != nil {
 		return err
 	}
-	if !c.State.Running {
+	if !c.State.Running && c.State.Status != "restarting" {
 		if err := dc.StartContainer(ctx, id); err != nil {
-			return err
+			// 超时等不确定结果时按 ID 复查：Docker 可能已在后台把容器启动起来。
+			if verr := verifyRestoredStarted(ctx, dc, id, state); verr != nil {
+				return err
+			}
 		}
 	}
-	if state == "paused" && !c.State.Paused {
-		return dc.PauseContainer(ctx, id)
+	if err := verifyRestoredStarted(ctx, dc, id, state); err != nil {
+		return err
+	}
+	if state == "paused" {
+		cur, _, err := dc.InspectContainer(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !cur.State.Paused {
+			if err := dc.PauseContainer(ctx, id); err != nil {
+				return err
+			}
+			cur, _, err = dc.InspectContainer(ctx, id)
+			if err != nil {
+				return err
+			}
+			if !cur.State.Paused {
+				return fmt.Errorf("容器未能保持暂停状态（当前状态 %s）", cur.State.Status)
+			}
+		}
 	}
 	return nil
+}
+
+func verifyRestoredStarted(ctx context.Context, dc *docker.Client, id, wantState string) error {
+	stable := 0
+	need := 2
+	if wantState == "paused" || wantState == "restarting" {
+		need = 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			if err := sleep(ctx, restoreStateCheckDelay); err != nil {
+				return err
+			}
+		}
+		after, _, err := dc.InspectContainer(docker.Quiet(ctx), id)
+		if err != nil {
+			lastErr = err
+			stable = 0
+			continue
+		}
+		if !after.State.Running && after.State.Status != "restarting" {
+			return fmt.Errorf("启动后容器退出了（状态 %s，退出码 %d）", after.State.Status, after.State.ExitCode)
+		}
+		if wantState != "restarting" && after.State.Status == "restarting" {
+			lastErr = fmt.Errorf("启动后容器正在反复重启")
+			stable = 0
+			continue
+		}
+		stable++
+		if stable >= need {
+			return nil
+		}
+	}
+	if lastErr != nil {
+		return lastErr
+	}
+	return fmt.Errorf("启动后未能确认容器稳定运行")
 }
 
 // cleanupCommitted 提交之后删除回滚资料：改名备份的旧容器、回滚镜像、旧数据，以及被替换的容器的
@@ -862,7 +982,7 @@ func (u *undo) cleanupCommitted(ctx context.Context, entries []Entry) []string {
 			if err := os.RemoveAll(e.Path); err != nil {
 				left = append(left, fmt.Sprintf("解压用的临时目录 %s：%v", e.Path, err))
 			}
-		case opStart, opStop, opVolume, opLink, opFile, opMkdir, opNetwork, opContainer, opCreated, opNotCreated, opImages, opTag,
+		case opStart, opStop, opVolume, opLink, opFile, opMkdir, opNetwork, opNetCreated, opNetNotCreated, opContainer, opCreated, opNotCreated, opImages, opTag,
 			opComposeUp, opRebuilt, opCommit, opPartialCommit:
 			// 没有要删的回滚资料：数据卷、文件的备份在回滚资料目录里，跟着目录一起删
 		default:

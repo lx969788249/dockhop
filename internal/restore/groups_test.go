@@ -635,14 +635,16 @@ func TestPartialCommitResumeRebuildsDoneState(t *testing.T) {
 	}
 	// 用同一链接重试：skipDone 必须认出已保留的 good 并跳过。
 	chk := &checked{}
-	r.skipDone(context.Background(), chk)
+	if err := r.skipDone(context.Background(), chk); err != nil {
+		t.Fatalf("skipDone 失败：%v", err)
+	}
 	if !slices.Contains(chk.d.SkipContainers, "good") {
 		t.Fatalf("恢复后重试跳过清单应包含已保留容器 good：%v", chk.d.SkipContainers)
 	}
 	// 换一台引擎（ENG-2）时，readDone 必须忽略旧引擎的清单。
 	r.engineID = "ENG-2"
-	if st := r.readDone(); len(st.Containers) != 0 {
-		t.Fatalf("不同引擎不应复用旧引擎的重试跳过清单：%+v", st)
+	if st, err := r.readDone(); err != nil || len(st.Containers) != 0 {
+		t.Fatalf("不同引擎不应复用旧引擎的重试跳过清单：%+v err=%v", st, err)
 	}
 }
 
