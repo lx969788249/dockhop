@@ -89,29 +89,64 @@ func (r *run) workBase(chk *checked) string {
 	return r.defaultWorkBase()
 }
 
+func (r *run) unlockWorkdir() {
+	if r.workLock != nil {
+		r.workLock.Unlock()
+		r.workLock = nil
+	}
+}
+
+// cleanPlaintext 清理工作目录下所有解密后的临时明文目录与临时覆盖文件（包含 SIGKILL 强停可能遗留的 check-* / stage-*），
+// 保留加密下载包以便同链接重试续传。
+func cleanPlaintext(workdir string) error {
+	var firstErr error
+	remove := func(p string) {
+		if err := os.RemoveAll(p); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	remove(filepath.Join(workdir, "data"))
+	for _, pat := range []string{"check-*", "stage-*", "dockhop-override-*.yml"} {
+		matches, _ := filepath.Glob(filepath.Join(workdir, pat))
+		for _, m := range matches {
+			remove(m)
+		}
+	}
+	return firstErr
+}
+
 // prepareWorkdir 建这次迁入的工作目录（按链接里的下载口令起名：同一个链接重新迁入时接着用上次下载的），
 // 记进 pkg。手动或自动换到外部目录时，只在 DockHop 自己创建并写入归属标记的 .dockhop-work 内操作，
-// 绝不扫描或删除用户父目录下的任何内容。
+// 先对外部工作区加锁再清理旧目录，绝不干扰正在使用同一外部工作区的其他迁入任务或用户父目录。
 func (r *run) prepareWorkdir(chk *checked, pkg *bundleFiles) error {
 	keep := "in-" + r.opts.Link.Token
 	base := r.defaultWorkBase()
+	r.unlockWorkdir()
 	if chk.d.Workdir != "" && filepath.Clean(chk.d.Workdir) != filepath.Clean(base) {
 		ws, err := host.PrepareOwnedWorkdir(chk.d.Workdir)
 		if err != nil {
 			return &ui.Failure{Reason: "无法准备工作目录 " + host.WorkspaceRoot(chk.d.Workdir), Err: err,
 				Hint: "换一个空目录存放下载文件后重试"}
 		}
+		lock, err := host.TryLock(filepath.Join(ws, host.WorkdirLockName))
+		if err != nil {
+			return &ui.Failure{Reason: "工作目录 " + ws + " 正被另一个迁入任务占用", Err: err,
+				Hint: "等待另一项迁入完成，或换用另一个外部下载目录后重试"}
+		}
+		r.workLock = lock
 		base = ws
 		dropStaleWorkDirs(base, keep)
 	}
 	pkg.workdir = filepath.Join(base, keep)
 	pkg.dataDir = filepath.Join(pkg.workdir, "data")
 	if err := host.MarkOwnedDir(pkg.workdir); err != nil {
+		r.unlockWorkdir()
 		return &ui.Failure{Reason: "无法创建工作目录 " + pkg.workdir, Err: err}
 	}
-	// 上次失败留下的解密数据先删掉，重新解开（加密的下载文件保留，不用重新下载）。
-	if err := os.RemoveAll(pkg.dataDir); err != nil {
-		return &ui.Failure{Reason: "无法清理上次留下的文件 " + pkg.dataDir, Err: err}
+	// 上次失败或强停留下的解密明文先全部删掉，重新解开（加密的下载文件保留，不用重新下载）。
+	if err := cleanPlaintext(pkg.workdir); err != nil {
+		r.unlockWorkdir()
+		return &ui.Failure{Reason: "无法清理上次留下的明文文件 " + pkg.workdir, Err: err}
 	}
 	return nil
 }
@@ -211,17 +246,19 @@ func fileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// cleanFiles 删除工作文件：成功时全部删除；失败时只删解密后的数据，保留加密的
-// 下载文件，重试时不用重新下载。外部工作区只在确认为 DockHop 归属且已清空时删除 .dockhop-work 自身，绝不删除用户父目录。
+// cleanFiles 删除工作文件：成功时全部删除；失败时清理全部解密明文与临时目录（含 check-*/stage-*），
+// 保留加密的下载文件以便同链接重试。外部工作区只在释放锁且确认为 DockHop 归属并已清空时删除 .dockhop-work 自身。
 func (r *run) cleanFiles(pkg *bundleFiles, success bool) {
+	defer r.unlockWorkdir()
 	if pkg.workdir == "" {
 		return
 	}
-	_ = os.RemoveAll(pkg.dataDir)
+	_ = cleanPlaintext(pkg.workdir)
 	if success {
 		if err := os.RemoveAll(pkg.workdir); err != nil {
 			r.Screen.Warn("临时文件没能删除，请手动删除：%s", pkg.workdir)
 		} else if parent := filepath.Dir(pkg.workdir); filepath.Clean(parent) != filepath.Clean(r.defaultWorkBase()) {
+			r.unlockWorkdir()
 			host.RemoveOwnedWorkdirIfEmpty(parent)
 		}
 	}

@@ -121,6 +121,23 @@ func (c *Client) withControlTimeout(ctx context.Context) (context.Context, conte
 	return context.WithTimeout(ctx, d)
 }
 
+func (c *Client) withStopTimeout(ctx context.Context, stop *time.Duration) (context.Context, context.CancelFunc) {
+	d := c.ControlTimeout()
+	if c.controlTimeout == defaultControlTimeout {
+		if stop != nil {
+			d = max(d, *stop+15*time.Second)
+		} else {
+			d = max(d, 90*time.Second)
+		}
+	} else if stop != nil {
+		d = max(d, *stop+15*time.Second)
+	}
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= d {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
+}
+
 // New 连接 Docker 并协商接口版本。
 func New(ctx context.Context, opts ...Option) (*Client, error) {
 	c := &Client{logf: func(string, ...any) {}, host: os.Getenv("DOCKER_HOST"), controlTimeout: defaultControlTimeout}

@@ -291,10 +291,17 @@ func (r *run) addVerifiedStream(w *bundle.Writer, prefix, label string, rc io.Re
 func (r *run) packHost(ctx context.Context, w *bundle.Writer, m *bundle.Manifest, col *collected) (int64, error) {
 	var packed int64
 	parts := map[string]int{}
+	streamBytes := map[string]int64{}
 	stats := map[string]bundle.ArchiveStats{}
+	actualSkipped := map[string][]string{}
 	for _, root := range col.hostRoots() {
 		excludes := append(append([]string(nil), root.excludes...), r.ownDirs(root.paths...)...)
-		rc := hostTar{ctx: ctx, roots: root.paths, base: root.base, excludes: excludes, bigLimit: root.bigLimit, logf: r.Log.Printf}.stream()
+		var skipped []string
+		rc := hostTar{
+			ctx: ctx, roots: root.paths, base: root.base, excludes: excludes, bigLimit: root.bigLimit,
+			onSkip: func(p string) { skipped = append(skipped, p) },
+			logf:   r.Log.Printf,
+		}.stream()
 		var n int
 		var size int64
 		var err error
@@ -310,6 +317,11 @@ func (r *run) packHost(ctx context.Context, w *bundle.Writer, m *bundle.Manifest
 			return 0, &ui.Failure{Kind: errPackHost, Reason: root.fail, Err: err, Hint: diskHint(err)}
 		}
 		parts[root.stream] = n
+		streamBytes[root.stream] = size
+		if root.bigLimit > 0 {
+			sort.Strings(skipped)
+			actualSkipped[root.stream] = skipped
+		}
 		packed += size
 	}
 	for _, b := range col.binds {
@@ -318,12 +330,20 @@ func (r *run) packHost(ctx context.Context, w *bundle.Writer, m *bundle.Manifest
 			cp := got
 			st = &cp
 		}
-		m.Binds = append(m.Binds, bundle.Bind{ID: b.id, Path: b.path, Link: b.link(), Links: b.links, Dir: b.dir, Bytes: b.bytes, Parts: parts[bindStream(b)], Stats: st})
+		// 稀疏文件按归档流实际字节数与原占块大小取大者，确保解包阶段工作盘预算不低估。
+		bytes := max(b.bytes, streamBytes[bindStream(b)])
+		m.Binds = append(m.Binds, bundle.Bind{ID: b.id, Path: b.path, Link: b.link(), Links: b.links, Dir: b.dir, Bytes: bytes, Parts: parts[bindStream(b)], Stats: st})
 	}
 	for _, p := range col.projects {
+		dirKey, outKey := projectStream(p, "dir"), projectStream(p, "outside")
+		skipped := p.skipped
+		if _, ok := actualSkipped[dirKey]; ok || actualSkipped[outKey] != nil {
+			skipped = append(append([]string(nil), actualSkipped[dirKey]...), actualSkipped[outKey]...)
+			sort.Strings(skipped)
+		}
 		mp := bundle.Project{Name: p.u.project, WorkingDir: p.u.workingDir, ConfigFiles: p.u.files, ConfigArgs: p.u.fileArgs,
-			EnvFiles: p.u.envFiles, Outside: p.outside, DirFiles: p.dirFiles, Skipped: p.skipped, ConfigDrift: p.drift,
-			DirParts: parts[projectStream(p, "dir")], CheckParts: parts[projectStream(p, "check")], OutParts: parts[projectStream(p, "outside")]}
+			EnvFiles: p.u.envFiles, Outside: p.outside, DirFiles: p.dirFiles, Skipped: skipped, ConfigDrift: p.drift,
+			DirParts: parts[dirKey], CheckParts: parts[projectStream(p, "check")], OutParts: parts[outKey]}
 		for _, it := range p.u.items {
 			mp.Services = append(mp.Services, it.c.Config.Labels[labelService])
 		}

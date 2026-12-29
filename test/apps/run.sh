@@ -144,11 +144,11 @@ compose_images() {
 
 # 等容器的健康检查都有结果，避免把“启动中”的状态拿去比较。
 wait_settled() {
-  local host="$1" i
+  local host="$1" i states
   for i in $(seq 1 100); do
-    if ! docker exec "$host" sh -c \
-      'docker ps -q | xargs -r docker inspect -f "{{if .State.Health}}{{.State.Health.Status}}{{end}}"' |
-      grep -q starting; then
+    if states="$(docker exec "$host" sh -c \
+      'set -e; ids="$(docker ps -q)"; [ -z "$ids" ] || docker inspect -f "{{if .State.Health}}{{.State.Health.Status}}{{end}}" $ids')" &&
+      ! grep -q starting <<<"$states"; then
       return 0
     fi
     sleep 3
@@ -301,8 +301,9 @@ run_app() {
   for p in "${projects[@]}"; do
     known+=(-e "$p")
   done
-  if docker exec "$new" docker ps -a --format '{{.Label "com.docker.compose.project"}}' |
-    grep -v -x -F "${known[@]}" | grep -q .; then
+  local labels
+  labels="$(docker exec "$new" docker ps -a --format '{{.Label "com.docker.compose.project"}}')" || return 1
+  if grep -v -x -F "${known[@]}" <<<"$labels" | grep -q .; then
     echo "新服务器上多出了别的 Compose 项目" >&2
     docker exec "$new" docker ps -a >&2
     return 1

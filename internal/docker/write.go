@@ -16,6 +16,8 @@ import (
 
 // RenameContainer 给容器改名。
 func (c *Client) RenameContainer(ctx context.Context, id, name string) error {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	return c.Post(ctx, "/containers/"+url.PathEscape(id)+"/rename", url.Values{"name": {name}}, nil, nil)
 }
 
@@ -62,6 +64,8 @@ func (c *Client) ContainerLogs(ctx context.Context, id string, tail int) string 
 
 // ContainersByLabel 列出带某个标签（key=value）的全部容器。
 func (c *Client) ContainersByLabel(ctx context.Context, label string) ([]ContainerSummary, error) {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	f, _ := json.Marshal(map[string][]string{"label": {label}})
 	var out []ContainerSummary
 	err := c.Get(ctx, "/containers/json", url.Values{"all": {"1"}, "filters": {string(f)}}, &out)
@@ -70,6 +74,8 @@ func (c *Client) ContainersByLabel(ctx context.Context, label string) ([]Contain
 
 // InspectImageRaw 返回镜像的完整信息（原始 JSON）。
 func (c *Client) InspectImageRaw(ctx context.Context, ref string) (json.RawMessage, error) {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	var raw json.RawMessage
 	err := c.Get(ctx, "/images/"+ref+"/json", nil, &raw)
 	return raw, err
@@ -155,6 +161,8 @@ func pullStream(r io.Reader, progress func(downloaded, activity int64)) error {
 
 // TagImage 给镜像加一个名字（repo:tag）。
 func (c *Client) TagImage(ctx context.Context, id, repo, tag string) error {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	return c.Post(ctx, "/images/"+id+"/tag", url.Values{"repo": {repo}, "tag": {tag}}, nil, nil)
 }
 
@@ -218,6 +226,8 @@ type IPAMConfig struct {
 
 // InspectNetwork 读取网络详情。
 func (c *Client) InspectNetwork(ctx context.Context, name string) (*Network, error) {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	var n Network
 	if err := c.Get(ctx, "/networks/"+url.PathEscape(name), nil, &n); err != nil {
 		return nil, err
@@ -227,6 +237,8 @@ func (c *Client) InspectNetwork(ctx context.Context, name string) (*Network, err
 
 // CreateNetwork 创建网络，返回网络 ID。
 func (c *Client) CreateNetwork(ctx context.Context, spec any) (string, error) {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	var out struct {
 		ID string `json:"Id"`
 	}
@@ -236,11 +248,15 @@ func (c *Client) CreateNetwork(ctx context.Context, spec any) (string, error) {
 
 // RemoveNetwork 删除网络。
 func (c *Client) RemoveNetwork(ctx context.Context, name string) error {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	return c.Delete(ctx, "/networks/"+url.PathEscape(name), nil)
 }
 
 // ConnectNetwork 把容器连到网络上；endpoint 是固定 IP、别名等设置，可以为 nil。
 func (c *Client) ConnectNetwork(ctx context.Context, network, container string, endpoint any) error {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	body := map[string]any{"Container": container}
 	if endpoint != nil {
 		body["EndpointConfig"] = endpoint
@@ -250,6 +266,8 @@ func (c *Client) ConnectNetwork(ctx context.Context, network, container string, 
 
 // DisconnectNetwork 把容器从网络上断开。
 func (c *Client) DisconnectNetwork(ctx context.Context, network, container string) error {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	return c.Post(ctx, "/networks/"+url.PathEscape(network)+"/disconnect", nil,
 		map[string]any{"Container": container, "Force": true}, nil)
 }
@@ -264,6 +282,8 @@ type Volume struct {
 
 // InspectVolume 读取卷详情。
 func (c *Client) InspectVolume(ctx context.Context, name string) (*Volume, error) {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	var v Volume
 	if err := c.Get(ctx, "/volumes/"+url.PathEscape(name), nil, &v); err != nil {
 		return nil, err
@@ -273,11 +293,15 @@ func (c *Client) InspectVolume(ctx context.Context, name string) (*Volume, error
 
 // CreateVolume 创建卷。
 func (c *Client) CreateVolume(ctx context.Context, name, driver string, opts, labels map[string]string) error {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	body := map[string]any{"Name": name, "Driver": driver, "DriverOpts": opts, "Labels": labels}
 	return c.Post(ctx, "/volumes/create", nil, body, nil)
 }
 
 // RemoveVolume 删除卷。
 func (c *Client) RemoveVolume(ctx context.Context, name string) error {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	return c.Delete(ctx, "/volumes/"+url.PathEscape(name), nil)
 }

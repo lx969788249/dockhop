@@ -205,6 +205,8 @@ func (r *Runner) resolve(i Issue, plan *bundle.Plan, t *Target, d *Decisions, n,
 		return q.volume()
 	case "volume_remote":
 		return q.remoteVolume()
+	case "bind_remote":
+		return q.remoteBind()
 	case "digest":
 		return q.digest()
 	case "disk_base":
@@ -536,6 +538,22 @@ func (q *question) volume() error {
 		return errCancel
 	}
 	q.d.KeepVolumes = add(q.d.KeepVolumes, q.i.Volume)
+	return nil
+}
+
+// remoteBind 处理宿主机挂载目录落在远端/网络共享文件系统（如 NFS/CIFS）上：
+// 绝不在 --yes 下静默覆盖，只有用户人工明确确认才跳过回灌旧快照、直接沿用新服务器上的共享目录。
+func (q *question) remoteBind() error {
+	c, err := q.manual("若新旧服务器挂载的是同一份网络共享目录，回灌旧快照会覆盖旧服务器上的实时数据。",
+		"取消迁入，我先确认或改用独立本地存储（推荐）",
+		"我已确认不会冲突：保留该共享目录原样，不回灌旧快照")
+	if err != nil {
+		return err
+	}
+	if c != 2 {
+		return errCancel
+	}
+	q.d.KeepBinds = add(q.d.KeepBinds, q.i.Path)
 	return nil
 }
 

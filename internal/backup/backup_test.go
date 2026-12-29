@@ -433,3 +433,56 @@ func TestStopSourcesReturnsForceStopped(t *testing.T) {
 		t.Fatalf("应只记录退出码 137 的 db，实际：%v", forced)
 	}
 }
+
+// DH-18：scene 必须区分 running 与 restarting（与 stoppedState 保持一致），确保等待确认期间进入重启循环能被 recheck 发现。
+func TestSceneDistinguishesRunningAndRestarting(t *testing.T) {
+	mk := func(status string, running, paused bool) *item {
+		c := &docker.Container{ID: "c1", Name: "/app"}
+		c.State.Status, c.State.Running, c.State.Paused = status, running, paused
+		return &item{c: c}
+	}
+	sRun := scene([]*item{mk("running", true, false)})
+	sRestart := scene([]*item{mk("restarting", true, false)})
+	if sRun[0] == sRestart[0] || !strings.HasSuffix(sRestart[0], " restarting") {
+		t.Fatalf("running 与 restarting 必须区分：run=%v restart=%v", sRun, sRestart)
+	}
+}
+
+// DH-17：hostTar 在打包阶段跳过超过 bigLimit 的文件时，通过 onSkip 回传真实跳过列表，保证清单与归档一致。
+func TestHostTarActualSkippedCallback(t *testing.T) {
+	dir := t.TempDir()
+	small := filepath.Join(dir, "small.txt")
+	big := filepath.Join(dir, "big.bin")
+	os.WriteFile(small, []byte("ok"), 0o600)
+	os.WriteFile(big, make([]byte, 2048), 0o600)
+
+	var skipped []string
+	rc := (hostTar{
+		ctx:      context.Background(),
+		roots:    []string{dir},
+		base:     dir,
+		bigLimit: 1024,
+		onSkip:   func(p string) { skipped = append(skipped, p) },
+		logf:     func(string, ...any) {},
+	}).stream()
+	defer rc.Close()
+
+	tr := tar.NewReader(rc)
+	var archived []string
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		archived = append(archived, h.Name)
+	}
+	if len(skipped) != 1 || skipped[0] != big {
+		t.Fatalf("onSkip 应回调真实跳过的超大文件 %q，实际：%v", big, skipped)
+	}
+	if strings.Contains(strings.Join(archived, ","), "big.bin") {
+		t.Fatalf("超大文件不应进入 tar 归档：%v", archived)
+	}
+}

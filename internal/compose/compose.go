@@ -143,14 +143,15 @@ type Service struct {
 	DependsOn any `json:"depends_on"` // 名字: {condition…}，或者名字的列表
 }
 
-// Mounts 返回服务声明的全部挂载：常规 volumes 加上顶层文件型 configs / secrets 展开的只读 bind 挂载。
+// Mounts 返回服务声明的全部挂载：按 Docker Compose 优先级排列（文件型 configs → secrets → 显式 volumes），
+// 同目标路径出现冲突时由后面的显式 volumes 覆盖前面的 secrets / configs。
 func (s Service) Mounts() []VolumeMount {
 	if len(s.FileMounts) == 0 {
 		return s.Volumes
 	}
-	out := make([]VolumeMount, 0, len(s.Volumes)+len(s.FileMounts))
-	out = append(out, s.Volumes...)
+	out := make([]VolumeMount, 0, len(s.FileMounts)+len(s.Volumes))
 	out = append(out, s.FileMounts...)
+	out = append(out, s.Volumes...)
 	return out
 }
 
@@ -214,7 +215,7 @@ func (t *Tool) Services(ctx context.Context, p Project) (map[string]Service, err
 	if t.Legacy() {
 		return nil, nil
 	}
-	out, err := run(ctx, p.WorkingDir, t.host, t.args(p, false, "--profile", "*", "config", "--format", "json"))
+	out, err := run(ctx, p.WorkingDir, t.host, t.args(p, true, "--profile", "*", "config", "--format", "json"))
 	if err != nil {
 		return nil, err
 	}

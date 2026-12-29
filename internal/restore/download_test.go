@@ -185,6 +185,8 @@ func TestCustomWorkdirLifecycleAndOwnership(t *testing.T) {
 	if data, err := os.ReadFile(filepath.Join(pkgRetry.workdir, "bundle")); err != nil || string(data) != "encrypted-bundle" {
 		t.Fatalf("同链接重试应复用已有加密下载包：data=%q err=%v", data, err)
 	}
+	// 上一任务结束释放外部工作区锁后，换新链接（token2）才能接管并回收旧任务 in-token1。
+	r1.cleanFiles(pkgRetry, false)
 
 	// 换新链接（token2）：只回收确认归属工作区里的旧任务 in-token1，绝不碰用户文件。
 	r2 := testRun(t, Deps{}, Options{})

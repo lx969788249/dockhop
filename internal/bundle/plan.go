@@ -89,11 +89,12 @@ type PlanProject struct {
 
 // PlanVolume 是一个数据卷。
 type PlanVolume struct {
-	Name   string            `json:"name"`
-	Driver string            `json:"driver"`
-	Opts   map[string]string `json:"opts,omitempty"`
-	Labels map[string]string `json:"labels,omitempty"`
-	Bytes  int64             `json:"bytes"`
+	Name     string            `json:"name"`
+	Driver   string            `json:"driver"`
+	Opts     map[string]string `json:"opts,omitempty"`
+	Labels   map[string]string `json:"labels,omitempty"`
+	Bytes    int64             `json:"bytes"`
+	Explicit bool              `json:"explicit,omitempty"` // 卷名虽形如 64 位十六进制，但属于显式命名卷（非匿名卷）
 }
 
 // PlanBind 是一个宿主机目录或文件。

@@ -151,7 +151,7 @@ func (r *migrate) backupProject(ctx context.Context, project string, list []dock
 		}
 		o := OldContainer{Name: full.ShortName(), ID: full.ID, State: stateOf(full), Raw: raw, Volumes: map[string]string{}}
 		for _, m := range full.Mounts {
-			if m.Type == "volume" && spec.IsAnonymousVolume(m.Name) {
+			if spec.IsAnonymousMount(full, m) {
 				o.Volumes[m.Destination] = m.Name
 			}
 		}

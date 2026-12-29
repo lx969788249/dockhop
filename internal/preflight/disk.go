@@ -202,6 +202,12 @@ func applyVolumes(plan *bundle.Plan, t *Target, w Writes, dt *diskTracker, base,
 				home.add(bk)
 				hasBackups = true
 			}
+		} else if dev := w.VolumeDevices[v.Name]; dev != "" && !spec.IsSystemPath(dev) && t.HasContent != nil && t.HasContent(dev) && t.PathBytes != nil {
+			// 目标机尚无同名卷但 local 绑定卷底层宿主机目录已有内容：迁入前同样会完整备份到 home。
+			if bk := max(t.PathBytes(dev), 0); bk > 0 {
+				home.add(bk)
+				hasBackups = true
+			}
 		}
 		target := docker
 		if dev := w.VolumeDevices[v.Name]; dev != "" && !spec.IsSystemPath(dev) {

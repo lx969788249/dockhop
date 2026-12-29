@@ -317,7 +317,7 @@ func (r *migrate) transplantAnonymousWith(ctx context.Context, it *citem, newID 
 	}
 	_ = json.Unmarshal(it.raw, &src)
 	for _, m := range src.Mounts {
-		if m.Type != "volume" || !spec.IsAnonymousVolume(m.Name) {
+		if m.Type != "volume" || !spec.IsAnonymousVolume(m.Name) || spec.IsExplicitNamedVolume(it.c, m.Name) || r.sc.explicitVolumes[m.Name] {
 			continue
 		}
 		v, ok := r.sc.anonVolumes[m.Name]
@@ -335,7 +335,7 @@ func (r *migrate) transplantAnonymousWith(ctx context.Context, it *citem, newID 
 		named := ""
 		for _, nm := range cur.Mounts {
 			if nm.Type == "volume" && nm.Destination == m.Destination {
-				if spec.IsAnonymousVolume(nm.Name) {
+				if spec.IsAnonymousMount(cur, nm) && !r.sc.preExistingVolumes[nm.Name] && !r.sc.explicitVolumes[nm.Name] {
 					target = nm.Name
 				} else {
 					named = nm.Name

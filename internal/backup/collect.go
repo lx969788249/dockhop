@@ -242,14 +242,9 @@ func collect(ctx context.Context, dc *docker.Client, tool *compose.Tool, inv *in
 		for _, m := range it.c.Mounts {
 			switch m.Type {
 			case "volume":
-				if vols[m.Name] != nil {
-					continue
-				}
-				v, err := readVolume(ctx, dc, m.Name, it.c.Image, volumeUsage(), ownExcludes)
-				if err != nil {
+				if err := collectVolume(ctx, dc, vols, it.c, m, volumeUsage, ownExcludes); err != nil {
 					return nil, err
 				}
-				vols[m.Name] = v
 			case "bind":
 				real, system, err := approveRoot(bindRoot, m.Source, "")
 				if err != nil {
@@ -331,6 +326,23 @@ func inspectImageMeta(ctx context.Context, dc *docker.Client, id string) (int64,
 		vols[filepath.Clean(dest)] = struct{}{}
 	}
 	return img.Size, vols
+}
+
+func collectVolume(ctx context.Context, dc *docker.Client, vols map[string]*volumeInfo, c *docker.Container, m docker.Mount, usageFn func() map[string]int64, ownExcludes []string) error {
+	isAnon := spec.IsAnonymousMount(c, m)
+	if existing := vols[m.Name]; existing != nil {
+		if !isAnon {
+			existing.anonymous = false
+		}
+		return nil
+	}
+	v, err := readVolume(ctx, dc, m.Name, c.Image, usageFn(), ownExcludes)
+	if err != nil {
+		return err
+	}
+	v.anonymous = isAnon
+	vols[m.Name] = v
+	return nil
 }
 
 // readVolume 读取数据卷 name 的配置，大小优先从 usage（/system/df）里取；本机 Docker 上若遇到
@@ -754,7 +766,7 @@ func mutableRuntimeSig(c *docker.Container) string {
 		pids, c.HostConfig.RestartPolicy.Name, c.HostConfig.RestartPolicy.MaximumRetryCount, strings.Join(nets, ";"))
 }
 
-// scene 是这些容器的名字、ID 和状态（运行、暂停、停止），比较前后有没有变化用。
+// scene 是这些容器的名字、ID 和状态（运行、重启中、暂停、停止），与 stoppedState 保持同一区分。
 func scene(items []*item) []string {
 	var out []string
 	for _, it := range items {
@@ -762,6 +774,8 @@ func scene(items []*item) []string {
 		switch {
 		case it.c.State.Paused:
 			state = "paused"
+		case it.c.State.Status == "restarting":
+			state = "restarting"
 		case it.c.State.Running:
 			state = "running"
 		}

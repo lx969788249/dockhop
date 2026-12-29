@@ -234,7 +234,7 @@ func (sc *scope) linkWriters(uf unionFind, chk *checked) {
 	if len(writers) == 0 {
 		return
 	}
-	vols, targets := writeSet(sc.writes(chk))
+	vols, targets := writeSet(sc.writes(chk), sc.explicitVolumes)
 	for _, w := range writers {
 		k := "w:" + w.summary.Name()
 		uf.find(k)

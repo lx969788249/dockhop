@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
@@ -105,39 +106,58 @@ func saveRangeState(statePath string, size int64, ranges []rangeTask) error {
 	if err != nil {
 		return err
 	}
-	tmp := statePath + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.CreateTemp(filepath.Dir(statePath), "."+filepath.Base(statePath)+".tmp-*")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
 	_, werr := f.Write(raw)
+	serr := f.Sync()
 	cerr := f.Close()
 	if werr != nil {
 		_ = os.Remove(tmp)
 		return werr
 	}
+	if serr != nil {
+		_ = os.Remove(tmp)
+		return serr
+	}
 	if cerr != nil {
 		_ = os.Remove(tmp)
 		return cerr
 	}
-	return os.Rename(tmp, statePath)
+	if err := os.Rename(tmp, statePath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 type rangeScheduler struct {
-	mu        sync.Mutex
-	size      int64
-	bufSize   int64
-	minSteal  int64
-	tasks     []*rangeTask
-	done      int64
-	doneCh    chan struct{}
-	doneOnce  bool
-	statePath string
-	lastSave  time.Time
-	progress  func(done, total int64)
+	mu         sync.Mutex
+	saveMu     sync.Mutex // 独立串行化断点落盘，不阻塞调度锁且防止慢盘并发写冲突
+	size       int64
+	bufSize    int64
+	minSteal   int64
+	tasks      []*rangeTask
+	done       int64
+	doneCh     chan struct{}
+	doneOnce   bool
+	statePath  string
+	lastSave   time.Time
+	saveSeq    uint64
+	writtenSeq uint64
+	lastWarn   time.Time
+	logf       func(string, ...any)
+	progress   func(done, total int64)
 }
 
-func newRangeScheduler(size int64, conns int, tasks []*rangeTask, done int64, statePath string, progress func(done, total int64)) *rangeScheduler {
+func newRangeScheduler(size int64, conns int, tasks []*rangeTask, done int64, statePath string, progress func(done, total int64), logf func(string, ...any)) *rangeScheduler {
 	bufSize := min(int64(parallelBufSize), max(size/int64(conns*8), 16<<10))
 	minSteal := max(bufSize*2, min(int64(4<<20), size/int64(conns*4)))
 	s := &rangeScheduler{
@@ -149,6 +169,7 @@ func newRangeScheduler(size int64, conns int, tasks []*rangeTask, done int64, st
 		doneCh:    make(chan struct{}),
 		statePath: statePath,
 		lastSave:  time.Now(),
+		logf:      logf,
 		progress:  progress,
 	}
 	if done >= size {
@@ -237,6 +258,7 @@ func (s *rangeScheduler) rangeBounds(t *rangeTask) (from, end int64) {
 
 func (s *rangeScheduler) advance(t *rangeTask, n int64) {
 	var snap []rangeTask
+	var seq uint64
 	s.mu.Lock()
 	t.Done += n
 	s.done += n
@@ -249,11 +271,13 @@ func (s *rangeScheduler) advance(t *rangeTask, n int64) {
 	}
 	if time.Since(s.lastSave) >= parallelSaveInterval {
 		s.lastSave = time.Now()
+		s.saveSeq++
+		seq = s.saveSeq
 		snap = s.snapshotLocked()
 	}
 	s.mu.Unlock()
 	if snap != nil {
-		_ = saveRangeState(s.statePath, s.size, snap)
+		_ = s.saveSnapshot(seq, snap)
 	}
 }
 
@@ -277,12 +301,31 @@ func (s *rangeScheduler) allDone() bool {
 	return ok
 }
 
-func (s *rangeScheduler) persist() {
+func (s *rangeScheduler) persist() error {
 	s.mu.Lock()
+	s.saveSeq++
+	seq := s.saveSeq
 	snap := s.snapshotLocked()
 	s.lastSave = time.Now()
 	s.mu.Unlock()
-	_ = saveRangeState(s.statePath, s.size, snap)
+	return s.saveSnapshot(seq, snap)
+}
+
+func (s *rangeScheduler) saveSnapshot(seq uint64, snap []rangeTask) error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	if seq < s.writtenSeq {
+		return nil // 已有更新的快照成功落盘，跳过旧快照避免倒退
+	}
+	if err := saveRangeState(s.statePath, s.size, snap); err != nil {
+		if s.logf != nil && time.Since(s.lastWarn) >= 10*time.Second {
+			s.lastWarn = time.Now()
+			s.logf("保存多路下载断点失败（不影响继续下载，中断后可能需重下）：%v", err)
+		}
+		return err
+	}
+	s.writtenSeq = seq
+	return nil
 }
 
 func (s *rangeScheduler) snapshotLocked() []rangeTask {
@@ -314,7 +357,7 @@ func (c *Client) downloadParallel(ctx context.Context, part Part, path string, c
 			return &localFileError{err}
 		}
 	}
-	sched := newRangeScheduler(part.Size, conns, tasks, initialDone, statePath, progress)
+	sched := newRangeScheduler(part.Size, conns, tasks, initialDone, statePath, progress, c.logf)
 	// 在启动并发协程前同步通知一次初始进度，确保调用方（如 restore 的 SetBase）安全处理断点基线。
 	if progress != nil {
 		progress(initialDone, part.Size)
@@ -323,14 +366,16 @@ func (c *Client) downloadParallel(ctx context.Context, part Part, path string, c
 		_ = f.Close()
 		if errors.Is(err, errSize) || errors.Is(err, errNoRange) {
 			removePartFiles(path)
-		} else {
-			sched.persist()
+		} else if perr := sched.persist(); perr != nil && c.logf != nil {
+			c.logf("下载中断后未能保存断点（下次可能需重新下载）：%v", perr)
 		}
 		return err
 	}
 	if !sched.allDone() {
 		_ = f.Close()
-		sched.persist()
+		if perr := sched.persist(); perr != nil && c.logf != nil {
+			c.logf("下载未完成且未能保存断点（下次可能需重新下载）：%v", perr)
+		}
 		return fmt.Errorf("下载不完整（%d/%d 字节）", sched.doneBytes(), part.Size)
 	}
 	if err := f.Close(); err != nil {

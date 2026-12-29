@@ -615,3 +615,63 @@ func TestParallelDownloadSingleStreamCompatAndCrashRecovery(t *testing.T) {
 		}
 	}
 }
+
+// DH-20：并发持久化多路下载断点时按单调序号串行落盘（旧快照绝不覆盖新快照、不残留临时文件），
+// 并在落盘失败时返回错误且记录节流日志。
+func TestParallelPersistSerializesAndLogsFailure(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "bundle.state")
+	var logs []string
+	var logMu sync.Mutex
+	logf := func(format string, args ...any) {
+		logMu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		logMu.Unlock()
+	}
+	sched := newRangeScheduler(1024, 2, []*rangeTask{{Start: 0, Done: 0, End: 1024}}, 0, statePath, nil, logf)
+
+	// 先落盘序号 10 的较新快照，再提交序号 5 的较旧快照：不得倒退。
+	if err := sched.saveSnapshot(10, []rangeTask{{Start: 0, Done: 800, End: 1024}}); err != nil {
+		t.Fatalf("保存新快照失败：%v", err)
+	}
+	if err := sched.saveSnapshot(5, []rangeTask{{Start: 0, Done: 100, End: 1024}}); err != nil {
+		t.Fatalf("跳过旧快照不应报错：%v", err)
+	}
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st rangeState
+	if err := json.Unmarshal(raw, &st); err != nil || len(st.Ranges) != 1 || st.Ranges[0].Done != 800 {
+		t.Fatalf("旧快照绝不能覆盖新快照：got=%+v err=%v", st, err)
+	}
+
+	// 并发大量写入不应产生竞态或残留临时文件。
+	var wg sync.WaitGroup
+	for i := 1; i <= 16; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			_ = sched.saveSnapshot(uint64(10+n), []rangeTask{{Start: 0, Done: int64(800 + n), End: 1024}})
+		}(i)
+	}
+	wg.Wait()
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if e.Name() != "bundle.state" {
+			t.Errorf("并发保存后残留临时文件：%s", e.Name())
+		}
+	}
+
+	// 目标父目录不存在时，persist 返回错误并记录告警日志。
+	badSched := newRangeScheduler(1024, 1, []*rangeTask{{Start: 0, Done: 64, End: 1024}}, 64, filepath.Join(dir, "missing", "x.state"), nil, logf)
+	if err := badSched.persist(); err == nil {
+		t.Fatal("写入不存在目录的断点文件必须返回错误")
+	}
+	logMu.Lock()
+	gotLogs := len(logs)
+	logMu.Unlock()
+	if gotLogs == 0 {
+		t.Fatal("断点写入失败时应通过 logf 记录告警日志")
+	}
+}

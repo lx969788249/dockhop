@@ -144,6 +144,31 @@ var anonymousVolume = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func IsAnonymousVolume(name string) bool { return anonymousVolume.MatchString(name) }
 
+// IsExplicitNamedVolume 判断容器 c 是否在 HostConfig.Binds 或 HostConfig.Mounts 中显式按名指定了卷 volName
+// （即使卷名恰好是 64 位小写十六进制字符，也属于显式命名卷，绝不能按匿名卷跳过备份或直接清空/删除）。
+func IsExplicitNamedVolume(c *docker.Container, volName string) bool {
+	if c == nil || volName == "" {
+		return false
+	}
+	for _, b := range c.HostConfig.Binds {
+		src, _, ok := strings.Cut(b, ":")
+		if ok && src == volName && !strings.HasPrefix(src, "/") {
+			return true
+		}
+	}
+	for _, m := range c.HostConfig.Mounts {
+		if m.Type == "volume" && m.Source == volName {
+			return true
+		}
+	}
+	return false
+}
+
+// IsAnonymousMount 判断容器 c 的运行时挂载 m 是否为真正的匿名卷（64 位十六进制名且未在配置中显式指定卷名）。
+func IsAnonymousMount(c *docker.Container, m docker.Mount) bool {
+	return m.Type == "volume" && IsAnonymousVolume(m.Name) && !IsExplicitNamedVolume(c, m.Name)
+}
+
 // LocalBindDevice 返回 local 驱动绑定卷（driver_opts 里 o 含 bind 或 rbind）指定的宿主机目录；
 // 不是本地绑定卷时为空。迁入前检查、分组、共享写者检测和迁入创建卷前都按它判断。
 func LocalBindDevice(driver string, opts map[string]string) string {

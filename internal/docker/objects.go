@@ -32,6 +32,8 @@ type Info struct {
 
 // Info 返回 Docker 的概况。
 func (c *Client) Info(ctx context.Context) (Info, error) {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	var i Info
 	err := c.Get(ctx, "/info", nil, &i)
 	return i, err
@@ -71,6 +73,8 @@ func (s ContainerSummary) Name() string {
 
 // Containers 列出容器；all 为 true 时包括已停止的。
 func (c *Client) Containers(ctx context.Context, all bool) ([]ContainerSummary, error) {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	q := url.Values{}
 	if all {
 		q.Set("all", "1")
@@ -105,6 +109,8 @@ type NetworkSummary struct {
 
 // Networks 列出网络。
 func (c *Client) Networks(ctx context.Context) ([]NetworkSummary, error) {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	var out []NetworkSummary
 	err := c.Get(ctx, "/networks", nil, &out)
 	return out, err
@@ -121,6 +127,8 @@ type VolumeSummary struct {
 
 // Volumes 列出卷。
 func (c *Client) Volumes(ctx context.Context) ([]VolumeSummary, error) {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	var out struct {
 		Volumes []VolumeSummary `json:"Volumes"`
 	}

@@ -35,6 +35,8 @@ func (img Image) Platform() string {
 
 // InspectImage 读取镜像详情；ref 可以是名字、名字@digest 或镜像 ID。
 func (c *Client) InspectImage(ctx context.Context, ref string) (*Image, error) {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	var img Image
 	err := c.Get(ctx, "/images/"+ref+"/json", nil, &img)
 	if err != nil {
@@ -45,6 +47,8 @@ func (c *Client) InspectImage(ctx context.Context, ref string) (*Image, error) {
 
 // Images 列出本机的镜像（不包括构建时留下的中间镜像）。
 func (c *Client) Images(ctx context.Context) ([]Image, error) {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	var list []Image
 	err := c.Get(ctx, "/images/json", nil, &list)
 	return list, err
@@ -52,6 +56,8 @@ func (c *Client) Images(ctx context.Context) ([]Image, error) {
 
 // RemoveImage 删除镜像。
 func (c *Client) RemoveImage(ctx context.Context, ref string) error {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	return c.Delete(ctx, "/images/"+ref, url.Values{"noprune": {"0"}})
 }
 
@@ -62,6 +68,8 @@ func (c *Client) SaveImages(ctx context.Context, refs []string) (io.ReadCloser, 
 
 // InspectNetworkRaw 返回网络的完整配置（原始 JSON）。
 func (c *Client) InspectNetworkRaw(ctx context.Context, name string) (json.RawMessage, error) {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	var raw json.RawMessage
 	err := c.Get(ctx, "/networks/"+url.PathEscape(name), nil, &raw)
 	return raw, err
@@ -69,6 +77,8 @@ func (c *Client) InspectNetworkRaw(ctx context.Context, name string) (json.RawMe
 
 // InspectVolumeRaw 返回卷的完整配置（原始 JSON）。
 func (c *Client) InspectVolumeRaw(ctx context.Context, name string) (json.RawMessage, error) {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	var raw json.RawMessage
 	err := c.Get(ctx, "/volumes/"+url.PathEscape(name), nil, &raw)
 	return raw, err

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,10 +20,14 @@ import (
 
 	"github.com/lx969788249/dockhop/internal/bundle"
 	"github.com/lx969788249/dockhop/internal/compose"
+	"github.com/lx969788249/dockhop/internal/crypto"
 	"github.com/lx969788249/dockhop/internal/docker"
 	"github.com/lx969788249/dockhop/internal/docker/dockertest"
+	"github.com/lx969788249/dockhop/internal/host"
 	"github.com/lx969788249/dockhop/internal/logging"
 	"github.com/lx969788249/dockhop/internal/preflight"
+	"github.com/lx969788249/dockhop/internal/spec"
+	"github.com/lx969788249/dockhop/internal/transfer"
 )
 
 // DH-01：目标路径出现非 ErrNotExist 错误时必须 fail-closed，绝不按 Existed=false 记账导致回滚误删原件。
@@ -631,4 +636,222 @@ func TestNetworkIsolationExistingBindVolumeAndCopyAcross(t *testing.T) {
 			t.Fatalf("无关兄弟文件遭到破坏：got=%q err=%v", b, err)
 		}
 	})
+}
+
+// DH-03：64 位十六进制显式命名卷与真正匿名卷区分清楚：
+//   - spec.IsExplicitNamedVolume / IsAnonymousMount 依据 Binds/Mounts 精确判断；
+//   - transplantAnonymousWith 绝不清空显式 64-hex 卷或迁入前已存在的卷（即便兼容旧迁移包）。
+func TestExplicit64HexVolumeNotClearedAsAnonymous(t *testing.T) {
+	hex64 := strings.Repeat("a", 64)
+	explicit := &docker.Container{
+		Mounts: []docker.Mount{{Type: "volume", Name: hex64, Destination: "/data"}},
+	}
+	explicit.HostConfig.Binds = []string{hex64 + ":/data"}
+	if !spec.IsExplicitNamedVolume(explicit, hex64) || spec.IsAnonymousMount(explicit, explicit.Mounts[0]) {
+		t.Fatal("Binds 中显式声明的 64 位十六进制卷绝不能判为匿名卷")
+	}
+
+	anon := &docker.Container{
+		Mounts: []docker.Mount{{Type: "volume", Name: hex64, Destination: "/data"}},
+	}
+	if spec.IsExplicitNamedVolume(anon, hex64) || !spec.IsAnonymousMount(anon, anon.Mounts[0]) {
+		t.Fatal("未显式声明的 64 位十六进制卷应判为匿名卷")
+	}
+
+	// 1) 源容器把 64-hex 显式命名卷作为普通数据卷挂载时，transplantAnonymousWith 绝不会按匿名卷清空它。
+	srcRaw, _ := json.Marshal(explicit)
+	m := testMigrate(t, Deps{Log: &logging.Logger{}}, Options{})
+	m.sc = &scope{
+		explicitVolumes:    map[string]bool{hex64: true},
+		preExistingVolumes: map[string]bool{},
+		anonVolumes:        map[string]bundle.Volume{hex64: {Name: hex64}},
+	}
+	itExplicit := &citem{m: bundle.Container{Name: "app"}, c: explicit, raw: srcRaw}
+	if err := m.transplantAnonymousWith(context.Background(), itExplicit, "new-id", explicit); err != nil {
+		t.Fatalf("显式 64-hex 命名卷应跳过匿名移植：%v", err)
+	}
+
+	// 2) 源容器确为匿名卷，而新容器同目标路径落到迁入前已存在的 64-hex 卷（即便旧迁移包没有 explicit 标记）：
+	// 必须中止迁入保护数据，绝不清空该已有卷。
+	srcAnon := strings.Repeat("b", 64)
+	srcAnonC := &docker.Container{Mounts: []docker.Mount{{Type: "volume", Name: srcAnon, Destination: "/data"}}}
+	srcAnonRaw, _ := json.Marshal(srcAnonC)
+	m.sc.explicitVolumes = map[string]bool{}
+	m.sc.preExistingVolumes = map[string]bool{hex64: true}
+	m.sc.anonVolumes = map[string]bundle.Volume{srcAnon: {Name: srcAnon}}
+	itAnon := &citem{m: bundle.Container{Name: "app"}, c: srcAnonC, raw: srcAnonRaw}
+	if err := m.transplantAnonymousWith(context.Background(), itAnon, "new-id", anon); err == nil || !strings.Contains(err.Error(), "为了保护数据已中止迁入") {
+		t.Fatalf("迁入前已存在的 64-hex 卷绝不能被清空：err=%v", err)
+	}
+}
+
+// DH-14：新建 local 绑定卷时若由本次迁入自动创建了宿主机 device 目录，事务日志记录 Path 并在回滚时删净；
+// 若该路径是挂载点则拒绝删除。
+func TestNewLocalBindVolumeRollbackRemovesCreatedDeviceDir(t *testing.T) {
+	dir := t.TempDir()
+	dev := filepath.Join(dir, "new-bind-dev")
+	var created atomic.Bool
+	var removedVols []string
+	fake := dockertest.New(t, func(w http.ResponseWriter, req *http.Request) bool {
+		switch {
+		case req.Method == http.MethodGet && req.URL.Path == "/volumes/vbind":
+			if !created.Load() {
+				w.WriteHeader(http.StatusNotFound)
+			} else {
+				io.WriteString(w, `{"Name":"vbind","Driver":"local"}`)
+			}
+			return true
+		case req.Method == http.MethodPost && req.URL.Path == "/volumes/create":
+			created.Store(true)
+			io.WriteString(w, `{"Name":"vbind","Driver":"local"}`)
+			return true
+		case req.Method == http.MethodDelete && req.URL.Path == "/volumes/vbind":
+			created.Store(false)
+			removedVols = append(removedVols, "vbind")
+			w.WriteHeader(http.StatusNoContent)
+			return true
+		}
+		return false
+	})
+
+	m := testMigrate(t, Deps{Docker: fake.Client(), Log: &logging.Logger{}}, Options{})
+	m.j = testJournal(t)
+	opts := map[string]string{"type": "none", "o": "bind", "device": dev}
+	if err := m.prepareVolume(context.Background(), "vbind", nil, "local", opts, nil, false, dev, false); err != nil {
+		t.Fatalf("新建 local 绑定卷准备失败：%v", err)
+	}
+	if _, err := os.Stat(dev); err != nil {
+		t.Fatalf("prepareVolume 应已创建 device 目录：%v", err)
+	}
+	entries, err := readJournal(m.j.dir)
+	if err != nil || len(entries) < 2 || entries[1].Op != opVolume || entries[1].Path != dev {
+		t.Fatalf("事务日志应记录新建 local 绑定卷的 device Path：entries=%+v err=%v", entries, err)
+	}
+	// 模拟已向新建 local 绑定卷写入业务文件，确认回滚能整棵删净非空目录（不止靠 opMkdir 的空目录 Remove）。
+	if err := os.WriteFile(filepath.Join(dev, "written.bin"), []byte("payload"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var problems []string
+	u := testUndo(t, fake.Client(), nil)
+	u.undoVolume(context.Background(), entries[1], entries, map[string]bool{}, func(f string, a ...any) {
+		problems = append(problems, fmt.Sprintf(f, a...))
+	})
+	if len(problems) != 0 || len(removedVols) != 1 {
+		t.Fatalf("回滚应成功删除卷和新建的 device 目录：problems=%v removedVols=%v", problems, removedVols)
+	}
+	if _, err := os.Stat(dev); !os.IsNotExist(err) {
+		t.Fatalf("回滚后应清理本次新建的 device 目录：%v", err)
+	}
+}
+
+// R-04：Docker 不在本机时，哪怕是新建的 local 绑定卷（仍需在宿主机创建目录）也必须被 localWork 拦截。
+func TestRemoteDockerRejectsNewLocalBindVolume(t *testing.T) {
+	w := preflight.Writes{
+		Volumes:       []string{"vbind"},
+		VolumeDevices: map[string]string{"vbind": "/srv/new-bind"},
+	}
+	tg := &preflight.Target{
+		Local:   false,
+		Volumes: map[string]*docker.Volume{},
+		Exists:  func(string) bool { return false },
+	}
+	what := localWork(w, tg)
+	if !slices.Contains(what, "操作绑定宿主机目录的数据卷") {
+		t.Fatalf("远端 Docker 上新建 local 绑定卷必须被 localWork 拦截，实际：%v", what)
+	}
+}
+
+// R-14：镜像文件名只接受单段合法名称，fetchPlan 在下载落盘前直接拒绝含路径穿越的计划。
+func TestInvalidImageFileNameRejected(t *testing.T) {
+	for _, bad := range []string{"", ".", "..", "../evil", "sub/image-1", `a\b`, "a/b.tar"} {
+		if validImageFileName(bad) {
+			t.Errorf("非法镜像文件名 %q 应被拒绝", bad)
+		}
+	}
+	if !validImageFileName("image-1") {
+		t.Error("合法镜像文件名 image-1 应通过")
+	}
+
+	link, err := crypto.NewLink("127.0.0.1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badPlan := &bundle.Plan{
+		Version: bundle.PlanVersion,
+		Images:  []bundle.ImageFile{{File: "../escape.tar", Refs: []string{"nginx:latest"}}},
+	}
+	var enc bytes.Buffer
+	if err := bundle.EncryptPlan(&enc, link, badPlan); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	planPath := filepath.Join(dir, "plan")
+	bundlePath := filepath.Join(dir, "bundle")
+	os.WriteFile(planPath, enc.Bytes(), 0o600)
+	os.WriteFile(bundlePath, []byte("x"), 0o600)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	link.Port = ln.Addr().(*net.TCPAddr).Port
+	srv, err := transfer.NewServer(ln, link, bundlePath, planPath, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Serve()
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+
+	r := testRun(t, Deps{}, Options{Link: link})
+	if _, err := r.fetchPlan(context.Background()); err == nil || !strings.Contains(err.Error(), "镜像文件名不合法") {
+		t.Fatalf("fetchPlan 必须拒绝含路径穿越的镜像文件名：%v", err)
+	}
+}
+
+// DH-15 / DH-22 / R-09：共享外部 .dockhop-work 必须加锁互斥，避免并发迁入误删对方文件；
+// cleanPlaintext 清理所有解密后的临时明文目录和临时覆盖文件，保留加密包以支持断点续传。
+func TestSharedExternalWorkdirLockAndPlaintextCleanup(t *testing.T) {
+	ext := t.TempDir()
+	link1, _ := crypto.NewLink("127.0.0.1", 1)
+	link2, _ := crypto.NewLink("127.0.0.1", 2)
+
+	r1 := testRun(t, Deps{Home: t.TempDir()}, Options{Link: link1})
+	pkg1 := &bundleFiles{}
+	if err := r1.prepareWorkdir(&checked{d: preflight.Decisions{Workdir: ext}}, pkg1); err != nil {
+		t.Fatalf("r1 准备外部工作目录失败：%v", err)
+	}
+	os.WriteFile(filepath.Join(pkg1.workdir, "bundle"), []byte("enc-1"), 0o600)
+
+	// r2 复用同一外部工作区时被工作区锁拒绝，且不得删除 r1 正在使用的目录。
+	r2 := testRun(t, Deps{Home: t.TempDir()}, Options{Link: link2})
+	if err := r2.prepareWorkdir(&checked{d: preflight.Decisions{Workdir: ext}}, &bundleFiles{}); err == nil || !strings.Contains(err.Error(), "正被另一个迁入任务占用") {
+		t.Fatalf("并发占用同一外部 .dockhop-work 时必须报错：%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(pkg1.workdir, "bundle")); err != nil {
+		t.Fatalf("r1 正在使用的加密包被破坏：%v", err)
+	}
+
+	// 制造遗留明文目录和临时覆盖文件，验证 cleanPlaintext 彻底清理明文但保留加密包。
+	for _, rel := range []string{"data/secret.env", "check-123/compose.yml", "stage-456/payload", "dockhop-override-789.yml"} {
+		full := filepath.Join(pkg1.workdir, rel)
+		os.MkdirAll(filepath.Dir(full), 0o700)
+		os.WriteFile(full, []byte("plain"), 0o600)
+	}
+	if err := cleanPlaintext(pkg1.workdir); err != nil {
+		t.Fatalf("cleanPlaintext 失败：%v", err)
+	}
+	for _, removed := range []string{"data", "check-123", "stage-456", "dockhop-override-789.yml"} {
+		if _, err := os.Stat(filepath.Join(pkg1.workdir, removed)); !os.IsNotExist(err) {
+			t.Errorf("明文残留 %s 未清理", removed)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(pkg1.workdir, "bundle")); err != nil {
+		t.Errorf("加密下载包应保留以便同链接续传：%v", err)
+	}
+
+	// 释放 r1 锁并清理后，空外部 .dockhop-work 可被安全移除。
+	r1.cleanFiles(pkg1, true)
+	if _, err := os.Stat(host.WorkspaceRoot(ext)); !os.IsNotExist(err) {
+		t.Fatalf("r1 释放锁并清理后空的 .dockhop-work 应被移除：%v", err)
+	}
 }

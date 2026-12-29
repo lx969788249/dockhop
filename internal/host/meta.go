@@ -273,8 +273,8 @@ func (l LostXattrs) Add(other LostXattrs) {
 }
 
 // CheckHomeDir 检查 DockHop 工作目录的安全性：已存在时不能是软链接或非目录；
-// 以 root 运行时，已存在的目录必须归 root 所有，且不能是无粘滞位的组/全局可写目录，
-// 避免多用户机器上被低权限用户篡改事务日志或工作文件。
+// 以 root 运行时，已存在的目录必须归 root 所有且不能允许组/其他用户写入（含 sticky 的 /tmp 等共享目录），
+// 避免多用户机器上被低权限用户预置软链接或篡改事务日志与工作文件。
 func CheckHomeDir(dir string) error {
 	st, err := os.Lstat(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -295,8 +295,8 @@ func CheckHomeDir(dir string) error {
 	if stat, ok := st.Sys().(*syscall.Stat_t); ok && stat.Uid != 0 {
 		return fmt.Errorf("以 root 运行时工作目录 %s 必须属于 root（当前属主 uid=%d）", dir, stat.Uid)
 	}
-	if st.Mode().Perm()&0o022 != 0 && st.Mode()&os.ModeSticky == 0 {
-		return fmt.Errorf("工作目录 %s 允许其他用户写入（权限 %04o），存在安全风险，请收紧权限（如 chmod 700）或换用独立目录", dir, st.Mode().Perm())
+	if st.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("工作目录 %s 允许其他用户写入（权限 %04o），存在安全风险，请收紧权限（如 chmod 700）或换用独立子目录（如 /var/tmp/dockhop）", dir, st.Mode().Perm())
 	}
 	return nil
 }

@@ -2,6 +2,7 @@ package preflight
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -1430,4 +1431,104 @@ func TestDiskBudgetPerDevicePeakScenarios(t *testing.T) {
 			t.Fatalf("Workdir=%q", d.Workdir)
 		}
 	})
+}
+
+// R-05：宿主机挂载在 NFS/CIFS 等网络共享存储上的目录、local 绑定卷与 Compose 项目目录必须拦截：
+//   - bind_remote / volume_remote 绝不由 --yes 自动覆盖，人工选“保留”时从 WritesOf 移除；
+//   - project_remote 直接 Stop，防止把多机共享的项目目录覆写成旧快照。
+func TestRemoteHostMountProtection(t *testing.T) {
+	t.Run("bind-on-nfs-blocks-auto-and-manual-keep-skips-write", func(t *testing.T) {
+		p := testPlan()
+		p.Containers = []bundle.PlanContainer{{Name: "media", State: "running", Binds: []string{"/mnt/nas/media"}}}
+		p.Binds = []bundle.PlanBind{{Path: "/mnt/nas/media", Bytes: 1024}}
+		tg := testTarget()
+		tg.RemoteMount = func(path string) (string, string) {
+			if strings.HasPrefix(path, "/mnt/nas") {
+				return "nfs4", "/mnt/nas"
+			}
+			return "", ""
+		}
+		res := Evaluate(p, tg, &Decisions{}, Options{})
+		i := find(res, "bind_remote")
+		if i == nil || i.Level != Ask || i.Path != "/mnt/nas/media" {
+			t.Fatalf("NFS 挂载目录应报 bind_remote Ask：%+v", res.Issues)
+		}
+		auto := &Runner{Screen: ui.New(io.Discard, false, nil), Prompt: ui.NewPrompter(nil, io.Discard), Auto: true,
+			Collect: func() (*Target, error) { return tg, nil }}
+		if _, err := auto.Run(p, &Decisions{}, Options{}); err == nil {
+			t.Fatal("--yes 绝不能自动覆盖 NFS 挂载目录")
+		}
+		d := &Decisions{}
+		ask := &Runner{Screen: ui.New(io.Discard, false, nil), Prompt: ui.NewPrompter(strings.NewReader("2\n"), io.Discard),
+			Collect: func() (*Target, error) { return tg, nil }}
+		if _, err := ask.Run(p, d, Options{}); err != nil {
+			t.Fatalf("人工选保留共享目录应放行：%v", err)
+		}
+		if !d.KeepBind("/mnt/nas/media") {
+			t.Fatalf("人工选保留后应记录 KeepBinds：%+v", d.KeepBinds)
+		}
+		if w := WritesOf(p, d, p.Containers); slices.Contains(w.Binds, "/mnt/nas/media") {
+			t.Fatalf("KeepBinds 中的目录不应出现在 WritesOf.Binds：%+v", w.Binds)
+		}
+	})
+
+	t.Run("local-bind-volume-on-cifs-and-project-on-nfs", func(t *testing.T) {
+		p := testPlan()
+		p.Containers = []bundle.PlanContainer{{Name: "site-web-1", Project: "site", State: "running", Volumes: []string{"shared"}}}
+		p.Volumes = []bundle.PlanVolume{{Name: "shared", Driver: "local", Opts: map[string]string{"type": "none", "o": "bind", "device": "/mnt/smb/vol"}}}
+		p.Projects = []bundle.PlanProject{{Name: "site", WorkingDir: "/mnt/nas/site"}}
+		tg := testTarget()
+		tg.RemoteMount = func(path string) (string, string) {
+			switch {
+			case strings.HasPrefix(path, "/mnt/smb"):
+				return "cifs", "/mnt/smb"
+			case strings.HasPrefix(path, "/mnt/nas"):
+				return "nfs", "/mnt/nas"
+			}
+			return "", ""
+		}
+		res := Evaluate(p, tg, &Decisions{}, Options{})
+		if vi := find(res, "volume_remote"); vi == nil || vi.Level != Ask || vi.Volume != "shared" {
+			t.Fatalf("CIFS 上的 local 绑定卷应报 volume_remote Ask：%+v", res.Issues)
+		}
+		if pi := find(res, "project_remote"); pi == nil || pi.Level != Stop || pi.Project != "site" {
+			t.Fatalf("NFS 上的 Compose 项目目录应报 project_remote Stop：%+v", res.Issues)
+		}
+	})
+}
+
+// R-12：Docker /system/df 对 local 绑定卷返回 0/缺失时，volumeBytes 回退扫描本地目录真实占用；
+// 同时新建 local 绑定卷命中已存在的宿主机 device 目录时，磁盘估算计入 PathBytes 回滚备份空间。
+func TestTargetLocalBindVolumeDiskBackupEstimate(t *testing.T) {
+	const gib = 1 << 30
+	dir := t.TempDir()
+	dataFile := filepath.Join(dir, "payload.bin")
+	if err := os.WriteFile(dataFile, make([]byte, 64<<10), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := localDirBytes(context.Background(), dir); got <= 0 {
+		t.Fatalf("localDirBytes 应统计非空本地目录大小，实际 %d", got)
+	}
+
+	p := &bundle.Plan{
+		Source:     testPlan().Source,
+		Containers: []bundle.PlanContainer{{Name: "db", State: "running", Image: "postgres", Volumes: []string{"pgbind"}}},
+		Volumes:    []bundle.PlanVolume{{Name: "pgbind", Driver: "local", Opts: map[string]string{"type": "none", "o": "bind", "device": "/srv/pgbind"}, Bytes: 1 * gib}},
+		Sizes:      bundle.PlanSizes{Bundle: 1 * gib, Volumes: 1 * gib},
+	}
+	tg := testTarget()
+	tg.Exists = func(path string) bool { return path == "/srv/pgbind" }
+	tg.HasContent = func(path string) bool { return path == "/srv/pgbind" }
+	tg.PathBytes = func(path string) int64 {
+		if path == "/srv/pgbind" {
+			return 6 * gib
+		}
+		return -1
+	}
+	// 同盘需计入：bundle(1) + unpacked(1) + 已有 device 回滚备份(6) + 卷恢复并发(1) = 9 GiB，给 7 GiB 必须报空间不足。
+	tg.Disk = func(string) (host.Disk, error) { return host.Disk{Path: "/", Dev: 1, Free: 7 * gib}, nil }
+	res := Evaluate(p, tg, &Decisions{}, Options{Home: "/root/.dockhop", BaseDir: "/root/.dockhop/work"})
+	if find(res, "disk_base") == nil {
+		t.Fatalf("新建 local 绑定卷覆盖已有 device 目录时应计入 6 GiB 回滚备份预算：need=%d issues=%+v", res.NeedBytes, res.Issues)
+	}
 }

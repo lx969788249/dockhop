@@ -48,6 +48,7 @@ type Container struct {
 		} `json:"Healthcheck"`
 	} `json:"Config"`
 	HostConfig struct {
+		Binds          []string `json:"Binds"`
 		NetworkMode    string   `json:"NetworkMode"`
 		PidMode        string   `json:"PidMode"`
 		IpcMode        string   `json:"IpcMode"`
@@ -213,6 +214,8 @@ func (c *Client) ContainerSize(ctx context.Context, id string) (int64, error) {
 
 // StopContainer 停止容器；timeout 为 nil 时用容器自己的停止等待时间。
 func (c *Client) StopContainer(ctx context.Context, id string, timeout *time.Duration) error {
+	ctx, cancel := c.withStopTimeout(ctx, timeout)
+	defer cancel()
 	q := url.Values{}
 	if timeout != nil {
 		q.Set("t", strconv.Itoa(int(timeout.Seconds())))
@@ -250,6 +253,8 @@ func (c *Client) UnpauseContainer(ctx context.Context, id string) error {
 
 // RemoveContainer 删除容器（force 时连同运行中的一起删）。
 func (c *Client) RemoveContainer(ctx context.Context, id string, force bool) error {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	q := url.Values{}
 	if force {
 		q.Set("force", "1")
@@ -260,6 +265,8 @@ func (c *Client) RemoveContainer(ctx context.Context, id string, force bool) err
 // RemoveContainerAndVolumes 删除容器（连同运行中的），以及 Docker 为它自动创建的
 // 匿名卷；用户指定名字挂载的卷不会被删。
 func (c *Client) RemoveContainerAndVolumes(ctx context.Context, id string) error {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	return c.Delete(ctx, "/containers/"+url.PathEscape(id), url.Values{"force": {"1"}, "v": {"1"}})
 }
 
@@ -271,6 +278,8 @@ type Change struct {
 
 // ContainerChanges 返回容器可写层的改动（相当于 docker diff）。
 func (c *Client) ContainerChanges(ctx context.Context, id string) ([]Change, error) {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	var out []Change
 	err := c.Get(ctx, "/containers/"+url.PathEscape(id)+"/changes", nil, &out)
 	return out, err
@@ -303,6 +312,8 @@ func (c *Client) CommitWithConfig(ctx context.Context, id, repo, tag string, cfg
 
 // CreateContainer 用原始配置创建容器，返回容器 ID。
 func (c *Client) CreateContainer(ctx context.Context, name string, spec any) (string, error) {
+	ctx, cancel := c.withControlTimeout(ctx)
+	defer cancel()
 	q := url.Values{}
 	if name != "" {
 		q.Set("name", name)

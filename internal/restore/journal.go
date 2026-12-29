@@ -371,6 +371,9 @@ func safeJournalPaths(e Entry, dir string) bool {
 		}
 		return e.Backup == "" || (filepath.IsAbs(e.Backup) && spec.Within(e.Backup, rbRoot))
 	case opVolume:
+		if e.Path != "" && (!filepath.IsAbs(e.Path) || filepath.Clean(e.Path) == "/" || spec.IsSystemPath(e.Path)) {
+			return false
+		}
 		return e.Backup == "" || (filepath.IsAbs(e.Backup) && spec.Within(e.Backup, rbRoot))
 	}
 	return true

@@ -12,6 +12,9 @@ const (
 	// WorkdirName 是 DockHop 在用户指定目录或 Docker 同盘父目录下创建的专用工作区子目录名。
 	WorkdirName = ".dockhop-work"
 
+	// WorkdirLockName 是外部工作区（.dockhop-work）的互斥锁文件，避免不同 DOCKHOP_HOME 共用同一外部目录时互相清理在用文件。
+	WorkdirLockName = ".dockhop-work.lock"
+
 	workdirMarker = ".dockhop-owner"
 	workdirMagic  = "dockhop-workdir-v1\n"
 )
@@ -138,8 +141,8 @@ func PrepareOwnedWorkdir(dir string) (string, error) {
 	return ws, nil
 }
 
-// RemoveOwnedWorkdirIfEmpty 仅当 ws 确认属于 DockHop 且内部除归属标记外已无其他文件时，
-// 删除归属标记和 ws 本身；绝不触碰上级目录，也绝不删除非空或非归属目录。
+// RemoveOwnedWorkdirIfEmpty 仅当 ws 确认属于 DockHop 且内部除归属标记与锁文件外已无其他文件时，
+// 删除内部标记和 ws 本身；绝不触碰上级目录，也绝不删除非空或非归属目录。
 func RemoveOwnedWorkdirIfEmpty(ws string) {
 	if !IsOwnedWorkdir(ws) {
 		return
@@ -149,10 +152,11 @@ func RemoveOwnedWorkdirIfEmpty(ws string) {
 		return
 	}
 	for _, e := range entries {
-		if e.Name() != workdirMarker {
+		if e.Name() != workdirMarker && e.Name() != WorkdirLockName {
 			return
 		}
 	}
+	_ = os.Remove(filepath.Join(ws, WorkdirLockName))
 	_ = os.Remove(filepath.Join(ws, workdirMarker))
 	_ = os.Remove(ws)
 }

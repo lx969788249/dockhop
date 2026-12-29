@@ -30,17 +30,18 @@ var errLinked = errors.New("要写的地方是软链接")
 
 func (r *migrate) restoreData(ctx context.Context) error {
 	s := r.Screen
-	vols, binds := dataTargets(r.sc.writes(r.chk))
+	vols, binds := dataTargets(r.sc.writes(r.chk), r.sc.explicitVolumes)
 	nv, nb := 0, 0
 	for _, v := range r.pkg.m.Volumes {
+		isExplicit := r.sc.explicitVolumes[v.Name]
 		if !vols[v.Name] {
 			switch {
-			case !v.Anonymous && r.chk.d.AttachVolume(v.Name) && r.usesVolume(v.Name):
+			case (!v.Anonymous || isExplicit) && r.chk.d.AttachVolume(v.Name) && r.usesVolume(v.Name):
 				if err := r.restoreVolume(ctx, v); err != nil {
 					return err
 				}
 				nv++
-			case !v.Anonymous && r.chk.d.KeepVolume(v.Name):
+			case (!v.Anonymous || isExplicit) && r.chk.d.KeepVolume(v.Name):
 				s.Detail("按检查时的选择保留已有的数据卷 %s", v.Name)
 			}
 			continue
@@ -53,6 +54,10 @@ func (r *migrate) restoreData(ctx context.Context) error {
 	for _, b := range r.pkg.m.Binds {
 		if spec.IsSystemPath(b.Path) {
 			s.Detail("宿主机系统路径只重建挂载、不覆盖：%s", b.Path)
+			continue
+		}
+		if r.chk != nil && r.chk.d.KeepBind(b.Path) {
+			s.Detail("共享存储目录 %s 按检查时的选择保留原样，未写回旧快照", b.Path)
 			continue
 		}
 		if !slices.Contains(binds, b.Path) {
@@ -148,6 +153,17 @@ func (r *migrate) restoreVolume(ctx context.Context, v bundle.Volume) error {
 		return &ui.Failure{Reason: fmt.Sprintf("数据卷 %s 绑定了系统目录 %s，为了安全拒绝清空替换", v.Name, dev),
 			Hint: "请改用非系统数据目录，或在排除该服务后手动迁移"}
 	}
+	if dev != "" && r.Docker.Local() {
+		if fsType, mp, rerr := host.RemoteMountOf(dev); rerr == nil && fsType != "" {
+			if r.chk != nil && r.chk.d.AttachVolume(v.Name) {
+				return r.attachRemoteVolume(ctx, v.Name, driver, meta.Options, meta.Labels)
+			}
+			return &ui.Failure{
+				Reason: fmt.Sprintf("数据卷 %s 绑定的目录 %s 位于远端/共享文件系统（%s，挂载点 %s），为了避免覆盖旧服务器共用的数据已中止迁入", v.Name, dev, fsType, mp),
+				Hint:   "确认旧服务器已停止写入后重新运行迁入并在检查时选择仅挂载不回灌旧快照，或改用独立本地目录",
+			}
+		}
+	}
 	devExisted := false
 	if dev != "" {
 		st, ok, lerr := lstatExists(dev)
@@ -238,6 +254,10 @@ func (r *migrate) attachRemoteVolume(ctx context.Context, name, driver string, o
 func (r *migrate) prepareVolume(ctx context.Context, name string, cur *docker.Volume, driver string, opts, labels map[string]string, existed bool, dev string, devExisted bool) error {
 	s, dc := r.Screen, r.Docker
 	entry := Entry{Op: opVolume, Name: name, Existed: existed}
+	if !existed && dev != "" && !devExisted {
+		// 本次新建的 local 绑定卷底层目录：回滚删卷后一并清理写入的数据，不留残余文件。
+		entry.Path = dev
+	}
 	if existed {
 		if volumeDriver(cur.Driver) != volumeDriver(driver) || !maps.Equal(cur.Options, opts) {
 			return &ui.Failure{Reason: "新服务器上已有同名、但存储方式不同的数据卷 " + name + "，拒绝覆盖",
@@ -326,6 +346,14 @@ func (r *migrate) restoreBind(ctx context.Context, b bundle.Bind) error {
 	} else if ok && st.Mode()&os.ModeSymlink != 0 {
 		dest, _ := os.Readlink(b.Path)
 		return &ui.Failure{Kind: errLinked, Reason: preflight.LinkedBind(b.Path, dest)}
+	}
+	if r.Docker != nil && r.Docker.Local() {
+		if fsType, mp, rerr := host.RemoteMountOf(b.Path); rerr == nil && fsType != "" {
+			return &ui.Failure{
+				Reason: fmt.Sprintf("目录 %s 位于远端/共享文件系统（%s，挂载点 %s），为了避免覆盖旧服务器正在使用的同一份共享数据已中止写入", b.Path, fsType, mp),
+				Hint:   "重新运行迁入并在检查时选择保留该共享目录不回灌旧快照，或改用独立本地目录",
+			}
+		}
 	}
 	// 整个替换，还是原地换内容（单独挂载的目录不能改名），见 dirs.go。
 	swap, err := r.newDirSwap(b.Path, b.Dir)
@@ -433,6 +461,14 @@ func (r *migrate) installProject(p bundle.Project) error {
 		} else if ok && st.Mode()&os.ModeSymlink != 0 {
 			dest, _ := os.Readlink(path)
 			return &ui.Failure{Kind: errLinked, Reason: preflight.LinkedProject(p.Name, path, dest)}
+		}
+		if r.Docker != nil && r.Docker.Local() {
+			if fsType, mp, rerr := host.RemoteMountOf(path); rerr == nil && fsType != "" {
+				return &ui.Failure{
+					Reason: fmt.Sprintf("Compose 项目 %s 的路径 %s 位于远端/共享文件系统（%s，挂载点 %s），为了避免覆盖旧服务器共用的项目文件已中止写入", p.Name, path, fsType, mp),
+					Hint:   "请将项目文件放到独立本地目录，或排除该项目后手动迁移",
+				}
+			}
 		}
 	}
 	skip := func(path string) bool { return spec.Within(path, r.Home) || spec.Within(path, r.pkg.workdir) }

@@ -258,6 +258,11 @@ func scanTotal(m *bundle.Manifest) int64 {
 func (r *run) scan(pkg *bundleFiles) (err error) {
 	prog := r.Screen.StartProgress("安全校验", scanTotal(pkg.m), "")
 	defer func() { prog.Done(err) }()
+	for _, f := range pkg.m.ImageFiles {
+		if !validImageFileName(f.File) {
+			return fmt.Errorf("迁移包清单里的镜像文件名不对：%q", f.File)
+		}
+	}
 	for _, v := range pkg.m.Volumes {
 		if err := checkArchive(pkg.dataDir, "volumes/"+v.Name, v.Parts, "数据卷 "+v.Name+" ", v.Stats, prog, "dockhop-data"); err != nil {
 			return err

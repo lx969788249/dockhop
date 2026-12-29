@@ -86,6 +86,7 @@ type run struct {
 	rbDir    string
 	engineID string // 当前连接的 Docker 引擎稳定 ID（Info().ID），写入事务日志防跨引擎误回滚
 	undo     *undo
+	workLock *host.Lock        // 外部共享工作区（.dockhop-work）的互斥锁，防不同 DOCKHOP_HOME 互删在用文件
 	cl       *transfer.Client  // 复用连接池，避免 plan 与各下载分片重复 TLS 握手
 	sums     map[string]string // 本次刚下完的文件路径 → 边写盘边算出的 SHA-256
 	out      outcome           // 结局：开始是零值，提交、回滚时填
@@ -122,18 +123,20 @@ type bundleFiles struct {
 // scope 是按新服务器现在的样子定下的这次迁入（第 3 步，见 decide）：迁哪些容器和 Compose 项目，分成哪几组，
 // 要替换、临时停下哪些已有的容器。
 type scope struct {
-	items            []*citem                             // 要迁入的容器（去掉跳过的）
-	projects         []bundle.Project                     // 要迁入的 Compose 项目
-	anonVolumes      map[string]bundle.Volume             // 旧的匿名卷编号 → 迁移包里的数据
-	targets          map[string]string                    // 被替换的已有容器名 → 批准替换时的不可变容器 ID
-	writers          []writer                             // 要临时停下的、和迁入的数据共用的已有容器
-	volPaths         map[string]string                    // 新服务器上已有 local 绑定卷的卷名 → 底层宿主机路径
-	seen             []string                             // 和这次迁入有关的已有容器（见 scene），改动之前再核对一次
-	groups           []*group                             // 要迁入的服务分成的组（见 groups.go）
-	groupOf          map[string]string                    // 容器、项目、卷、目录、独占网络 → 所在组（多组共享的网络为空）
-	netGroups        map[string][]*group                  // 自定义网络 → 用到它的组
-	replaceProjects  []string                             // 要替换的已有同名 Compose 项目
-	existingProjects map[string][]docker.ContainerSummary // 新服务器上已有的 Compose 项目 → 它的容器
+	items              []*citem                             // 要迁入的容器（去掉跳过的）
+	projects           []bundle.Project                     // 要迁入的 Compose 项目
+	anonVolumes        map[string]bundle.Volume             // 旧的匿名卷编号 → 迁移包里的数据
+	explicitVolumes    map[string]bool                      // 卷名虽形如 64 位十六进制、但明确属于显式命名卷的集合
+	preExistingVolumes map[string]bool                      // 改动前目标机上已存在的数据卷名集合（防止把已有卷当作新建匿名卷清空）
+	targets            map[string]string                    // 被替换的已有容器名 → 批准替换时的不可变容器 ID
+	writers            []writer                             // 要临时停下的、和迁入的数据共用的已有容器
+	volPaths           map[string]string                    // 新服务器上已有 local 绑定卷的卷名 → 底层宿主机路径
+	seen               []string                             // 和这次迁入有关的已有容器（见 scene），改动之前再核对一次
+	groups             []*group                             // 要迁入的服务分成的组（见 groups.go）
+	groupOf            map[string]string                    // 容器、项目、卷、目录、独占网络 → 所在组（多组共享的网络为空）
+	netGroups          map[string][]*group                  // 自定义网络 → 用到它的组
+	replaceProjects    []string                             // 要替换的已有同名 Compose 项目
+	existingProjects   map[string][]docker.ContainerSummary // 新服务器上已有的 Compose 项目 → 它的容器
 }
 
 // migrate 是开始改动新服务器之后的几步（第 4–6 步）：加载镜像、备份要替换的服务、恢复数据、启动、提交，
@@ -238,6 +241,7 @@ func (r *run) cleanup(success bool) {
 	if r.at.pkg != nil {
 		r.cleanFiles(r.at.pkg, success)
 	}
+	r.unlockWorkdir()
 	r.cleanHelpers(context.Background())
 	removeHelper(r.Home)
 }

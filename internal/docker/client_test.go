@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // fakeDocker 在 unix socket 上模拟一个 Docker，记录收到的请求路径。
@@ -184,5 +185,49 @@ func TestInspectForRebuildAddsFixedMAC(t *testing.T) {
 	}
 	if _, _, err := c.InspectForRebuild(ctx, "web"); err != nil || strings.Contains(strings.Join(f.paths, " "), "/v1.51/") {
 		t.Fatalf("老版本的 Docker 配置里本来就有，不用多问：%v %v", f.paths, err)
+	}
+}
+
+// R-10：非流式控制面请求（即使在 context.WithoutCancel 回滚/清理上下文中）也受控制面超时约束，
+// Docker 引擎单次控制接口卡死时不会无限期挂死。
+func TestControlTimeoutAppliesToControlRequests(t *testing.T) {
+	dir, err := os.MkdirTemp("", "dh-ctrl-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "d.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/version" {
+			fmt.Fprint(w, `{"Version":"test","ApiVersion":"1.45","MinAPIVersion":"1.24","Os":"linux","Arch":"amd64"}`)
+			return
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	})}
+	go srv.Serve(ln)
+	t.Cleanup(func() { close(release); srv.Close() })
+
+	c, err := New(context.Background(), WithHost("unix://"+sock), WithControlTimeout(80*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	noCancel := context.WithoutCancel(context.Background())
+	start := time.Now()
+	if err := c.RemoveContainer(noCancel, "hung", true); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("RemoveContainer 卡住时应触发控制面超时：%v", err)
+	}
+	if _, err := c.Volumes(noCancel); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Volumes 卡住时应触发控制面超时：%v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("控制面超时耗时过长：%v", elapsed)
 	}
 }

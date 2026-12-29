@@ -47,6 +47,7 @@ type Issue struct {
 	Project   string
 	Network   string
 	Volume    string
+	Path      string
 	Image     string
 	Port      *PortRef
 	Suggest   string // 推荐的空闲端口
@@ -91,6 +92,7 @@ type Decisions struct {
 	ReplaceContainerID map[string]string            `json:"replace_container_id,omitempty"` // 批准替换独立容器时锁定的不可变 ID
 	ReplaceProjectIDs  map[string]map[string]string `json:"replace_project_ids,omitempty"`  // 批准替换 Compose 项目时锁定的成员容器名 → ID
 	KeepVolumes        []string                     `json:"keep_volumes,omitempty"`
+	KeepBinds          []string                     `json:"keep_binds,omitempty"`     // 宿主机网络共享挂载目录：仅保留原样供容器挂载，不写回旧快照
 	AttachVolumes      []string                     `json:"attach_volumes,omitempty"` // 远端/外部共享卷：仅在新服务器挂载原存储，不回灌旧快照
 	AutoSubnet         []string                     `json:"auto_subnet,omitempty"`
 	ReuseNetwork       []string                     `json:"reuse_network,omitempty"`
@@ -149,6 +151,9 @@ func (d *Decisions) UseBundleImage(ref string) bool { return slices.Contains(d.B
 
 // KeepVolume 表示是否保留新服务器上已有的这个卷、不写入迁移过来的数据。
 func (d *Decisions) KeepVolume(name string) bool { return slices.Contains(d.KeepVolumes, name) }
+
+// KeepBind 表示是否保留新服务器上的这个宿主机挂载目录、不把旧快照写回（如宿主机 NFS/CIFS 共享存储）。
+func (d *Decisions) KeepBind(path string) bool { return slices.Contains(d.KeepBinds, path) }
 
 // AttachVolume 表示是否仅在新服务器挂载远端/外部共享卷、不回灌迁移包里的旧快照。
 func (d *Decisions) AttachVolume(name string) bool { return slices.Contains(d.AttachVolumes, name) }
@@ -344,7 +349,7 @@ func WritesOf(plan *bundle.Plan, d *Decisions, migrating []bundle.PlanContainer)
 		}
 	}
 	for _, b := range plan.Binds {
-		if usedB[b.Path] {
+		if usedB[b.Path] && !d.KeepBind(b.Path) {
 			w.Binds = append(w.Binds, b.Path)
 		}
 	}
@@ -603,7 +608,7 @@ func existingProjectIssues(plan *bundle.Plan, d *Decisions, o Options, match Cou
 // 宿主机目录已是软链接、有内容或挂着别的磁盘，也要按宿主机目录规则检查。
 func existingVolumeIssues(plan *bundle.Plan, t *Target, d *Decisions, usedVolumes map[string]bool, addIssue func(Issue)) {
 	for _, v := range plan.Volumes {
-		if !usedVolumes[v.Name] || d.KeepVolume(v.Name) || spec.IsAnonymousVolume(v.Name) {
+		if !usedVolumes[v.Name] || d.KeepVolume(v.Name) || (spec.IsAnonymousVolume(v.Name) && !v.Explicit) {
 			continue
 		}
 		dev := spec.LocalBindDevice(v.Driver, v.Opts)
@@ -612,6 +617,15 @@ func existingVolumeIssues(plan *bundle.Plan, t *Target, d *Decisions, usedVolume
 				Title: fmt.Sprintf("数据卷 %s 绑定了系统目录 %s，迁入会清空替换该目录，为了安全拒绝自动操作", v.Name, dev),
 				Hint:  "请改用非系统数据目录，或在排除该服务后手动迁移"})
 			continue
+		}
+		if dev != "" && t.RemoteMount != nil && !d.AttachVolume(v.Name) {
+			if fsType, mp := t.RemoteMount(dev); fsType != "" {
+				addIssue(Issue{Level: Ask, Kind: "volume_remote", Volume: v.Name,
+					Title: fmt.Sprintf("数据卷 %s 绑定的目录 %s 位于远端/共享文件系统（%s，挂载点 %s），直接写入旧快照可能覆盖旧服务器正在使用的同一份共享数据",
+						v.Name, dev, fsType, mp),
+					Hint: "确认源端已停止写入后再仅挂载原存储，或改用独立本地目录后迁移"})
+				continue
+			}
 		}
 		cur, ok := t.Volumes[v.Name]
 		if ok {
@@ -672,6 +686,15 @@ func existingBindIssues(plan *bundle.Plan, t *Target, usedBinds map[string]bool,
 				Hint: "用不着这个软链接就删掉它；想让数据放在它指向的地方，删掉软链接后把那个目录挂载（mount --bind）到 " + b.Path + "。处理好之后重新运行迁入"})
 			continue
 		}
+		if t.RemoteMount != nil {
+			if fsType, mp := t.RemoteMount(b.Path); fsType != "" {
+				addIssue(Issue{Level: Ask, Kind: "bind_remote", Path: b.Path,
+					Title: fmt.Sprintf("目录 %s 位于远端/共享文件系统（%s，挂载点 %s），直接写入旧快照可能覆盖旧服务器正在使用的同一份共享数据",
+						b.Path, fsType, mp),
+					Hint: "确认源端已停止写入后再保留该共享目录不回灌旧快照，或改用独立本地存储后迁移"})
+				continue
+			}
+		}
 		if t.HasContent(b.Path) {
 			addIssue(Issue{Level: Info, Kind: "bind_replace",
 				Title: "目录 " + b.Path + " 已存在，迁移过来的内容会替换它（失败时放回原来的）"})
@@ -698,6 +721,15 @@ func projectIssues(w Writes, t *Target, home string, addIssue func(Issue)) {
 				addIssue(Issue{Level: Stop, Kind: "project_link", Project: p.Name, Title: LinkedProject(p.Name, path, dest),
 					Hint: "用不着这个软链接就删掉它；想让文件放在它指向的地方，在旧服务器上也把它放到那里再迁移。处理好之后重新运行迁入"})
 				continue
+			}
+			if t.RemoteMount != nil {
+				if fsType, mp := t.RemoteMount(path); fsType != "" {
+					addIssue(Issue{Level: Stop, Kind: "project_remote", Project: p.Name,
+						Title: fmt.Sprintf("Compose 项目 %s 的路径 %s 位于远端/共享文件系统（%s，挂载点 %s），为了避免覆盖旧服务器共用的项目文件已中止自动写入",
+							p.Name, path, fsType, mp),
+						Hint: "请将项目文件放到独立本地目录，或排除该项目后手动迁移"})
+					continue
+				}
 			}
 			if home != "" && spec.Within(path, home) {
 				addIssue(Issue{Level: Stop, Kind: "project_home", Project: p.Name,

@@ -178,6 +178,42 @@ func MountsUnder(path string) ([]string, error) {
 	return mountsUnder(f, RealPath(path))
 }
 
+// remoteFSTypes 是常见的网络/集群共享文件系统类型，用于识别宿主机级共享存储挂载点（如 NFS/CIFS/Ceph）。
+// 不包含 9p/virtiofs 等虚拟机本地共享目录类型，避免在本地开发虚拟机中误报。
+var remoteFSTypes = map[string]bool{
+	"nfs": true, "nfs4": true, "cifs": true, "smb3": true, "smbfs": true,
+	"glusterfs": true, "ceph": true, "fuse.sshfs": true, "fuse.glusterfs": true,
+	"fuse.ceph": true, "lustre": true, "ocfs2": true, "gfs2": true, "afs": true,
+}
+
+// RemoteMountOf 检查 path（按解析软链接后的真实路径）是否落在网络/集群共享文件系统挂载点之下。
+// 命中时返回文件系统类型与挂载点路径；本地盘返回空字符串；非 Linux 或无法读取 /proc/self/mountinfo 时返回错误。
+func RemoteMountOf(path string) (fstype, mountpoint string, err error) {
+	f, err := os.Open("/proc/self/mountinfo")
+	if err != nil {
+		return "", "", ErrUnsupported
+	}
+	defer f.Close()
+	return remoteMountOf(f, RealPath(path))
+}
+
+func remoteMountOf(r io.Reader, target string) (string, string, error) {
+	target = filepath.Clean(target)
+	bestMP, bestFS := "", ""
+	err := eachMountInfo(r, func(mp, fsType string) bool {
+		if target == mp || mp == "/" || strings.HasPrefix(target, mp+"/") {
+			if len(mp) > len(bestMP) {
+				bestMP, bestFS = mp, fsType
+			}
+		}
+		return false
+	})
+	if err != nil || !remoteFSTypes[strings.ToLower(bestFS)] {
+		return "", "", err
+	}
+	return bestFS, bestMP, nil
+}
+
 // IsUserHome 表示 path 是否是 /etc/passwd 里某个用户的家目录（如 /root、/home/ubuntu）。
 // 排除 "/" 和 "/nonexistent" 这类系统账号的占位目录。
 func IsUserHome(path string) bool {
@@ -254,11 +290,24 @@ func mountsUnder(r io.Reader, path string) ([]string, error) {
 // 空格、制表符、换行和反斜杠写成 \040 这样的三位八进制。一行可能很长（overlay 的 lowerdir 列着
 // 每一层），不限长度。读到一半出错时返回错误。
 func eachMount(r io.Reader, fn func(mountPoint string) bool) error {
+	return eachMountInfo(r, func(mp, _ string) bool { return fn(mp) })
+}
+
+func eachMountInfo(r io.Reader, fn func(mountPoint, fsType string) bool) error {
 	br := bufio.NewReader(r)
 	for {
 		line, err := br.ReadString('\n')
-		if f := strings.Fields(line); len(f) > 4 && fn(unescapeOctal(f[4])) {
-			return nil
+		if f := strings.Fields(line); len(f) > 4 {
+			fsType := ""
+			for i := 6; i < len(f)-1; i++ {
+				if f[i] == "-" {
+					fsType = f[i+1]
+					break
+				}
+			}
+			if fn(unescapeOctal(f[4]), fsType) {
+				return nil
+			}
 		}
 		if err == io.EOF {
 			return nil

@@ -56,6 +56,12 @@ func (r *run) fetchPlan(ctx context.Context) (*bundle.Plan, error) {
 	case err != nil:
 		return nil, &ui.Failure{Reason: "迁移计划解不开", Err: err, Hint: "确认用的是旧服务器这次显示的完整链接"}
 	}
+	for _, f := range p.Images {
+		if !validImageFileName(f.File) {
+			return nil, &ui.Failure{Reason: "迁移计划里的镜像文件名不合法，已拒绝迁入（还没有下载或改动任何东西）",
+				Hint: "请在旧服务器使用正式版 DockHop 重新运行迁出"}
+		}
+	}
 	return p, nil
 }
 
@@ -111,13 +117,22 @@ func localWork(w preflight.Writes, t *preflight.Target) []string {
 	if len(w.Projects) > 0 {
 		what = append(what, "放 Compose 项目文件")
 	}
+	replaceVol, bindVol := false, false
 	for _, v := range w.Volumes {
 		dev := w.VolumeDevices[v]
+		if dev != "" {
+			bindVol = true
+		}
 		hasDev := dev != "" && t.Exists != nil && t.Exists(dev)
 		if mustClear(v, t.Volumes[v] != nil || hasDev) {
-			what = append(what, "替换已有的数据卷")
-			break
+			replaceVol = true
 		}
+	}
+	if replaceVol {
+		what = append(what, "替换已有的数据卷")
+	}
+	if bindVol {
+		what = append(what, "操作绑定宿主机目录的数据卷")
 	}
 	return what
 }

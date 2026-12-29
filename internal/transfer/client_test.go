@@ -75,11 +75,14 @@ func TestDownloadResume(t *testing.T) {
 
 func TestConnectionErrors(t *testing.T) {
 	// 没有程序监听的端口：拒绝连接。
-	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("测试需要本机回环监听权限：%v", err)
+	}
 	port := ln.Addr().(*net.TCPAddr).Port
 	ln.Close()
 	link, _ := crypto.NewLink("127.0.0.1", port)
-	_, err := NewClient(link, 2*time.Second, nil).FetchPlan(context.Background())
+	_, err = NewClient(link, 2*time.Second, nil).FetchPlan(context.Background())
 	var ce *ConnError
 	if !errors.As(err, &ce) || !strings.Contains(ce.Reason, "拒绝连接") || !strings.Contains(ce.Hint, "ufw allow") {
 		t.Errorf("拒绝连接：%v", err)

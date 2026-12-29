@@ -68,7 +68,7 @@ func (r *run) decide(ctx context.Context, chk *checked, pkg *bundleFiles) (*scop
 		}
 		return ""
 	}
-	sc := &scope{targets: map[string]string{}, anonVolumes: map[string]bundle.Volume{}}
+	sc := &scope{targets: map[string]string{}, anonVolumes: map[string]bundle.Volume{}, explicitVolumes: map[string]bool{}, preExistingVolumes: map[string]bool{}}
 	var replaceProjects []string
 	for _, p := range pkg.m.Projects {
 		if slices.Contains(chk.d.SkipProjects, p.Name) {
@@ -137,11 +137,7 @@ func (r *run) decide(ctx context.Context, chk *checked, pkg *bundleFiles) (*scop
 		}
 		sc.items = append(sc.items, &citem{m: mc, raw: raw, c: &c})
 	}
-	for _, v := range pkg.m.Volumes {
-		if v.Anonymous {
-			sc.anonVolumes[v.Name] = v
-		}
-	}
+	collectVolumeRoles(chk, pkg, sc)
 	if len(sc.items) == 0 {
 		return nil, &ui.Failure{Reason: "按检查时的选择，没有要迁入的容器了"}
 	}
@@ -153,6 +149,29 @@ func (r *run) decide(ctx context.Context, chk *checked, pkg *bundleFiles) (*scop
 	sc.buildGroups(chk, pkg, r.Log.Printf)
 	sc.seen = r.scene(chk, existing, writers)
 	return sc, r.checkStoppable(ctx, sc)
+}
+
+// collectVolumeRoles 区分显式命名卷（哪怕卷名恰为 64 位小写十六进制）与真正的匿名卷。
+func collectVolumeRoles(chk *checked, pkg *bundleFiles, sc *scope) {
+	for _, it := range sc.items {
+		for _, m := range it.c.Mounts {
+			if m.Type == "volume" && spec.IsExplicitNamedVolume(it.c, m.Name) {
+				sc.explicitVolumes[m.Name] = true
+			}
+		}
+	}
+	if chk != nil && chk.plan != nil {
+		for _, pv := range chk.plan.Volumes {
+			if pv.Explicit {
+				sc.explicitVolumes[pv.Name] = true
+			}
+		}
+	}
+	for _, v := range pkg.m.Volumes {
+		if v.Anonymous && !sc.explicitVolumes[v.Name] {
+			sc.anonVolumes[v.Name] = v
+		}
+	}
 }
 
 // counterparts 说明新服务器上的已有容器迁入时会怎样：和迁入前检查是同一条规则（见
@@ -215,7 +234,7 @@ func (r *run) checkChangedSincePreflight(chk *checked, existing []docker.Contain
 // 读不到某个容器的配置时，没法确认它有没有在用这些数据，不能当作没有。
 func (r *run) findWriters(ctx context.Context, chk *checked, sc *scope, existing []docker.ContainerSummary) ([]writer, error) {
 	match := r.counterparts(chk, existing)
-	volumes, dirs := writeSet(sc.writes(chk))
+	volumes, dirs := writeSet(sc.writes(chk), sc.explicitVolumes)
 	paths := realPaths(dirs)
 	volList, err := r.Docker.Volumes(ctx)
 	if err != nil {
@@ -224,6 +243,9 @@ func (r *run) findWriters(ctx context.Context, chk *checked, sc *scope, existing
 	}
 	volPaths := spec.LocalBindPaths(volList)
 	sc.volPaths = volPaths
+	for _, v := range volList {
+		sc.preExistingVolumes[v.Name] = true
+	}
 	self, _ := os.Hostname()
 	var writers, others []writer
 	for _, c := range existing {
@@ -398,12 +420,16 @@ func (sc *scope) writes(chk *checked) preflight.Writes {
 	return preflight.WritesOf(chk.plan, &chk.d, migrating)
 }
 
-// dataTargets 是 w 里要写入数据的有名字的数据卷（匿名卷随容器新建）和目录（系统路径只重建挂载、
-// 不覆盖，见 restoreData）。
-func dataTargets(w preflight.Writes) (map[string]bool, []string) {
+// dataTargets 是 w 里要写入数据的有名字的数据卷（匿名卷随容器新建，显式 64 位十六进制命名卷照常走有名字卷备份路径）
+// 和目录（系统路径只重建挂载、不覆盖，见 restoreData）。
+func dataTargets(w preflight.Writes, explicit ...map[string]bool) (map[string]bool, []string) {
+	var exp map[string]bool
+	if len(explicit) > 0 {
+		exp = explicit[0]
+	}
 	vols := map[string]bool{}
 	for _, v := range w.Volumes {
-		if !spec.IsAnonymousVolume(v) {
+		if !spec.IsAnonymousVolume(v) || exp[v] {
 			vols[v] = true
 		}
 	}
@@ -423,8 +449,8 @@ type writeTarget struct{ key, path string }
 // writeSet 是 w 里要写入的全部地方：数据卷，以及宿主机上的挂载目录、Compose 项目目录和项目目录外的
 // 文件。新服务器上和它们共用数据的已有容器要先停下（保留的服务则不能迁入），分组时也和写入它们的服务
 // 放在一组。
-func writeSet(w preflight.Writes) (map[string]bool, []writeTarget) {
-	vols, binds := dataTargets(w)
+func writeSet(w preflight.Writes, explicit ...map[string]bool) (map[string]bool, []writeTarget) {
+	vols, binds := dataTargets(w, explicit...)
 	var dirs []writeTarget
 	for _, b := range binds {
 		dirs = append(dirs, writeTarget{"b:" + b, b})

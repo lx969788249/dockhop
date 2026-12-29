@@ -343,7 +343,8 @@ type hostTar struct {
 	base        string
 	excludes    []string
 	bigLimit    int64
-	allowShrink bool // 仅 --no-stop 不停机打包时允许文件变短后用 0 补齐；默认停机打包发现文件缩短直接报错
+	onSkip      func(string) // 实际打包过程中跳过超过 bigLimit 的文件时回调，保证清单与归档内容严格一致
+	allowShrink bool         // 仅 --no-stop 不停机打包时允许文件变短后用 0 补齐；默认停机打包发现文件缩短直接报错
 	logf        func(string, ...any)
 }
 
@@ -410,6 +411,9 @@ func (h hostTar) entry(tw *tar.Writer, links map[host.FileID]string, p, real str
 		return nil
 	}
 	if h.bigLimit > 0 && mode.IsRegular() && info.Size() > h.bigLimit {
+		if h.onSkip != nil {
+			h.onSkip(p)
+		}
 		return nil
 	}
 	name, err := h.name(p)

@@ -175,6 +175,11 @@ func (chk *checked) neededImages() []bundle.ImageFile {
 	return out
 }
 
+// validImageFileName 校验镜像文件名仅为单段安全文件名，防止路径穿越写到工作目录外。
+func validImageFileName(name string) bool {
+	return name != "" && !strings.ContainsAny(name, `/\`) && bundle.ValidName(name)
+}
+
 // imagePath 是镜像文件 f 下载到的地方：这次迁入的工作目录里。
 func (pkg *bundleFiles) imagePath(f bundle.ImageFile) string {
 	return filepath.Join(pkg.workdir, "images", f.File)

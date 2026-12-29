@@ -618,6 +618,16 @@ func (u *undo) undoVolume(ctx context.Context, e Entry, entries []Entry, volKeep
 		}
 		if err := u.dc.RemoveVolume(ctx, e.Name); err != nil && !docker.IsNotFound(err) {
 			note("本次新建的数据卷 %s 没能删除：%v", e.Name, err)
+			return
+		}
+	}
+	if !e.Existed && e.Backup == "" && e.Path != "" && !volKeep[e.Name] && !hasPendingVolumeBackup(entries, e.Name) {
+		if mounted, err := u.mountPoint(e.Path); err != nil || mounted {
+			note("本次新建的数据卷 %s 绑定的目录 %s 是挂载点（或判断不了：%v），未删除，请人工确认", e.Name, e.Path, err)
+			return
+		}
+		if err := os.RemoveAll(e.Path); err != nil {
+			note("本次新建的数据卷 %s 绑定的目录 %s 没能清理：%v", e.Name, e.Path, err)
 		}
 	}
 }

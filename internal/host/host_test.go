@@ -481,6 +481,49 @@ func TestCheckHomeDir(t *testing.T) {
 	if err := CheckHomeDir(file); err == nil || !strings.Contains(err.Error(), "不是目录") {
 		t.Fatalf("普通文件工作目录应被拒绝：%v", err)
 	}
+	if os.Geteuid() == 0 {
+		sticky := filepath.Join(dir, "sticky")
+		if err := os.Mkdir(sticky, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(sticky, 0o777|os.ModeSticky); err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckHomeDir(sticky); err == nil || !strings.Contains(err.Error(), "所有人可写") {
+			t.Fatalf("root 下设置了 sticky 的所有人可写目录（如 /tmp）也必须拒绝：%v", err)
+		}
+	}
+}
+
+// R-05：准确识别宿主机网络/集群共享文件系统挂载点（NFS/CIFS/Ceph 等），同时排除本地盘、嵌套本地子挂载和 9p/virtiofs。
+func TestRemoteMountOf(t *testing.T) {
+	mi := strings.Join([]string{
+		"22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw",
+		"55 22 0:42 / /mnt/nas rw,relatime - nfs4 10.0.0.1:/export rw",
+		"56 55 8:2 / /mnt/nas/local-ssd rw,relatime - ext4 /dev/sdb1 rw",
+		"57 22 0:43 / /mnt/smb rw,relatime - cifs //10.0.0.2/share rw",
+		"58 22 0:44 / /mnt/vmshare rw,relatime - 9p hostshare rw",
+		"59 22 0:45 / /mnt/virtio rw,relatime - virtiofs share rw",
+	}, "\n")
+	cases := []struct {
+		path   string
+		wantFS string
+		wantMP string
+	}{
+		{"/mnt/nas/app/data", "nfs4", "/mnt/nas"},
+		{"/mnt/nas", "nfs4", "/mnt/nas"},
+		{"/mnt/nas/local-ssd/db", "", ""},
+		{"/mnt/smb/media", "cifs", "/mnt/smb"},
+		{"/mnt/vmshare/code", "", ""},
+		{"/mnt/virtio/code", "", ""},
+		{"/srv/local/app", "", ""},
+	}
+	for _, tc := range cases {
+		fsType, mp, err := remoteMountOf(strings.NewReader(mi), tc.path)
+		if err != nil || fsType != tc.wantFS || mp != tc.wantMP {
+			t.Errorf("remoteMountOf(%q) = (%q, %q, %v), want (%q, %q, nil)", tc.path, fsType, mp, err, tc.wantFS, tc.wantMP)
+		}
+	}
 }
 
 func TestDockerWorkdir(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 	"github.com/lx969788249/dockhop/internal/bundle"
 	"github.com/lx969788249/dockhop/internal/crypto"
 	"github.com/lx969788249/dockhop/internal/docker"
+	"github.com/lx969788249/dockhop/internal/spec"
 )
 
 // buildPlan 生成迁移计划：新服务器下载之前据此检查自己能不能迁入。
@@ -38,10 +39,17 @@ func buildPlan(m *bundle.Manifest, col *collected, bundleSize int64, bundleSum s
 		p.Projects = append(p.Projects, bundle.PlanProject{Name: pr.Name, Services: pr.Services, WorkingDir: pr.WorkingDir, Outside: pr.Outside})
 	}
 	for _, v := range col.volumes {
-		p.Volumes = append(p.Volumes, bundle.PlanVolume{Name: v.name, Driver: v.driver, Opts: v.opts, Labels: v.labels, Bytes: max(v.bytes, 0)})
+		p.Volumes = append(p.Volumes, bundle.PlanVolume{
+			Name: v.name, Driver: v.driver, Opts: v.opts, Labels: v.labels, Bytes: max(v.bytes, 0),
+			Explicit: spec.IsAnonymousVolume(v.name) && !v.anonymous,
+		})
+	}
+	bindBytes := map[string]int64{}
+	for _, mb := range m.Binds {
+		bindBytes[mb.Path] = mb.Bytes
 	}
 	for _, b := range col.binds {
-		p.Binds = append(p.Binds, bundle.PlanBind{Path: b.path, Link: b.link(), Links: linkPaths(b.links), Bytes: b.bytes})
+		p.Binds = append(p.Binds, bundle.PlanBind{Path: b.path, Link: b.link(), Links: linkPaths(b.links), Bytes: max(b.bytes, bindBytes[b.path])})
 	}
 	for _, n := range col.networks {
 		p.Networks = append(p.Networks, bundle.PlanNetwork{Name: n.name, Driver: n.driver, Internal: n.internal, Subnets: n.subnets, Compose: n.compose, Project: n.project})

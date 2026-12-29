@@ -368,13 +368,13 @@ func TestParseFileSecretsAndConfigs(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantDB := []VolumeMount{
-		{Type: "volume", Source: "pgdata", Target: "/var/lib/mysql", Volume: "site_pgdata"},
 		{Type: "bind", Source: "/srv/site/app.conf", Target: "/app_cfg", ReadOnly: true},
 		{Type: "bind", Source: "/srv/site/app.conf", Target: "/sub.conf", ReadOnly: true},
 		{Type: "bind", Source: "/srv/site/app.conf", Target: "/etc/app/app.conf", ReadOnly: true},
 		{Type: "bind", Source: "/srv/site/short.txt", Target: "/run/secrets/short_sec", ReadOnly: true},
 		{Type: "bind", Source: "/srv/site/db_password.txt", Target: "/run/secrets/rel_pass", ReadOnly: true},
 		{Type: "bind", Source: "/srv/site/db_password.txt", Target: "/etc/mysql/pass.txt", ReadOnly: true},
+		{Type: "volume", Source: "pgdata", Target: "/var/lib/mysql", Volume: "site_pgdata"},
 	}
 	if !reflect.DeepEqual(svcs["db"].Mounts(), wantDB) {
 		t.Fatalf("db.Mounts() =\n%+v\nwant\n%+v", svcs["db"].Mounts(), wantDB)
@@ -384,5 +384,70 @@ func TestParseFileSecretsAndConfigs(t *testing.T) {
 	}
 	if !reflect.DeepEqual(svcs["app"].Mounts(), wantApp) {
 		t.Fatalf("app.Mounts() =\n%+v\nwant\n%+v", svcs["app"].Mounts(), wantApp)
+	}
+}
+
+// R-11：Services() 调用 docker compose config 时必须带上 --project-directory，确保带自定义 -f 时
+// 相对路径、默认 .env 与未声明目录基准与 Up() 完全一致。
+func TestServicesPassesProjectDirectory(t *testing.T) {
+	dir := t.TempDir()
+	projDir := filepath.Join(dir, "proj")
+	os.MkdirAll(projDir, 0o755)
+	argsFile := filepath.Join(dir, "args.txt")
+	script := filepath.Join(dir, "fake-docker.sh")
+	body := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsFile + "\nprintf '%s' '{\"services\":{\"web\":{\"image\":\"nginx\"}}}'\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tool := &Tool{cmd: []string{script, "compose"}}
+	svcs, err := tool.Services(context.Background(), Project{
+		Name:       "site",
+		WorkingDir: projDir,
+		Files:      []string{filepath.Join(dir, "external.yml")},
+	})
+	if err != nil {
+		t.Fatalf("Services 失败：%v", err)
+	}
+	if svcs["web"].Image != "nginx" {
+		t.Fatalf("未解析出服务配置：%+v", svcs)
+	}
+	rawArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	found := false
+	for i := 0; i+1 < len(lines); i++ {
+		if lines[i] == "--project-directory" && lines[i+1] == projDir {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("Services() 未传入 --project-directory %s，实际参数：%v", projDir, lines)
+	}
+}
+
+// R-13：当 configs / secrets 与显式 volumes 声明同一容器目标路径时，Mounts() 把 volumes 放在后面，
+// 保证按后写覆盖前写归一时显式 volumes 优先于 configs/secrets，与 Compose 实际挂载行为一致。
+func TestMountPrecedenceVolumesOverSecretsAndConfigs(t *testing.T) {
+	raw := `{
+		"services": {
+			"app": {
+				"volumes": [{"type": "bind", "source": "/srv/override.conf", "target": "/etc/app.conf"}],
+				"configs": [{"source": "cfg", "target": "/etc/app.conf"}],
+				"secrets": [{"source": "sec", "target": "/etc/app.conf"}]
+			}
+		},
+		"configs": {"cfg": {"file": "/srv/cfg.conf"}},
+		"secrets": {"sec": {"file": "/srv/sec.conf"}}
+	}`
+	svcs, err := parseServicesJSON([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mounts := svcs["app"].Mounts()
+	if len(mounts) != 3 || mounts[2].Source != "/srv/override.conf" {
+		t.Fatalf("显式 volumes 应排在 configs/secrets 之后以获得最高优先级：%+v", mounts)
 	}
 }

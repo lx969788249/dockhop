@@ -3,14 +3,17 @@ package preflight
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/lx969788249/dockhop/internal/docker"
 	"github.com/lx969788249/dockhop/internal/host"
+	"github.com/lx969788249/dockhop/internal/spec"
 )
 
 // Target 是新服务器的情况。
@@ -33,12 +36,14 @@ type Target struct {
 	ListenersOK   bool
 	HostIPs       map[string]bool // 本机的地址；为 nil 时不检查
 	Exists        func(path string) bool
-	HasContent    func(path string) bool              // path 上已经有东西：文件、软链接，或者不是空的目录
-	Link          func(path string) string            // path 本身是软链接时是它指向的地方，否则为空
-	MountsUnder   func(path string) ([]string, error) // 挂在 path 里面的挂载点（见 host.MountsUnder）
+	HasContent    func(path string) bool                // path 上已经有东西：文件、软链接，或者不是空的目录
+	Link          func(path string) string              // path 本身是软链接时是它指向的地方，否则为空
+	MountsUnder   func(path string) ([]string, error)   // 挂在 path 里面的挂载点（见 host.MountsUnder）
+	RemoteMount   func(path string) (fstype, mp string) // path 落在网络/共享文件系统挂载点下时返回类型和挂载点
 	Disk          func(path string) (host.Disk, error)
 	Writable      func(path string) error // 检查当前进程能否写入 path（或最近的已存在父目录）
 	VolumeBytes   func(name string) int64 // 已有的数据卷占了多少空间，不知道时为 -1
+	PathBytes     func(path string) int64 // 已有宿主机目录（如本地绑定卷底层目录）占了多少空间，不知道时为 -1
 	Pullable      func(ref string) bool
 }
 
@@ -86,9 +91,9 @@ func hasContent(path string) bool {
 	return len(names) > 0
 }
 
-// volumeBytes 返回查已有数据卷大小的函数。大小要 Docker 把每个卷统计一遍（docker system df），
-// 可能要一会儿：第一次用到时才统计，只统计一次；统计不了时都当作不知道。
-func volumeBytes(ctx context.Context, dc *docker.Client) func(string) int64 {
+// volumeBytes 返回查已有数据卷大小的函数。大小优先由 Docker 统计（docker system df），
+// 仅首次用到时查一次；本机 Docker 上遇到 local 绑定卷返回 0/-1 时回退按宿主机目录统计真实大小。
+func volumeBytes(ctx context.Context, dc *docker.Client, t *Target) func(string) int64 {
 	var sizes map[string]int64
 	return func(name string) int64 {
 		if sizes == nil {
@@ -97,11 +102,47 @@ func volumeBytes(ctx context.Context, dc *docker.Client) func(string) int64 {
 				sizes = map[string]int64{}
 			}
 		}
+		if n, ok := sizes[name]; ok && n > 0 {
+			return n
+		}
+		if dc.Local() {
+			if v := t.Volumes[name]; v != nil {
+				if dev := spec.LocalBindDevice(v.Driver, v.Options); dev != "" {
+					return localDirBytes(ctx, dev)
+				}
+			}
+		}
 		if n, ok := sizes[name]; ok {
 			return n
 		}
 		return -1
 	}
+}
+
+func localDirBytes(ctx context.Context, path string) int64 {
+	if path == "" || spec.IsSystemPath(path) || spec.IsSystemPath(host.RealPath(path)) {
+		return -1
+	}
+	var total int64
+	err := filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 || d.IsDir() {
+			return nil
+		}
+		if info, ierr := d.Info(); ierr == nil && info.Mode().IsRegular() {
+			total += host.DataSize(p, info)
+		}
+		return nil
+	})
+	if err != nil {
+		return -1
+	}
+	return total
 }
 
 // Collect 读出新服务器的情况。读不到的部分留空，相应的检查就跳过。
@@ -122,7 +163,10 @@ func Collect(ctx context.Context, dc *docker.Client, compose string) (*Target, e
 		MountsUnder: host.MountsUnder,
 		Disk:        host.DiskOf,
 		Writable:    host.CheckWritable,
-		VolumeBytes: volumeBytes(ctx, dc),
+	}
+	t.VolumeBytes = volumeBytes(ctx, dc, t)
+	if dc.Local() {
+		t.PathBytes = func(p string) int64 { return localDirBytes(ctx, p) }
 	}
 	if t.DockerRoot == "" {
 		t.DockerRoot = "/var/lib/docker"
@@ -148,6 +192,14 @@ func Collect(ctx context.Context, dc *docker.Client, compose string) (*Target, e
 		c, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		return dc.DistributionInspect(c, ref) == nil
+	}
+	if !t.Local {
+		t.RemoteMount = nil
+	} else {
+		t.RemoteMount = func(path string) (string, string) {
+			fsType, mp, _ := host.RemoteMountOf(path)
+			return fsType, mp
+		}
 	}
 	return t, nil
 }
