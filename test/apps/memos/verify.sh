@@ -1,13 +1,11 @@
 wait_http http://localhost:5230/healthz
-# /healthz 由 HTTP 层直接返回，再等 gRPC 网关就绪（避免立刻调 /api/v1/auth/* 遇到瞬时 503）。
-wait_http http://localhost:5230/api/v1/memos '200|400|401'
-token="$(curl -fsS -D - -o /dev/null -X POST \
-  'http://localhost:5230/api/v1/auth/signin?username=dmadmin&password=Dm-Test-Pass-123' |
-  grep -oiE 'memos\.access-token=[^;]+' | head -n1 | cut -d= -f2-)"
+token="$(curl -fsS -X POST \
+  -H 'Content-Type: application/json' \
+  -d '{"passwordCredentials":{"username":"dmadmin","password":"Dm-Test-Pass-123"}}' \
+  http://localhost:5230/api/auth/signin | jq -r '.accessToken // .access_token // empty')"
 [[ -n "$token" ]] || {
-  echo "登录后没有拿到登录凭证" >&2
+  echo "登录后没有拿到访问令牌" >&2
   exit 1
 }
 expect_contains "登录后看到原来的笔记" \
-  "$(curl -fsS -H "Cookie: memos.access-token=${token}" -H "Authorization: Bearer ${token}" \
-    http://localhost:5230/api/v1/memos)" "memo-migrated"
+  "$(curl -fsS -H "Authorization: Bearer ${token}" http://localhost:5230/api/memos)" "memo-migrated"
