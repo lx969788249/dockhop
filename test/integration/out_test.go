@@ -375,9 +375,13 @@ func TestOutDiskCheckBeforeStop(t *testing.T) {
 		t.Skip("无法挂载小磁盘做测试：", err)
 	}
 	defer exec.Command("sudo", "-n", "umount", small).Run()
+	home := filepath.Join(small, "home")
+	if err := os.Mkdir(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	f := setup(t)
 	cmd := exec.Command(bin, "out", "--include", f.web, "--stop-shared", "--port", fmt.Sprint(freePort()+2))
-	cmd.Env = append(os.Environ(), "DOCKHOP_HOME="+small)
+	cmd.Env = append(os.Environ(), "DOCKHOP_HOME="+home)
 	b, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(b), "磁盘空间可能不够") || !strings.Contains(string(b), "DOCKHOP_HOME=") {
 		t.Fatalf("磁盘不够时应停下并提示：%v\n%s", err, b)
